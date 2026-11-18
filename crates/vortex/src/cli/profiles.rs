@@ -39,16 +39,34 @@ pub fn find(q: &str) -> Result<store::Profile> {
     match hits.as_slice() {
         [p] => Ok((*p).clone()),
         [] => bail!("no such profile — see `vortex list`"),
-        many => match many
-            .iter()
-            .find(|p| p.id == q || p.name.to_lowercase() == q)
-        {
-            Some(p) => Ok((**p).clone()),
-            None => bail!(
+        many => {
+            let exact_matches: Vec<_> = many
+                .iter()
+                .filter(|p| p.id == q || p.name.to_lowercase() == q)
+                .collect();
+            if exact_matches.len() == 1 {
+                return Ok((**exact_matches[0]).clone());
+            } else if exact_matches.len() > 1 {
+                println!("\x1b[1;33mAmbiguous profile name '{q}' matches multiple profiles:\x1b[0m");
+                for (idx, p) in all.iter().enumerate() {
+                    if p.name.to_lowercase() == q || p.id == q {
+                        let flag = crate::cli::status::detect_country_flag(&p.name);
+                        println!(
+                            "  {:>2}  {flag} [{:<5}] {:<25} {}",
+                            idx + 1,
+                            p.kind.tag(),
+                            p.name,
+                            p.server
+                        );
+                    }
+                }
+                bail!("Please specify the profile by its number (e.g. `vortex up [number]`) or full ID");
+            }
+            bail!(
                 "'{q}' matches {} profiles — be more specific or use its number",
                 many.len()
-            ),
-        },
+            )
+        }
     }
 }
 

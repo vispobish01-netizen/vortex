@@ -203,6 +203,53 @@ pub fn generate_xray_outbound(p: &Profile) -> Result<Value> {
     Ok(outbound)
 }
 
+fn resolve_fragment_settings(p: &Profile) -> Option<Value> {
+    let raw_frag = p
+        .fragment
+        .clone()
+        .or_else(|| extract_query_param(&p.data, "fragment"))
+        .or_else(|| extract_query_param(&p.data, "frag"));
+
+    let rules_cfg = RulesConfig::load();
+    let enabled = raw_frag.is_some() || rules_cfg.presets.tls_fragment;
+    if !enabled {
+        return None;
+    }
+
+    let mut packets = "tlshello".to_string();
+    let mut length = rules_cfg.presets.fragment_length.clone();
+    let mut interval = rules_cfg.presets.fragment_interval.clone();
+
+    if let Some(frag_str) = raw_frag {
+        let frag_str = frag_str.trim();
+        if !frag_str.is_empty() && frag_str != "true" && frag_str != "1" {
+            let parts: Vec<&str> = frag_str.split(',').map(str::trim).collect();
+            let mut got_len = false;
+            for part in parts {
+                if part.eq_ignore_ascii_case("tlshello")
+                    || part.eq_ignore_ascii_case("1-3")
+                    || part.eq_ignore_ascii_case("all")
+                {
+                    packets = part.to_string();
+                } else if part.contains('-') {
+                    if !got_len {
+                        length = part.to_string();
+                        got_len = true;
+                    } else {
+                        interval = part.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    Some(json!({
+        "packets": packets,
+        "length": length,
+        "interval": interval
+    }))
+}
+
 /// Generates Xray streamSettings (network, security, TLS/REALITY settings)
 fn generate_stream_settings(p: &Profile) -> Result<Value> {
     let mut stream = json!({});
@@ -406,6 +453,17 @@ fn generate_stream_settings(p: &Profile) -> Result<Value> {
         }
 
         stream["tlsSettings"] = tls_settings;
+    }
+
+    if (security == "reality" || security == "tls") && stream.get("sockopt").and_then(|s| s.get("fragment")).is_none() {
+        if let Some(frag) = resolve_fragment_settings(p) {
+            if let Some(stream_obj) = stream.as_object_mut() {
+                let sockopt = stream_obj.entry("sockopt".to_string()).or_insert_with(|| json!({}));
+                if let Some(so) = sockopt.as_object_mut() {
+                    so.insert("fragment".to_string(), frag);
+                }
+            }
+        }
     }
 
     Ok(stream)
@@ -1111,5 +1169,19 @@ mod tests {
         let tls = &ob["streamSettings"]["tlsSettings"];
         assert_eq!(tls["echConfig"], "AEX123");
         assert_eq!(tls["cipherSuites"], "mlkem768x25519plus");
+    }
+
+    #[test]
+    fn test_vless_fragmentation_settings() {
+        let uri = "vless://b6a03649-61f4-41aa-a51b-402c3cc6c547@example.com:443?security=tls&sni=example.com&fragment=10-30,2-6,tlshello#test-frag";
+        let mut p = Profile::new("test-frag", "test-frag", Kind::Vless, "example.com:443", uri);
+        p.security = Security::Tls;
+        p.fragment = Some("10-30,2-6,tlshello".into());
+
+        let ob = generate_xray_outbound(&p).unwrap();
+        let frag = &ob["streamSettings"]["sockopt"]["fragment"];
+        assert_eq!(frag["packets"], "tlshello");
+        assert_eq!(frag["length"], "10-30");
+        assert_eq!(frag["interval"], "2-6");
     }
 }

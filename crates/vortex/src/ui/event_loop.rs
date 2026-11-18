@@ -1643,14 +1643,10 @@ pub fn run() -> Result<()> {
         default_hook(i);
     }));
 
+    static SHUTDOWN_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     extern "C" fn sig_cleanup(_: libc::c_int) {
-        if active_ipc().is_none() {
-            let _ = tunnel::disconnect();
-        }
-        let _ = restore();
-        unsafe {
-            libc::_exit(130);
-        }
+        SHUTDOWN_FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     unsafe {
         libc::signal(libc::SIGINT, sig_cleanup as *const () as usize);
@@ -1662,6 +1658,12 @@ pub fn run() -> Result<()> {
     let res = (|| -> Result<()> {
         let mut dirty = true;
         loop {
+            if SHUTDOWN_FLAG.load(std::sync::atomic::Ordering::Relaxed) {
+                if active_ipc().is_none() {
+                    let _ = tunnel::disconnect();
+                }
+                break;
+            }
             if dirty {
                 term.draw(|f| draw(f, &mut app))?;
                 dirty = false;

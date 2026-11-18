@@ -81,10 +81,12 @@ pub fn ensure_dirs() -> Result<(), VortexError> {
     let cfg = config_dir();
     fs::create_dir_all(&cfg)?;
     let _ = fs::set_permissions(&cfg, fs::Permissions::from_mode(0o700));
+    crate::crypto::fix_file_ownership(&cfg);
 
     let prof = profiles_dir();
     fs::create_dir_all(&prof)?;
     let _ = fs::set_permissions(&prof, fs::Permissions::from_mode(0o700));
+    crate::crypto::fix_file_ownership(&prof);
 
     Ok(())
 }
@@ -94,6 +96,7 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), VortexError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        crate::crypto::fix_file_ownership(parent);
     }
 
     let nonce = now_secs() ^ (std::process::id() as u64);
@@ -101,7 +104,9 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), VortexError> {
 
     fs::write(&tmp_path, content)?;
     fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+    crate::crypto::fix_file_ownership(&tmp_path);
     fs::rename(&tmp_path, path)?;
+    crate::crypto::fix_file_ownership(path);
     Ok(())
 }
 
@@ -446,6 +451,9 @@ pub fn import(raw: &str) -> Result<usize, VortexError> {
             id = format!("{base_id}-{idx}");
             idx += 1;
         }
+        if idx > 2 {
+            p.name = format!("{} {}", p.name, idx - 1);
+        }
         p.id = id.clone();
         p.created_at = Some(now_secs());
         p.updated_at = Some(now_secs());
@@ -501,6 +509,9 @@ fn replace_sub_profiles(sub_id: &str, nodes: Vec<Profile>) -> Result<usize, Vort
         while ids.contains(&id) || profiles_dir().join(format!("{id}.json")).exists() {
             id = format!("{base_id}-{idx}");
             idx += 1;
+        }
+        if idx > 2 {
+            p.name = format!("{} {}", p.name, idx - 1);
         }
         p.id = id.clone();
         p.created_at = Some(now_secs());

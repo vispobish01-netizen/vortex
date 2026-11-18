@@ -15,14 +15,28 @@ pub fn handle_proxy(args: &[String]) -> Result<()> {
         "env" => {
             println!("export http_proxy=http://127.0.0.1:1080");
             println!("export https_proxy=http://127.0.0.1:1080");
-            println!("export all_proxy=socks5://127.0.0.1:1080");
+            println!("export all_proxy=socks5h://127.0.0.1:1080");
+            println!("export no_proxy=localhost,127.0.0.1,::1");
             println!("export HTTP_PROXY=http://127.0.0.1:1080");
             println!("export HTTPS_PROXY=http://127.0.0.1:1080");
-            println!("export ALL_PROXY=socks5://127.0.0.1:1080");
+            println!("export ALL_PROXY=socks5h://127.0.0.1:1080");
+            println!("export NO_PROXY=localhost,127.0.0.1,::1");
         }
         "set" | "system" | "on" => {
             let _ = Command::new("gsettings")
                 .args(["set", "org.gnome.system.proxy", "mode", "'manual'"])
+                .output();
+            let _ = Command::new("gsettings")
+                .args(["set", "org.gnome.system.proxy.http", "host", "'127.0.0.1'"])
+                .output();
+            let _ = Command::new("gsettings")
+                .args(["set", "org.gnome.system.proxy.http", "port", "1080"])
+                .output();
+            let _ = Command::new("gsettings")
+                .args(["set", "org.gnome.system.proxy.https", "host", "'127.0.0.1'"])
+                .output();
+            let _ = Command::new("gsettings")
+                .args(["set", "org.gnome.system.proxy.https", "port", "1080"])
                 .output();
             let _ = Command::new("gsettings")
                 .args(["set", "org.gnome.system.proxy.socks", "host", "'127.0.0.1'"])
@@ -36,13 +50,13 @@ pub fn handle_proxy(args: &[String]) -> Result<()> {
             println!("  Terminal environment export:");
             println!("    export http_proxy=http://127.0.0.1:1080");
             println!("    export https_proxy=http://127.0.0.1:1080");
-            println!("    export all_proxy=socks5://127.0.0.1:1080");
+            println!("    export all_proxy=socks5h://127.0.0.1:1080");
         }
         "unset" | "off" => {
             let _ = Command::new("gsettings")
                 .args(["set", "org.gnome.system.proxy", "mode", "'none'"])
                 .output();
-            println!("unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY");
+            println!("unset http_proxy https_proxy ftp_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY");
         }
         "test" => {
             let out = Command::new("curl")
@@ -51,7 +65,7 @@ pub fn handle_proxy(args: &[String]) -> Result<()> {
                     "--max-time",
                     "5",
                     "-x",
-                    "socks5://127.0.0.1:1080",
+                    "socks5h://127.0.0.1:1080",
                     "https://cloudflare.com/cdn-cgi/trace",
                 ])
                 .output();
@@ -71,7 +85,7 @@ pub fn handle_proxy(args: &[String]) -> Result<()> {
         _ => {
             let sess = tunnel::load_session();
             println!("\x1b[1;36m◈ 0xPROXY // LOCAL PROXY BRIDGE & TOOL INGRESS\x1b[0m");
-            println!("  SOCKS5 Bridge : \x1b[1;32msocks5://127.0.0.1:1080\x1b[0m");
+            println!("  SOCKS5 Bridge : \x1b[1;32msocks5h://127.0.0.1:1080\x1b[0m");
             println!("  HTTP Bridge   : \x1b[1;32mhttp://127.0.0.1:1080\x1b[0m");
             match sess {
                 Some(s) => println!(
@@ -84,7 +98,7 @@ pub fn handle_proxy(args: &[String]) -> Result<()> {
             println!("\n\x1b[1mTerminal Environment Export:\x1b[0m");
             println!("  export http_proxy=http://127.0.0.1:1080");
             println!("  export https_proxy=http://127.0.0.1:1080");
-            println!("  export all_proxy=socks5://127.0.0.1:1080");
+            println!("  export all_proxy=socks5h://127.0.0.1:1080");
             println!("\n\x1b[2mOne-line shell evaluation: eval $(vortex proxy env)\x1b[0m");
         }
     }
@@ -335,10 +349,44 @@ pub fn handle_history(args: &[String]) -> Result<()> {
 }
 
 pub fn handle_ping() -> Result<()> {
+    let profiles = load_profiles();
+    if profiles.is_empty() {
+        println!("no profiles yet — run `vortex add <link>`");
+        return Ok(());
+    }
+
+    if let Some(client) = get_ipc() {
+        if let Ok(IpcResponse::Probe(results)) =
+            client.request_sync(&IpcRequest::RunProbe { profile_id: None })
+        {
+            let res_map: std::collections::HashMap<_, _> = results
+                .into_iter()
+                .map(|r| (r.profile_id, (r.rtt_ms, r.real_delay_ms)))
+                .collect();
+            for p in &profiles {
+                let flag = detect_country_flag(&p.name);
+                let (latency, real_delay) = res_map.get(&p.id).cloned().unwrap_or((None, None));
+                let ping_str = match (latency, real_delay) {
+                    (_, Some(rd)) => format!("\x1b[1;32m{:>4} ms\x1b[0m (HTTP)", rd),
+                    (Some(lat), None) => format!("{:>4} ms", lat),
+                    (None, None) => "\x1b[1;31m timeout\x1b[0m".to_string(),
+                };
+                println!(
+                    "{}  {flag} [{:<5}] {:<28} {}",
+                    ping_str,
+                    p.kind.tag(),
+                    p.name,
+                    p.server
+                );
+            }
+            return Ok(());
+        }
+    }
+
     if tunnel::load_session().is_some() {
         eprintln!("note: a tunnel is active — numbers are measured through it. `vortex down` first for real ones.");
     }
-    for (p, r) in ping::measure_all(load_profiles()) {
+    for (p, r) in ping::measure_all(profiles) {
         let flag = detect_country_flag(&p.name);
         println!(
             "{}  {flag} [{:<5}] {:<28} {}",

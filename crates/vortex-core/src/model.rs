@@ -296,6 +296,8 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_quantum: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_type: Option<String>,
     #[serde(default)]
     pub engine: CoreEngine,
@@ -342,6 +344,7 @@ impl Profile {
             ech: None,
             pinned_peer_cert: None,
             post_quantum: None,
+            fragment: None,
             backend_type: None,
             engine: CoreEngine::Auto,
             payload_kind: ProfilePayloadKind::Structured,
@@ -365,6 +368,7 @@ impl Profile {
         if matches!(self.transport, Transport::Xhttp | Transport::Xdrive)
             || self.post_quantum.is_some()
             || self.reality_spider_x.is_some()
+            || self.fragment.is_some()
         {
             return true;
         }
@@ -387,7 +391,7 @@ impl Profile {
                 }
             }
         }
-        if d.starts_with("vless://") {
+        if d.starts_with("vless://") || d.starts_with("trojan://") || d.starts_with("vmess://") {
             if let Ok(u) = url::Url::parse(d) {
                 for (k, v) in u.query_pairs() {
                     if k == "encryption" && !v.is_empty() && !v.eq_ignore_ascii_case("none") {
@@ -396,8 +400,16 @@ impl Profile {
                     if k == "extra" && !v.is_empty() {
                         return true;
                     }
+                    if (k == "fragment" || k == "frag") && !v.is_empty() {
+                        return true;
+                    }
                 }
             }
+        }
+        if crate::routing::RulesConfig::load().presets.tls_fragment
+            && matches!(self.security, Security::Tls | Security::Reality)
+        {
+            return true;
         }
         false
     }

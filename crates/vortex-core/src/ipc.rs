@@ -43,6 +43,18 @@ pub fn active_socket_path() -> PathBuf {
         if sys.exists() {
             return sys;
         }
+        if let Ok(uid_str) = std::env::var("SUDO_UID") {
+            if let Ok(uid) = uid_str.parse::<u32>() {
+                let user_run = PathBuf::from(format!("/run/user/{uid}/vortex.sock"));
+                if user_run.exists() {
+                    return user_run;
+                }
+                let user_tmp = PathBuf::from(format!("/tmp/vortex-{uid}.sock"));
+                if user_tmp.exists() {
+                    return user_tmp;
+                }
+            }
+        }
         let root_tmp = PathBuf::from("/tmp/vortex-0.sock");
         if root_tmp.exists() {
             return root_tmp;

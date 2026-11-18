@@ -79,6 +79,17 @@ pub fn handle_route(args: &[String]) -> Result<()> {
                 }
             );
             println!(
+                "    TLS DPI Fragmentation   : {}",
+                if rcfg.presets.tls_fragment {
+                    format!(
+                        "\x1b[1;32mENABLED\x1b[0m ({} / {}ms)",
+                        rcfg.presets.fragment_length, rcfg.presets.fragment_interval
+                    )
+                } else {
+                    "\x1b[2mDISABLED\x1b[0m".to_string()
+                }
+            );
+            println!(
                 "\n  \x1b[1mCustom Rules ({} active):\x1b[0m",
                 rcfg.custom_rules.len()
             );
@@ -144,7 +155,33 @@ pub fn handle_route(args: &[String]) -> Result<()> {
             }
             println!("cleared custom domain rules");
         }
-        other => bail!("unknown route command '{other}' — try list, explain, bypass, block, clear"),
+        "preset" => {
+            let name = args
+                .get(2)
+                .map(String::as_str)
+                .ok_or_else(|| anyhow::anyhow!("usage: vortex route preset <lan|ads|domestic|fragment|proxy_all> <on|off>"))?;
+            let val = args
+                .get(3)
+                .map(String::as_str)
+                .map(|s| matches!(s, "on" | "true" | "1" | "enable" | "enabled"))
+                .unwrap_or(true);
+            let mut rcfg = load_rules();
+            match name {
+                "lan" | "bypass_lan" => rcfg.presets.bypass_lan = val,
+                "ads" | "block_ads" => rcfg.presets.block_ads = val,
+                "domestic" | "direct_domestic" => rcfg.presets.direct_domestic = val,
+                "fragment" | "tls_fragment" | "dpi" => rcfg.presets.tls_fragment = val,
+                "proxy_all" | "fallback" => rcfg.presets.proxy_all = val,
+                other => bail!("unknown preset '{other}' — choices: lan, ads, domestic, fragment, proxy_all"),
+            }
+            save_rules(&rcfg)?;
+            println!(
+                "\x1b[1;32m✓\x1b[0m Preset '{}' updated to {} (active on next tunnel connection)",
+                name,
+                if val { "ENABLED" } else { "DISABLED" }
+            );
+        }
+        other => bail!("unknown route command '{other}' — try list, explain, bypass, block, clear, preset"),
     }
     Ok(())
 }

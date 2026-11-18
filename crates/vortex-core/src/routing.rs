@@ -115,6 +115,20 @@ pub struct RulePresets {
     pub direct_domestic: bool,
     #[serde(default = "default_true")]
     pub proxy_all: bool,
+    #[serde(default)]
+    pub tls_fragment: bool,
+    #[serde(default = "default_fragment_length")]
+    pub fragment_length: String,
+    #[serde(default = "default_fragment_interval")]
+    pub fragment_interval: String,
+}
+
+fn default_fragment_length() -> String {
+    "100-200".to_string()
+}
+
+fn default_fragment_interval() -> String {
+    "10-20".to_string()
 }
 
 impl Default for RulePresets {
@@ -124,6 +138,9 @@ impl Default for RulePresets {
             block_ads: true,
             direct_domestic: false,
             proxy_all: true,
+            tls_fragment: false,
+            fragment_length: default_fragment_length(),
+            fragment_interval: default_fragment_interval(),
         }
     }
 }
@@ -362,6 +379,7 @@ impl RulesConfig {
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+            crate::crypto::fix_file_ownership(parent);
         }
         let serialized =
             toml::to_string_pretty(self).context("Failed to serialize RulesConfig to TOML")?;
@@ -370,9 +388,11 @@ impl RulesConfig {
         fs::write(&tmp_path, serialized)
             .with_context(|| format!("Failed to write temporary rules file at {tmp_path:?}"))?;
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        crate::crypto::fix_file_ownership(&tmp_path);
 
         fs::rename(&tmp_path, path)
             .with_context(|| format!("Failed to atomically rename {tmp_path:?} to {path:?}"))?;
+        crate::crypto::fix_file_ownership(path);
         Ok(())
     }
 

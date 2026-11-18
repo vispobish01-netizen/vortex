@@ -32,6 +32,24 @@ pub fn user_config_dir() -> PathBuf {
     PathBuf::from("/etc/vortex")
 }
 
+pub fn fix_file_ownership(path: &std::path::Path) {
+    if unsafe { libc::geteuid() == 0 } {
+        if let Ok(uid_str) = std::env::var("SUDO_UID") {
+            if let Ok(uid) = uid_str.parse::<u32>() {
+                let gid = std::env::var("SUDO_GID")
+                    .ok()
+                    .and_then(|g| g.parse::<u32>().ok())
+                    .unwrap_or(uid);
+                if let Ok(c_str) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) {
+                    unsafe {
+                        libc::chown(c_str.as_ptr(), uid, gid);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn generate_secure_token() -> String {
     let mut bytes = [0u8; 32];
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
@@ -95,9 +113,11 @@ pub fn get_or_create_master_key() -> Result<String, VortexError> {
         if let Some(parent) = key_file.parent() {
             let _ = std::fs::create_dir_all(parent);
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            fix_file_ownership(parent);
         }
         std::fs::write(&key_file, &new_key)?;
         let _ = std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600));
+        fix_file_ownership(&key_file);
     }
 
     Ok(new_key)

@@ -90,7 +90,7 @@ impl SingBoxBackend {
                 "type": "tun",
                 "tag": "tun-in",
                 "interface_name": SINGBOX_TUN_IFACE,
-                "address": ["172.19.0.1/30"],
+                "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
                 "mtu": 9000,
                 "auto_route": true,
                 "auto_redirect": true,
@@ -157,6 +157,13 @@ impl SingBoxBackend {
 
         crate::tunnel::sanitize_singbox_rules(&mut rules, &rule_sets);
 
+        let mut dns_rules = vec![
+            json!({"domain_suffix": [".ir", ".cn", "local", "lan", "home.arpa", "localdomain"], "server": "local-dns"})
+        ];
+        if rules_cfg.presets.direct_domestic {
+            dns_rules.insert(0, json!({"rule_set": ["geoip-ir", "geoip-cn"], "server": "local-dns"}));
+        }
+
         json!({
             "log": {
                 "level": "warn",
@@ -165,19 +172,22 @@ impl SingBoxBackend {
             },
             "dns": {
                 "servers": [
-                    {"type": "udp", "tag": "bootstrap", "server": "1.1.1.1"},
-                    {"type": "udp", "tag": "bootstrap-backup", "server": "8.8.8.8"},
-                    {"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "proxy"}
+                    {"type": "local", "tag": "local-dns", "detour": "direct"},
+                    {"type": "udp", "tag": "bootstrap", "server": "1.1.1.1", "detour": "direct"},
+                    {"type": "udp", "tag": "bootstrap-backup", "server": "8.8.8.8", "detour": "direct"},
+                    {"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "proxy"},
+                    {"type": "https", "tag": "remote-backup", "server": "8.8.8.8", "detour": "proxy"}
                 ],
+                "rules": dns_rules,
                 "final": "remote",
                 "strategy": "ipv4_only",
-                "cache_capacity": 4096
+                "cache_capacity": 8192
             },
             "inbounds": Self::build_inbounds(is_proxy_only, exclude_cidrs),
             "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
             "route": {
                 "auto_detect_interface": !is_proxy_only,
-                "default_domain_resolver": "bootstrap",
+                "default_domain_resolver": "local-dns",
                 "final": "proxy",
                 "rules": rules,
                 "rule_set": rule_sets
@@ -509,6 +519,13 @@ impl Backend for SingBoxBackend {
         let r_dir = active_run_dir();
         let _ = fs::remove_file(r_dir.join("xray.json"));
         let _ = fs::remove_file(r_dir.join("xray_api_port"));
+
+        let _ = Command::new("resolvectl")
+            .args(["revert", SINGBOX_TUN_IFACE])
+            .output();
+        let _ = Command::new("resolvectl")
+            .arg("flush-caches")
+            .output();
 
         if iface_exists(SINGBOX_TUN_IFACE) {
             let _ = Command::new("ip")

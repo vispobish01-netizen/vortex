@@ -623,6 +623,12 @@ pub fn disconnect() -> Result<()> {
             .args(["link", "delete", "dev", "vxawg0"])
             .output();
     }
+    let _ = Command::new("resolvectl")
+        .args(["revert", TUN_IF])
+        .output();
+    let _ = Command::new("resolvectl")
+        .arg("flush-caches")
+        .output();
     if iface_exists(TUN_IF) {
         let _ = Command::new("ip")
             .args(["link", "delete", "dev", TUN_IF])
@@ -652,18 +658,33 @@ pub fn disconnect() -> Result<()> {
     Ok(())
 }
 
+fn reap_pid(pid: u32) {
+    unsafe {
+        let _ = libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG);
+    }
+}
+
 pub fn kill_pid(pid: u32) {
     unsafe {
         libc::kill(pid as i32, libc::SIGTERM);
     }
     for _ in 0..20 {
+        reap_pid(pid);
         if !proc_alive(pid) {
+            reap_pid(pid);
             return;
         }
         sleep(Duration::from_millis(50));
     }
     unsafe {
         libc::kill(pid as i32, libc::SIGKILL);
+    }
+    for _ in 0..5 {
+        reap_pid(pid);
+        if !proc_alive(pid) {
+            break;
+        }
+        sleep(Duration::from_millis(20));
     }
     if proc_alive(pid) && unsafe { libc::geteuid() != 0 } {
         let _ = Command::new("sudo")
@@ -676,6 +697,7 @@ pub fn kill_pid(pid: u32) {
                 .output();
         }
     }
+    reap_pid(pid);
 }
 
 pub fn spawn_detached_with_log(cmd: &mut Command, log: fs::File) -> Result<u32> {
@@ -899,5 +921,21 @@ mod tests {
     fn test_bytes_invalid_iface_returns_none() {
         let res = bytes("nonexistent_device_xyz123");
         assert!(res.is_none());
+    }
+
+    #[test]
+    fn test_kill_pid_reaps_child_without_zombie() {
+        let log = fs::File::open("/dev/null").expect("open /dev/null");
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let pid = spawn_detached_with_log(&mut cmd, log).expect("spawn sleep");
+        assert!(proc_alive(pid));
+        kill_pid(pid);
+        assert!(!proc_alive(pid));
+        // Child must be reaped rather than left as a <defunct> zombie.
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "killed child PID {pid} was left as a zombie"
+        );
     }
 }

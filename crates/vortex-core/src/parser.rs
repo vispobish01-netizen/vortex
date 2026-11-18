@@ -1084,9 +1084,11 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
                 .cloned();
             p.post_quantum = q.get("pq").cloned().or(enc_pq);
+            p.fragment = q.get("fragment").or_else(|| q.get("frag")).cloned();
 
             if matches!(p.transport, Transport::Xhttp | Transport::Xdrive)
                 || p.post_quantum.is_some()
+                || p.fragment.is_some()
                 || q.get("extra").map(|s| !s.is_empty()).unwrap_or(false)
             {
                 p.engine = crate::model::CoreEngine::Xray;
@@ -1177,6 +1179,11 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
             };
             p.sni = q.get("sni").or_else(|| q.get("host")).cloned();
             p.alpn = q.get("alpn").cloned();
+            p.fragment = q.get("fragment").or_else(|| q.get("frag")).cloned();
+            if p.fragment.is_some() {
+                p.engine = crate::model::CoreEngine::Xray;
+                p.backend_type = Some("xray".into());
+            }
             return;
         }
     }
@@ -1219,6 +1226,11 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
             };
             p.sni = q.get("sni").or_else(|| q.get("peer")).cloned();
             p.alpn = q.get("alpn").cloned();
+            p.fragment = q.get("fragment").or_else(|| q.get("frag")).cloned();
+            if p.fragment.is_some() {
+                p.engine = crate::model::CoreEngine::Xray;
+                p.backend_type = Some("xray".into());
+            }
             return;
         }
     }
@@ -1573,6 +1585,440 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
     p.security = Security::Unknown;
 }
 
+fn parse_yaml_scalar(s: &str) -> Value {
+    let s = s.trim();
+    if s.is_empty() {
+        return Value::Null;
+    }
+    if s.starts_with('[') && s.ends_with(']') {
+        let items: Vec<Value> = s[1..s.len().saturating_sub(1)]
+            .split(',')
+            .map(|x| parse_yaml_scalar(x.trim()))
+            .filter(|v| !v.is_null())
+            .collect();
+        return Value::Array(items);
+    }
+    if s.starts_with('{') && s.ends_with('}') {
+        if let Ok(v) = serde_json::from_str::<Value>(s) {
+            return v;
+        }
+    }
+    let unquoted = s.trim_matches(|c| c == '"' || c == '\'');
+    if unquoted.eq_ignore_ascii_case("true") {
+        return Value::Bool(true);
+    }
+    if unquoted.eq_ignore_ascii_case("false") {
+        return Value::Bool(false);
+    }
+    if let Ok(n) = unquoted.parse::<i64>() {
+        return Value::Number(n.into());
+    }
+    if let Ok(n) = unquoted.parse::<u64>() {
+        return Value::Number(n.into());
+    }
+    Value::String(unquoted.to_string())
+}
+
+fn parse_yaml_map(lines: &[&str]) -> Value {
+    let mut map_res = serde_json::Map::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+            let v_str = v.trim();
+            if v_str.is_empty() {
+                let parent_indent = line.len() - line.trim_start().len();
+                let mut child_lines = Vec::new();
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let next_line = lines[j];
+                    let nt = next_line.trim();
+                    if !nt.is_empty() && !nt.starts_with('#') {
+                        let next_indent = next_line.len() - next_line.trim_start().len();
+                        if next_indent <= parent_indent {
+                            break;
+                        }
+                        child_lines.push(next_line);
+                    }
+                    j += 1;
+                }
+                if !child_lines.is_empty() {
+                    if child_lines.iter().any(|cl| cl.trim().starts_with("- ")) {
+                        let mut arr = Vec::new();
+                        for cl in &child_lines {
+                            let ct = cl.trim();
+                            if let Some(rest) = ct.strip_prefix("- ") {
+                                arr.push(parse_yaml_scalar(rest));
+                            }
+                        }
+                        map_res.insert(key, Value::Array(arr));
+                    } else {
+                        map_res.insert(key, parse_yaml_map(&child_lines));
+                    }
+                    i = j;
+                    continue;
+                } else {
+                    map_res.insert(key, Value::Null);
+                }
+            } else {
+                map_res.insert(key, parse_yaml_scalar(v_str));
+            }
+        }
+        i += 1;
+    }
+    Value::Object(map_res)
+}
+
+fn clash_proxy_to_singbox_outbound(proxy: &Value) -> Option<(Kind, Value, String, String)> {
+    let map = proxy.as_object()?;
+    let name = map
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("proxy")
+        .to_string();
+    let p_type = map
+        .get("type")
+        .and_then(|v| v.as_str())?
+        .to_ascii_lowercase();
+    let server = map
+        .get("server")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let port = map.get("port").and_then(|v| v.as_u64()).unwrap_or(443) as u16;
+    let endpoint = format!("{server}:{port}");
+
+    let (kind, sb_type) = match p_type.as_str() {
+        "vless" => (Kind::Vless, "vless"),
+        "vmess" => (Kind::Vmess, "vmess"),
+        "trojan" => (Kind::Trojan, "trojan"),
+        "ss" | "shadowsocks" => (Kind::Ss, "shadowsocks"),
+        "hysteria2" | "hy2" => (Kind::Hy2, "hysteria2"),
+        "tuic" => (Kind::Tuic, "tuic"),
+        "wireguard" => (Kind::Wg, "wireguard"),
+        _ => return None,
+    };
+
+    let mut ob = serde_json::json!({
+        "type": sb_type,
+        "tag": "proxy",
+        "server": server,
+        "server_port": port
+    });
+
+    let ob_obj = ob.as_object_mut()?;
+
+    match kind {
+        Kind::Vless => {
+            if let Some(uuid) = map.get("uuid").and_then(|v| v.as_str()) {
+                ob_obj.insert("uuid".into(), serde_json::json!(uuid));
+            }
+            if let Some(flow) = map.get("flow").and_then(|v| v.as_str()) {
+                if !flow.is_empty() {
+                    ob_obj.insert("flow".into(), serde_json::json!(flow));
+                }
+            }
+            let mut tls = serde_json::Map::new();
+            let is_tls = map.get("tls").and_then(|v| v.as_bool()).unwrap_or(false)
+                || map.contains_key("reality-opts");
+            if is_tls {
+                tls.insert("enabled".into(), serde_json::json!(true));
+                if let Some(sni) = map
+                    .get("servername")
+                    .or_else(|| map.get("sni"))
+                    .and_then(|v| v.as_str())
+                {
+                    tls.insert("server_name".into(), serde_json::json!(sni));
+                }
+                if let Some(insecure) = map.get("skip-cert-verify").and_then(|v| v.as_bool()) {
+                    tls.insert("insecure".into(), serde_json::json!(insecure));
+                }
+                if let Some(fp) = map.get("client-fingerprint").and_then(|v| v.as_str()) {
+                    tls.insert(
+                        "utls".into(),
+                        serde_json::json!({
+                            "enabled": true,
+                            "fingerprint": fp
+                        }),
+                    );
+                }
+                if let Some(reality) = map.get("reality-opts").and_then(|v| v.as_object()) {
+                    let mut r_obj = serde_json::Map::new();
+                    r_obj.insert("enabled".into(), serde_json::json!(true));
+                    if let Some(pk) = reality.get("public-key").and_then(|v| v.as_str()) {
+                        r_obj.insert("public_key".into(), serde_json::json!(pk));
+                    }
+                    if let Some(sid) = reality.get("short-id").and_then(|v| v.as_str()) {
+                        r_obj.insert("short_id".into(), serde_json::json!(sid));
+                    }
+                    tls.insert("reality".into(), Value::Object(r_obj));
+                }
+                ob_obj.insert("tls".into(), Value::Object(tls));
+            }
+            if let Some(net) = map.get("network").and_then(|v| v.as_str()) {
+                let mut transport = serde_json::Map::new();
+                match net.to_ascii_lowercase().as_str() {
+                    "ws" => {
+                        transport.insert("type".into(), serde_json::json!("ws"));
+                        if let Some(ws_opts) = map.get("ws-opts").and_then(|v| v.as_object()) {
+                            if let Some(p) = ws_opts.get("path").and_then(|v| v.as_str()) {
+                                transport.insert("path".into(), serde_json::json!(p));
+                            }
+                            if let Some(h) = ws_opts.get("headers").and_then(|v| v.as_object()) {
+                                transport.insert("headers".into(), serde_json::json!(h));
+                            }
+                        }
+                        ob_obj.insert("transport".into(), Value::Object(transport));
+                    }
+                    "grpc" => {
+                        transport.insert("type".into(), serde_json::json!("grpc"));
+                        if let Some(grpc_opts) = map.get("grpc-opts").and_then(|v| v.as_object()) {
+                            if let Some(s) = grpc_opts
+                                .get("grpc-service-name")
+                                .and_then(|v| v.as_str())
+                            {
+                                transport.insert("service_name".into(), serde_json::json!(s));
+                            }
+                        }
+                        ob_obj.insert("transport".into(), Value::Object(transport));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Kind::Vmess => {
+            if let Some(uuid) = map.get("uuid").and_then(|v| v.as_str()) {
+                ob_obj.insert("uuid".into(), serde_json::json!(uuid));
+            }
+            let cipher = map.get("cipher").and_then(|v| v.as_str()).unwrap_or("auto");
+            ob_obj.insert("security".into(), serde_json::json!(cipher));
+            let alter_id = map.get("alterId").and_then(|v| v.as_u64()).unwrap_or(0);
+            ob_obj.insert("alter_id".into(), serde_json::json!(alter_id));
+            if map.get("tls").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let mut tls = serde_json::Map::new();
+                tls.insert("enabled".into(), serde_json::json!(true));
+                if let Some(sni) = map
+                    .get("servername")
+                    .or_else(|| map.get("sni"))
+                    .and_then(|v| v.as_str())
+                {
+                    tls.insert("server_name".into(), serde_json::json!(sni));
+                }
+                ob_obj.insert("tls".into(), Value::Object(tls));
+            }
+            if let Some(net) = map.get("network").and_then(|v| v.as_str()) {
+                if net.eq_ignore_ascii_case("ws") {
+                    let mut transport = serde_json::Map::new();
+                    transport.insert("type".into(), serde_json::json!("ws"));
+                    if let Some(ws_opts) = map.get("ws-opts").and_then(|v| v.as_object()) {
+                        if let Some(p) = ws_opts.get("path").and_then(|v| v.as_str()) {
+                            transport.insert("path".into(), serde_json::json!(p));
+                        }
+                    }
+                    ob_obj.insert("transport".into(), Value::Object(transport));
+                }
+            }
+        }
+        Kind::Trojan => {
+            if let Some(pw) = map.get("password").and_then(|v| v.as_str()) {
+                ob_obj.insert("password".into(), serde_json::json!(pw));
+            }
+            let mut tls = serde_json::Map::new();
+            tls.insert("enabled".into(), serde_json::json!(true));
+            if let Some(sni) = map
+                .get("sni")
+                .or_else(|| map.get("servername"))
+                .and_then(|v| v.as_str())
+            {
+                tls.insert("server_name".into(), serde_json::json!(sni));
+            }
+            if let Some(insecure) = map.get("skip-cert-verify").and_then(|v| v.as_bool()) {
+                tls.insert("insecure".into(), serde_json::json!(insecure));
+            }
+            if let Some(alpn) = map.get("alpn") {
+                tls.insert("alpn".into(), alpn.clone());
+            }
+            ob_obj.insert("tls".into(), Value::Object(tls));
+        }
+        Kind::Hy2 => {
+            if let Some(pw) = map
+                .get("password")
+                .or_else(|| map.get("auth"))
+                .and_then(|v| v.as_str())
+            {
+                ob_obj.insert("password".into(), serde_json::json!(pw));
+            }
+            let mut tls = serde_json::Map::new();
+            tls.insert("enabled".into(), serde_json::json!(true));
+            if let Some(sni) = map
+                .get("sni")
+                .or_else(|| map.get("servername"))
+                .and_then(|v| v.as_str())
+            {
+                tls.insert("server_name".into(), serde_json::json!(sni));
+            }
+            if let Some(alpn) = map.get("alpn") {
+                tls.insert("alpn".into(), alpn.clone());
+            } else {
+                tls.insert("alpn".into(), serde_json::json!(["h3"]));
+            }
+            ob_obj.insert("tls".into(), Value::Object(tls));
+            if let Some(obfs) = map.get("obfs").and_then(|v| v.as_str()) {
+                let mut obfs_map = serde_json::Map::new();
+                obfs_map.insert("type".into(), serde_json::json!(obfs));
+                if let Some(opw) = map.get("obfs-password").and_then(|v| v.as_str()) {
+                    obfs_map.insert("password".into(), serde_json::json!(opw));
+                }
+                ob_obj.insert("obfs".into(), Value::Object(obfs_map));
+            }
+        }
+        Kind::Ss => {
+            if let Some(m) = map.get("cipher").and_then(|v| v.as_str()) {
+                ob_obj.insert("method".into(), serde_json::json!(m));
+            }
+            if let Some(pw) = map.get("password").and_then(|v| v.as_str()) {
+                ob_obj.insert("password".into(), serde_json::json!(pw));
+            }
+            if let Some(pl) = map.get("plugin").and_then(|v| v.as_str()) {
+                ob_obj.insert("plugin".into(), serde_json::json!(pl));
+                if let Some(plo) = map.get("plugin-opts") {
+                    ob_obj.insert("plugin_opts".into(), plo.clone());
+                }
+            }
+        }
+        Kind::Tuic => {
+            if let Some(uuid) = map.get("uuid").and_then(|v| v.as_str()) {
+                ob_obj.insert("uuid".into(), serde_json::json!(uuid));
+            }
+            if let Some(pw) = map.get("password").and_then(|v| v.as_str()) {
+                ob_obj.insert("password".into(), serde_json::json!(pw));
+            }
+            if let Some(cc) = map.get("congestion-controller").and_then(|v| v.as_str()) {
+                ob_obj.insert("congestion_controller".into(), serde_json::json!(cc));
+            }
+            let mut tls = serde_json::Map::new();
+            tls.insert("enabled".into(), serde_json::json!(true));
+            if let Some(sni) = map
+                .get("sni")
+                .or_else(|| map.get("servername"))
+                .and_then(|v| v.as_str())
+            {
+                tls.insert("server_name".into(), serde_json::json!(sni));
+            }
+            ob_obj.insert("tls".into(), Value::Object(tls));
+        }
+        Kind::Wg => {
+            ob_obj.insert("system_interface".into(), serde_json::json!(false));
+            ob_obj.insert("interface_name".into(), serde_json::json!("vxwg0"));
+            if let Some(ip) = map.get("ip").and_then(|v| v.as_str()) {
+                ob_obj.insert("local_address".into(), serde_json::json!([ip]));
+            }
+            if let Some(priv_key) = map.get("private-key").and_then(|v| v.as_str()) {
+                ob_obj.insert("private_key".into(), serde_json::json!(priv_key));
+            }
+            if let Some(pub_key) = map.get("public-key").and_then(|v| v.as_str()) {
+                ob_obj.insert("peer_public_key".into(), serde_json::json!(pub_key));
+            }
+            if let Some(psk) = map.get("preshared-key").and_then(|v| v.as_str()) {
+                ob_obj.insert("pre_shared_key".into(), serde_json::json!(psk));
+            }
+            if let Some(res) = map.get("reserved") {
+                ob_obj.insert("reserved".into(), res.clone());
+            }
+        }
+        _ => return None,
+    }
+
+    Some((kind, ob, name, endpoint))
+}
+
+/// Parses a Clash or Mihomo YAML configuration containing a `proxies:` block into Profiles.
+pub fn parse_clash_yaml(text: &str) -> Result<Vec<Profile>, VortexError> {
+    let mut proxies_lines = Vec::new();
+    let mut in_proxies = false;
+    let mut base_indent = 0;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "proxies:" || trimmed.starts_with("proxies:") {
+            in_proxies = true;
+            base_indent = line.len() - line.trim_start().len();
+            continue;
+        }
+        if in_proxies {
+            let curr_indent = line.len() - line.trim_start().len();
+            if !trimmed.is_empty() && curr_indent <= base_indent && !trimmed.starts_with('-') {
+                break;
+            }
+            proxies_lines.push(line);
+        }
+    }
+
+    // Find the indentation of the first proxy list item (`- `)
+    let item_indent = proxies_lines
+        .iter()
+        .find(|l| l.trim().starts_with("- "))
+        .map(|l| l.len() - l.trim_start().len());
+
+    let Some(item_indent) = item_indent else {
+        return Err(VortexError::Parse("No proxies found in Clash YAML".into()));
+    };
+
+    let mut items = Vec::new();
+    let mut curr_item: Vec<&str> = Vec::new();
+
+    for line in proxies_lines {
+        let trimmed = line.trim();
+        let curr_indent = line.len() - line.trim_start().len();
+        if trimmed.starts_with("- ") && curr_indent == item_indent {
+            if !curr_item.is_empty() {
+                items.push(curr_item);
+                curr_item = Vec::new();
+            }
+            // Strip "- " and keep remainder with indentation
+            if let Some(pos) = line.find("- ") {
+                curr_item.push(&line[pos + 2..]);
+            }
+        } else if !curr_item.is_empty() {
+            curr_item.push(line);
+        }
+    }
+    if !curr_item.is_empty() {
+        items.push(curr_item);
+    }
+
+    let mut profiles = Vec::new();
+    for item_lines in items {
+        let map_val = parse_yaml_map(&item_lines);
+        if let Some((kind, ob, name, endpoint)) = clash_proxy_to_singbox_outbound(&map_val) {
+            let data = serde_json::to_string_pretty(&ob).unwrap_or_default();
+            let mut p = Profile::new("", &name, kind, endpoint, data);
+            p.engine = crate::model::CoreEngine::SingBox;
+            p.backend_type = Some("sing-box".into());
+            p.payload_kind = crate::model::ProfilePayloadKind::CustomOutbound;
+            derive_metadata_for_profile(&mut p);
+            profiles.push(p);
+        }
+    }
+
+    if profiles.is_empty() {
+        return Err(VortexError::Parse(
+            "No valid supported proxies found in Clash YAML".into(),
+        ));
+    }
+
+    Ok(profiles)
+}
+
 /// Parses an Amnezia vpn:// payload.
 pub fn parse_amnezia(uri: &str) -> Result<Vec<Profile>, VortexError> {
     let raw_b64 = uri
@@ -1792,6 +2238,13 @@ pub fn parse_any(input: &str) -> Result<Vec<Profile>, VortexError> {
                 let inlined = inline_ovpn_assets(&content, dir);
                 return Ok(vec![parse_openvpn_conf(&inlined, stem.as_deref())?]);
             }
+            "yaml" | "yml" => {
+                if let Ok(clash_profiles) = parse_clash_yaml(&content) {
+                    if !clash_profiles.is_empty() {
+                        return Ok(clash_profiles);
+                    }
+                }
+            }
             "json" => {
                 let mut profiles = parse_json_auto(content.trim())?;
                 if profiles.len() == 1 {
@@ -1857,13 +2310,28 @@ pub fn parse_any(input: &str) -> Result<Vec<Profile>, VortexError> {
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         return parse_json_auto(trimmed);
     }
+    if trimmed.contains("proxies:") {
+        if let Ok(clash_profiles) = parse_clash_yaml(trimmed) {
+            if !clash_profiles.is_empty() {
+                return Ok(clash_profiles);
+            }
+        }
+    }
 
     // 4. Base64 multi-link list (e.g. subscription body)
     if let Ok(decoded) = decode_base64_flexible(trimmed) {
         if let Ok(text) = String::from_utf8(decoded) {
-            if text.trim().starts_with('{') || text.trim().starts_with('[') {
-                if let Ok(list) = parse_json_auto(text.trim()) {
+            let t_trimmed = text.trim();
+            if t_trimmed.starts_with('{') || t_trimmed.starts_with('[') {
+                if let Ok(list) = parse_json_auto(t_trimmed) {
                     return Ok(list);
+                }
+            }
+            if t_trimmed.contains("proxies:") {
+                if let Ok(clash_profiles) = parse_clash_yaml(t_trimmed) {
+                    if !clash_profiles.is_empty() {
+                        return Ok(clash_profiles);
+                    }
                 }
             }
             let mut list = vec![];
@@ -2181,6 +2649,47 @@ mod tests {
         assert_eq!(profs[0].transport, Transport::Xdrive);
         assert!(profs[0].post_quantum.is_some());
         assert_eq!(profs[0].effective_engine(), CoreEngine::Xray);
+    }
+
+    #[test]
+    fn test_parse_clash_yaml_proxies() {
+        let yaml = r#"
+proxies:
+  - name: "DE - Frankfurt 01"
+    type: vless
+    server: 194.62.251.87
+    port: 443
+    uuid: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
+    network: ws
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: tomcat.example.com
+    reality-opts:
+      public-key: abcd1234efgh5678
+      short-id: 1234abcd
+    client-fingerprint: chrome
+    ws-opts:
+      path: /ws
+      headers:
+        Host: tomcat.example.com
+  - name: "HY2 - Leopard"
+    type: hysteria2
+    server: 194.62.251.87
+    port: 47596
+    password: mypass
+    sni: tomcat.example.com
+    alpn:
+      - h3
+    obfs: salamander
+    obfs-password: obfspass
+"#;
+        let profs = parse_any(yaml).expect("parse clash yaml");
+        assert_eq!(profs.len(), 2);
+        assert_eq!(profs[0].name, "DE - Frankfurt 01");
+        assert_eq!(profs[0].kind, Kind::Vless);
+        assert_eq!(profs[1].name, "HY2 - Leopard");
+        assert_eq!(profs[1].kind, Kind::Hy2);
     }
 
     #[test]

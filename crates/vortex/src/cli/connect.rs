@@ -66,10 +66,45 @@ pub fn handle_auth(args: &[String]) -> Result<()> {
 }
 
 pub fn handle_best() -> Result<()> {
+    let profiles = load_profiles();
+    if profiles.is_empty() {
+        bail!("no profiles yet — run `vortex add <link>`");
+    }
+
+    if let Some(client) = get_ipc() {
+        if let Ok(IpcResponse::Probe(results)) =
+            client.request_sync(&IpcRequest::RunProbe { profile_id: None })
+        {
+            let res_map: std::collections::HashMap<_, _> = results
+                .into_iter()
+                .map(|r| (r.profile_id, (r.rtt_ms, r.real_delay_ms)))
+                .collect();
+
+            let mut scored: Vec<(&store::Profile, u32)> = profiles
+                .iter()
+                .filter_map(|p| {
+                    let (lat, real) = res_map.get(&p.id).cloned().unwrap_or((None, None));
+                    let score = real.or(lat)?;
+                    Some((p, score))
+                })
+                .collect();
+
+            scored.sort_by_key(|(_, s)| *s);
+            for (p, s) in scored.iter().take(5) {
+                let flag = detect_country_flag(&p.name);
+                println!("{:>4} ms  {flag} [{:<5}] {}", s, p.kind.tag(), p.name);
+            }
+
+            if let Some((best, _)) = scored.first() {
+                return connect_profile(best);
+            }
+        }
+    }
+
     if get_ipc().is_none() {
         let _ = tunnel::disconnect();
     }
-    let ranked = ping::measure_all(load_profiles());
+    let ranked = ping::measure_all(profiles);
     for (p, r) in ranked.iter().take(5) {
         println!("{}  {:<7} {}", fmt_ping(*r), p.kind.tag(), p.name);
     }

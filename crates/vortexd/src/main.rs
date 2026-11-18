@@ -601,7 +601,7 @@ async fn process_request(
             }
         }
         IpcRequest::RunProbe { profile_id } => {
-            let prober = probe::MultiLayerProber::new(16, Duration::from_millis(2000), None);
+            let prober = Arc::new(probe::MultiLayerProber::new(16, Duration::from_millis(2000), None));
             let profiles = tokio::task::spawn_blocking(store::load_all)
                 .await
                 .unwrap_or_default();
@@ -611,28 +611,38 @@ async fn process_request(
                 profiles
             };
 
-            let mut results = vec![];
+            let mut join_set = tokio::task::JoinSet::new();
             for p in to_probe {
-                let (tcp_ms, tls_ms, real_delay) = prober.probe_profile(&p).await;
-                let latency = tls_ms.or(tcp_ms);
-                {
-                    let mut st = state.lock().await;
-                    let m = st.metrics.entry(p.id.clone()).or_default();
-                    m.record_sample(latency);
-                    m.last_tcp_ms = tcp_ms;
-                    m.last_tls_ms = tls_ms;
-                    m.last_real_delay_ms = real_delay;
-                    let _ = st.subscribers.send(DaemonEvent::ProbeCompleted {
-                        profile_id: p.id.clone(),
+                let pr = Arc::clone(&prober);
+                join_set.spawn(async move {
+                    let (tcp_ms, tls_ms, real_delay) = pr.probe_profile(&p).await;
+                    let latency = tls_ms.or(tcp_ms);
+                    (p.id, latency, real_delay, tcp_ms, tls_ms)
+                });
+            }
+
+            let mut results = vec![];
+            while let Some(res) = join_set.join_next().await {
+                if let Ok((pid, latency, real_delay, tcp_ms, tls_ms)) = res {
+                    {
+                        let mut st = state.lock().await;
+                        let m = st.metrics.entry(pid.clone()).or_default();
+                        m.record_sample(latency);
+                        m.last_tcp_ms = tcp_ms;
+                        m.last_tls_ms = tls_ms;
+                        m.last_real_delay_ms = real_delay;
+                        let _ = st.subscribers.send(DaemonEvent::ProbeCompleted {
+                            profile_id: pid.clone(),
+                            rtt_ms: latency,
+                        });
+                    }
+                    results.push(ProbeResult {
+                        profile_id: pid,
                         rtt_ms: latency,
+                        is_available: latency.is_some(),
+                        real_delay_ms: real_delay,
                     });
                 }
-                results.push(ProbeResult {
-                    profile_id: p.id,
-                    rtt_ms: latency,
-                    is_available: latency.is_some(),
-                    real_delay_ms: real_delay,
-                });
             }
             Some(IpcResponse::Probe(results))
         }

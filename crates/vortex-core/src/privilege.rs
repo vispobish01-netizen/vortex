@@ -388,6 +388,21 @@ pub fn setup_managed_caps() -> Result<Vec<PathBuf>> {
         }
     }
 
+    // 3. vortexd daemon setup
+    let vortexd_candidates = [
+        crate::crypto::user_home_dir().join(".local/bin/vortexd"),
+        PathBuf::from("/usr/local/bin/vortexd"),
+        PathBuf::from("/usr/bin/vortexd"),
+    ];
+    for vd in &vortexd_candidates {
+        if vd.exists() {
+            if apply_caps_to_binary(vd).is_ok() {
+                configured.push(vd.clone());
+            }
+            break;
+        }
+    }
+
     if configured.is_empty() {
         bail!("Could not configure capabilities: neither sing-box nor Xray binaries found. Install sing-box or run `vortex xray install`.");
     }

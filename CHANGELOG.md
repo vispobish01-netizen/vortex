@@ -5,16 +5,36 @@ All notable changes to `vortex` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.1] - 2026-11-19
 
-### Changed
-- **Throne-Style Dual-Core Bridge**:
-  - Unified `Backend` trait across modular drivers (`SingBoxBackend`, `ThroneBridgeBackend`, `XrayBackend`, `WireGuardBackend`, `AmneziaBackend`, `OpenVpnBackend`, `Hysteria2Backend`).
-  - `SingBoxBackend` acts as the TUN master router (`vx0`, Clash API `:9090`, routing rules) while bridging Xray protocols (`VLESS`, `REALITY`, `XHTTP`, `XDrive`, post-quantum `mlkem768x25519plus`, `CustomConfig`) over a local SOCKS5 sidecar (`ThroneBridgeBackend`).
-- **Lossless Parsing & Hardening**:
-  - Unified `parser.rs` supporting `Standard`, `CustomOutbound`, and `CustomConfig` payloads alongside full Xray/sing-box JSON preservation.
-  - Updated atomic `nftables` kill-switch to `table inet vortex` with crash-recovery cleanup and XDG/system runtime path handling.
-  - Modularized CLI subcommands and Ratatui TUI event/telemetry views.
+### Added
+- **Anti-Censorship & Anti-Poisoning Split-Horizon DNS**:
+  - Overhauled sing-box DNS engine: domestic queries (`.ir`, `.cn`, `local`, `lan`) route through `local-dns` over `direct`, completely shielding domestic services from DNS poisoning.
+  - Remote queries route over encrypted DoH (`1.1.1.1`, `8.8.8.8`) through proxy tunnel with `local-dns` bootstrap, preventing UDP 53 poisoning.
+  - Integrated `systemd-resolved` route revert (`resolvectl revert vx0`) and cache flush on tunnel teardown.
+- **TLS ClientHello Fragmentation (Anti-DPI)**:
+  - Added Xray-core `sockopt.fragment` generation (`packets`, `length`, `interval`) for VLESS, VMess, and Trojan to bypass DPI SNI throttling and filtering.
+  - Profile link support (`fragment=100-200,10-20,tlshello` or `fragment=1`), stored metadata, and global CLI presets (`vortex route preset fragment on/off`).
+- **Clash & Mihomo YAML Subscription Ingestion**:
+  - Zero-dependency parser for Clash and Mihomo YAML proxy definitions supporting VLESS (Reality, WS, gRPC), VMess, Trojan, Shadowsocks, Hysteria 2, TUIC, and WireGuard.
+  - Integrated into `parse_any` for local `.yaml`/`.yml` files, raw text, and base64 subscription feeds.
+- **High-Performance Parallel Probing Engine**:
+  - Replaced sequential node probing in `vortexd` with `tokio::task::JoinSet`, dropping probe latency for 10+ nodes from ~22s down to <1.5s.
+  - Wired `vortex ping` and `vortex best` to display genuine end-to-end multi-layer HTTP delay.
+- **Route Preset CLI Controls**:
+  - Added `vortex route preset <lan|ads|domestic|fragment|proxy_all> <on|off>` for direct toggling without manual TOML editing.
+
+### Fixed
+- **Privilege & File Ownership Safety**:
+  - Fixed permission lockout when alternating between `sudo vortex` and user daemon: implemented `fix_file_ownership` inspecting `SUDO_UID`/`SUDO_GID` on all config and state writes (`.key`, `last`, `mode`, `rules.toml`).
+  - Added real user runtime socket detection for `sudo vortex` (`/run/user/<SUDO_UID>/vortex.sock`).
+- **Sing-Box 1.14 Schema Compliance**:
+  - Removed deprecated `gso` option from tun inbound.
+  - Guarded `geoip-ir` / `geoip-cn` rule-set references in DNS rules when direct domestic mode is toggled.
+- **Subscription Node Disambiguation**:
+  - Subscriptions with identical node names auto-index (`node 2`, `node 3`), and CLI `vortex connect` presents an exact disambiguation table instead of arbitrarily picking the first match.
+- **TUI Signal Safety**:
+  - Replaced unsafe C signal handler with atomic shutdown flag preventing terminal lockups on Ctrl+C.
 
 ## [0.3.0] - 2026-10-08
 
