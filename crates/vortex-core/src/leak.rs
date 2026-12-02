@@ -8,23 +8,59 @@ use tokio::time::timeout;
 
 pub const DEFAULT_STUN_SERVER: &str = "stun.l.google.com:19302";
 
-/// Fetches current public IP via HTTP/HTTPS with a timeout.
-pub async fn fetch_public_ip(timeout_dur: Duration) -> Option<String> {
+pub fn baseline_ip_path() -> std::path::PathBuf {
+    crate::crypto::user_data_dir().join("baseline_ip")
+}
+
+pub fn load_baseline_ip() -> Option<String> {
+    let raw = fs::read_to_string(baseline_ip_path()).ok()?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+pub fn save_baseline_ip(ip: &str) {
+    let trimmed = ip.trim();
+    if trimmed.parse::<std::net::IpAddr>().is_err() {
+        return;
+    }
+    let p = baseline_ip_path();
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+        crate::crypto::fix_file_ownership(parent);
+    }
+    let _ = fs::write(&p, trimmed);
+    crate::crypto::fix_file_ownership(&p);
+}
+
+fn is_local_proxy_reachable() -> bool {
+    std::net::TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], crate::tunnel::PROXY_PORT)),
+        Duration::from_millis(60),
+    )
+    .is_ok()
+}
+
+/// Fetches current public IP via HTTP/HTTPS (using explicit SOCKS5 proxy when specified).
+pub async fn fetch_public_ip_via(proxy: Option<String>, timeout_dur: Duration) -> Option<String> {
     let urls = [
         "https://api.ipify.org",
         "https://icanhazip.com",
         "https://ifconfig.me/ip",
         "http://checkip.amazonaws.com",
     ];
+    let secs = timeout_dur.as_secs().max(2).to_string();
 
     for url in urls {
         let mut cmd = std::process::Command::new("curl");
-        cmd.args([
-            "-fsSL",
-            "--max-time",
-            &timeout_dur.as_secs().max(2).to_string(),
-            url,
-        ]);
+        cmd.args(["-fsSL", "--max-time", &secs]);
+        if let Some(ref p) = proxy {
+            cmd.args(["-x", p]);
+        }
+        cmd.arg(url);
 
         let out = tokio::task::spawn_blocking(move || cmd.output())
             .await
@@ -38,6 +74,16 @@ pub async fn fetch_public_ip(timeout_dur: Duration) -> Option<String> {
         }
     }
     None
+}
+
+/// Fetches current public IP via HTTP/HTTPS, automatically routing through `:1080` in Proxy mode.
+pub async fn fetch_public_ip(timeout_dur: Duration) -> Option<String> {
+    let proxy = if crate::storage::get_mode_preference().is_proxy() && is_local_proxy_reachable() {
+        Some(format!("socks5h://127.0.0.1:{}", crate::tunnel::PROXY_PORT))
+    } else {
+        None
+    };
+    fetch_public_ip_via(proxy, timeout_dur).await
 }
 
 /// Reads DNS nameservers from `/etc/resolv.conf`.
@@ -151,6 +197,27 @@ pub fn test_stun_public_ip(stun_server: &str, timeout_dur: Duration) -> Option<S
     None
 }
 
+fn has_non_tunnel_ipv6_default_route() -> bool {
+    let Ok(out) = std::process::Command::new("ip")
+        .args(["-6", "route", "show", "default"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().any(|line| {
+        let l = line.trim();
+        !l.is_empty()
+            && !l.contains(" dev vx")
+            && !l.contains(" dev tun")
+            && !l.contains(" dev wg")
+            && !l.contains(" dev awg")
+    })
+}
+
 /// Runs the complete leak testing suite.
 pub async fn run_leak_suite(
     is_connected: bool,
@@ -164,18 +231,45 @@ pub async fn run_leak_suite(
         .await
         .unwrap_or_else(|| "127.0.0.1".into());
 
-    let real_ip = cached_real_ip.unwrap_or(&current_ip).to_string();
+    if !is_connected && current_ip != "127.0.0.1" {
+        save_baseline_ip(&current_ip);
+    }
+
+    let baseline_opt = cached_real_ip
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(load_baseline_ip);
+    let real_ip = baseline_opt.clone().unwrap_or_else(|| "unknown".into());
     let exit_ip = current_ip.clone();
 
     if is_connected {
-        let ip_differs = exit_ip != real_ip;
-        let server_matches = active_server.map(|s| s.contains(&exit_ip)).unwrap_or(false);
+        let server_host = active_server
+            .map(|s| crate::shield::parse_endpoint(s).0)
+            .unwrap_or_default();
+        let server_matches = !server_host.is_empty()
+            && (server_host == exit_ip
+                || crate::shield::resolve_server_ips(&server_host, 443)
+                    .iter()
+                    .any(|ip| ip.to_string() == exit_ip));
+        let ip_differs = baseline_opt
+            .as_deref()
+            .map(|b| b != exit_ip && exit_ip != "127.0.0.1")
+            .unwrap_or(false);
 
         if ip_differs || server_matches {
             checks.push(LeakCheckItem {
                 name: "Exit IP Routing".into(),
                 passed: true,
-                details: format!("Encrypted exit endpoint engaged: {exit_ip}"),
+                details: format!("Encrypted exit endpoint engaged: {exit_ip} (ISP: {real_ip})"),
+            });
+        } else if baseline_opt.is_none() && exit_ip != "127.0.0.1" {
+            checks.push(LeakCheckItem {
+                name: "Exit IP Routing".into(),
+                passed: true,
+                details: format!(
+                    "Exit IP detected ({exit_ip}); no disconnected ISP baseline cached yet"
+                ),
             });
         } else {
             checks.push(LeakCheckItem {
@@ -196,13 +290,15 @@ pub async fn run_leak_suite(
     let resolvers = get_system_dns_resolvers();
     let mut dns_leak = false;
     let mut secure_ns_count = 0;
+    let tun_hijacks_dns = crate::tunnel::iface_exists(crate::tunnel::TUN_IF)
+        && !crate::storage::get_mode_preference().is_proxy();
 
     for ns in &resolvers {
-        // If resolver is a local private address (192.168.x.x, 10.x.x.x, 172.16.x.x) while connected,
-        // it indicates queries are leaking to local ISP gateway rather than tunnel/DoH.
-        if is_connected
-            && (ns.starts_with("192.168.") || ns.starts_with("10.") || ns.starts_with("172."))
-        {
+        let is_loopback_stub = ns == "127.0.0.53" || ns == "127.0.0.1" || ns == "::1";
+        let is_private_gw = ns.starts_with("192.168.")
+            || ns.starts_with("10.")
+            || ns.starts_with("172.") && !ns.starts_with("172.19.");
+        if is_connected && is_private_gw && !tun_hijacks_dns && !is_loopback_stub {
             dns_leak = true;
         } else {
             secure_ns_count += 1;
@@ -221,28 +317,33 @@ pub async fn run_leak_suite(
         checks.push(LeakCheckItem {
             name: "DNS Resolver Integrity".into(),
             passed: true,
-            details: format!(
-                "Secure DNS resolvers active: {resolvers:?} ({secure_ns_count} verified)"
-            ),
+            details: if tun_hijacks_dns {
+                format!("All DNS traffic hijacked via TUN ({resolvers:?})")
+            } else {
+                format!("Secure DNS resolvers active: {resolvers:?} ({secure_ns_count} verified)")
+            },
         });
     }
 
     // 3. IPv6 Leak Test
     let v6_reachable = test_ipv6_reachability(Duration::from_millis(1500)).await;
-    let ipv6_leak = is_connected && v6_reachable;
+    let direct_v6_route = tokio::task::spawn_blocking(has_non_tunnel_ipv6_default_route)
+        .await
+        .unwrap_or(false);
+    let ipv6_leak = is_connected && v6_reachable && direct_v6_route && !tun_hijacks_dns;
 
     if ipv6_leak {
         checks.push(LeakCheckItem {
             name: "IPv6 Leak Protection".into(),
             passed: false,
-            details: "IPv6 dual-stack leak detected: cleartext IPv6 packets bypass tunnel!".into(),
+            details: "IPv6 dual-stack leak detected: cleartext IPv6 route bypasses tunnel!".into(),
         });
     } else {
         checks.push(LeakCheckItem {
             name: "IPv6 Leak Protection".into(),
             passed: true,
-            details: if v6_reachable {
-                "IPv6 encapsulated inside tunnel".into()
+            details: if v6_reachable && is_connected {
+                "IPv6 encapsulated or routed inside tunnel".into()
             } else {
                 "IPv6 cleartext path unconditionally blocked".into()
             },

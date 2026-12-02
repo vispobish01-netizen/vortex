@@ -121,6 +121,16 @@ pub struct RulePresets {
     pub fragment_length: String,
     #[serde(default = "default_fragment_interval")]
     pub fragment_interval: String,
+    #[serde(default)]
+    pub ipv6: bool,
+    #[serde(default)]
+    pub fake_dns: bool,
+    #[serde(default = "default_dns_remote")]
+    pub dns_remote: String,
+    #[serde(default = "default_dns_direct")]
+    pub dns_direct: String,
+    #[serde(default = "default_tun_mtu")]
+    pub tun_mtu: u16,
 }
 
 fn default_fragment_length() -> String {
@@ -129,6 +139,18 @@ fn default_fragment_length() -> String {
 
 fn default_fragment_interval() -> String {
     "10-20".to_string()
+}
+
+fn default_dns_remote() -> String {
+    "1.1.1.1".to_string()
+}
+
+fn default_dns_direct() -> String {
+    "local".to_string()
+}
+
+fn default_tun_mtu() -> u16 {
+    1400
 }
 
 impl Default for RulePresets {
@@ -141,6 +163,11 @@ impl Default for RulePresets {
             tls_fragment: false,
             fragment_length: default_fragment_length(),
             fragment_interval: default_fragment_interval(),
+            ipv6: false,
+            fake_dns: false,
+            dns_remote: default_dns_remote(),
+            dns_direct: default_dns_direct(),
+            tun_mtu: default_tun_mtu(),
         }
     }
 }
@@ -347,6 +374,126 @@ impl RulesConfig {
         self.custom_rules.len() != before
     }
 
+    /// Adds a per-process routing rule (`Direct`, `Proxy`, or `Block`).
+    pub fn add_process_rule(&mut self, process: &str, action: RuleAction) -> bool {
+        let proc_name = process.trim().to_string();
+        if proc_name.is_empty() {
+            return false;
+        }
+        let rule_id = match action {
+            RuleAction::Direct => "cli_app_direct",
+            RuleAction::Block => "cli_app_block",
+            _ => "cli_app_proxy",
+        };
+        if let Some(existing) = self.custom_rules.iter_mut().find(|r| r.id == rule_id) {
+            if !existing
+                .process_names
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&proc_name))
+            {
+                existing.process_names.push(proc_name);
+                return true;
+            }
+            return false;
+        }
+        self.custom_rules.push(RuleItem {
+            id: rule_id.to_string(),
+            description: Some(format!("Per-application {:?} rules", action)),
+            enabled: true,
+            action,
+            process_names: vec![proc_name],
+            ..Default::default()
+        });
+        true
+    }
+
+    /// Removes a rule by exact ID or 1-based rule index, or strips a matching domain/process entry.
+    pub fn remove_rule(&mut self, target: &str) -> bool {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Ok(idx1) = trimmed.parse::<usize>() {
+            if idx1 >= 1 && idx1 <= self.custom_rules.len() {
+                self.custom_rules.remove(idx1 - 1);
+                return true;
+            }
+        }
+        let before = self.custom_rules.len();
+        self.custom_rules.retain(|r| r.id != trimmed);
+        if self.custom_rules.len() != before {
+            return true;
+        }
+        let mut removed = false;
+        for r in &mut self.custom_rules {
+            let db = r.domains.len();
+            r.domains.retain(|d| {
+                let s = match d {
+                    DomainMatcher::Exact(x)
+                    | DomainMatcher::Suffix(x)
+                    | DomainMatcher::Keyword(x)
+                    | DomainMatcher::Regex(x) => x.as_str(),
+                };
+                !s.eq_ignore_ascii_case(trimmed)
+            });
+            let pb = r.process_names.len();
+            r.process_names.retain(|p| !p.eq_ignore_ascii_case(trimmed));
+            if r.domains.len() != db || r.process_names.len() != pb {
+                removed = true;
+            }
+        }
+        self.custom_rules.retain(|r| {
+            !r.domains.is_empty()
+                || !r.ip_cidrs.is_empty()
+                || !r.process_names.is_empty()
+                || !r.ports.is_empty()
+                || !r.geoip.is_empty()
+                || !r.geosite.is_empty()
+                || !r.uids.is_empty()
+                || !r.cgroups.is_empty()
+                || !r.protocols.is_empty()
+        });
+        removed
+    }
+
+    /// Toggles a boolean routing preset by name (`bypass_lan`, `block_ads`, `direct_domestic`, `proxy_all`, `tls_fragment`, `ipv6`, `fake_dns`).
+    pub fn toggle_preset(&mut self, key: &str) -> Result<bool, String> {
+        let val = match key.trim().to_ascii_lowercase().as_str() {
+            "bypass_lan" | "lan" => {
+                self.presets.bypass_lan = !self.presets.bypass_lan;
+                self.presets.bypass_lan
+            }
+            "block_ads" | "ads" => {
+                self.presets.block_ads = !self.presets.block_ads;
+                self.presets.block_ads
+            }
+            "direct_domestic" | "domestic" => {
+                self.presets.direct_domestic = !self.presets.direct_domestic;
+                self.presets.direct_domestic
+            }
+            "proxy_all" | "global" => {
+                self.presets.proxy_all = !self.presets.proxy_all;
+                self.presets.proxy_all
+            }
+            "tls_fragment" | "fragment" => {
+                self.presets.tls_fragment = !self.presets.tls_fragment;
+                self.presets.tls_fragment
+            }
+            "ipv6" | "v6" => {
+                self.presets.ipv6 = !self.presets.ipv6;
+                self.presets.ipv6
+            }
+            "fake_dns" | "fakedns" => {
+                self.presets.fake_dns = !self.presets.fake_dns;
+                self.presets.fake_dns
+            }
+            other => {
+                return Err(format!("Unknown routing preset '{other}'"));
+            }
+        };
+        Ok(val)
+    }
+
     pub fn to_legacy_routing_config(&self) -> crate::model::RoutingConfig {
         let mut direct_domains = Vec::new();
         let mut blocked_domains = Vec::new();
@@ -452,6 +599,12 @@ impl RulesConfig {
             if !r.enabled {
                 continue;
             }
+            if r.id == "bypass_local" && !self.presets.bypass_lan {
+                continue;
+            }
+            if r.id == "block_telemetry" && !self.presets.block_ads {
+                continue;
+            }
 
             let mut obj = serde_json::Map::new();
 
@@ -525,7 +678,31 @@ impl RulesConfig {
                 obj.insert("rule_set".into(), serde_json::json!(rule_set_tags));
             }
             if !r.ports.is_empty() {
-                obj.insert("port".into(), serde_json::json!(r.ports));
+                let mut single_ports: Vec<u16> = Vec::new();
+                let mut port_ranges: Vec<String> = Vec::new();
+                for spec in &r.ports {
+                    let s = spec.trim();
+                    if let Ok(p) = s.parse::<u16>() {
+                        single_ports.push(p);
+                    } else if let Some((a, b)) = s.split_once('-').or_else(|| s.split_once(':')) {
+                        if let (Ok(start), Ok(end)) =
+                            (a.trim().parse::<u16>(), b.trim().parse::<u16>())
+                        {
+                            let (lo, hi) = if start <= end {
+                                (start, end)
+                            } else {
+                                (end, start)
+                            };
+                            port_ranges.push(format!("{lo}:{hi}"));
+                        }
+                    }
+                }
+                if !single_ports.is_empty() {
+                    obj.insert("port".into(), serde_json::json!(single_ports));
+                }
+                if !port_ranges.is_empty() {
+                    obj.insert("port_range".into(), serde_json::json!(port_ranges));
+                }
             }
             if !r.protocols.is_empty() {
                 obj.insert("network".into(), serde_json::json!(r.protocols));
@@ -539,9 +716,8 @@ impl RulesConfig {
             if !r.cgroups.is_empty() {
                 obj.insert("cgroup_path".into(), serde_json::json!(r.cgroups));
             }
-            if let Some(mark) = r.fwmark {
-                obj.insert("wifi_ssid".into(), serde_json::json!(mark));
-            }
+            // Note: sing-box 1.14.x route rules have no numeric fwmark matcher (`wifi_ssid` expects string SSIDs).
+            // Omit `r.fwmark` from rule JSON to prevent schema FATAL errors.
 
             rules.push(serde_json::Value::Object(obj));
         }
@@ -569,7 +745,11 @@ impl RulesConfig {
             let is_private_ip = if let Ok(ip) = t.parse::<IpAddr>() {
                 match ip {
                     IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-                    IpAddr::V6(v6) => v6.is_loopback(),
+                    IpAddr::V6(v6) => {
+                        v6.is_loopback()
+                            || v6.is_unicast_link_local()
+                            || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    }
                 }
             } else {
                 false
@@ -606,6 +786,12 @@ impl RulesConfig {
         // 2. Evaluate Custom Rules sequentially
         for (idx, r) in self.custom_rules.iter().enumerate() {
             if !r.enabled {
+                continue;
+            }
+            if r.id == "bypass_local" && !self.presets.bypass_lan {
+                continue;
+            }
+            if r.id == "block_telemetry" && !self.presets.block_ads {
                 continue;
             }
 
@@ -646,13 +832,10 @@ impl RulesConfig {
                 }
             }
 
-            // Match IP CIDR prefix or exact IP
+            // Match IP CIDR prefix or exact IP using proper bitmask arithmetic
             if !matched && !r.ip_cidrs.is_empty() {
                 for cidr in &r.ip_cidrs {
-                    if t == *cidr
-                        || (cidr.contains('/')
-                            && t.starts_with(cidr.split('/').next().unwrap_or("")))
-                    {
+                    if ip_matches_cidr(&t, cidr) {
                         matched = true;
                         reason = format!("IP/CIDR match '{cidr}'");
                         break;
@@ -660,9 +843,14 @@ impl RulesConfig {
                 }
             }
 
-            // Match port
+            // Match port or port range
             if !matched && !r.ports.is_empty() {
-                if let Some(ref p_str) = port_str {
+                if let Some(p_num) = port {
+                    if r.ports.iter().any(|spec| port_matches_spec(p_num, spec)) {
+                        matched = true;
+                        reason = format!("destination port match '{p_num}'");
+                    }
+                } else if let Some(ref p_str) = port_str {
                     if r.ports.contains(p_str) {
                         matched = true;
                         reason = format!("destination port match '{p_str}'");
@@ -721,6 +909,60 @@ impl RulesConfig {
             reason: "No explicit rule matched; applying global proxy_all default".into(),
         }
     }
+}
+
+/// Checks whether a parsed or string IP falls within a CIDR (`10.0.0.0/8` or `2001:db8::/32`).
+pub fn ip_matches_cidr(target: &str, cidr: &str) -> bool {
+    let target = target.trim();
+    let cidr = cidr.trim();
+    if target == cidr {
+        return true;
+    }
+    let Ok(ip) = target.parse::<IpAddr>() else {
+        return false;
+    };
+    let Some((net_str, prefix_str)) = cidr.split_once('/') else {
+        return cidr.parse::<IpAddr>().map(|c| c == ip).unwrap_or(false);
+    };
+    let Ok(net_ip) = net_str.trim().parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix) = prefix_str.trim().parse::<u32>() else {
+        return false;
+    };
+    match (ip, net_ip) {
+        (IpAddr::V4(a), IpAddr::V4(b)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                !0u32 << (32 - prefix)
+            };
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) if prefix <= 128 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                !0u128 << (128 - prefix)
+            };
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn port_matches_spec(port: u16, spec: &str) -> bool {
+    let s = spec.trim();
+    if let Ok(exact) = s.parse::<u16>() {
+        return port == exact;
+    }
+    if let Some((a, b)) = s.split_once('-').or_else(|| s.split_once(':')) {
+        if let (Ok(lo), Ok(hi)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
+            let (start, end) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+            return port >= start && port <= end;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -847,5 +1089,48 @@ mod tests {
         assert!(cleared.direct_domains.contains(&"local".to_string()));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_ports_cidr_bitmask_and_preset_controls() {
+        let mut cfg = RulesConfig::default();
+        assert!(cfg.add_process_rule("firefox", RuleAction::Direct));
+        assert!(!cfg.add_process_rule("firefox", RuleAction::Direct));
+        let exp_app = cfg.explain("example.com", None, None, Some("firefox"));
+        assert_eq!(exp_app.action, RuleAction::Direct);
+
+        cfg.custom_rules.push(RuleItem {
+            id: "cidr_and_port".into(),
+            description: None,
+            enabled: true,
+            action: RuleAction::Block,
+            ports: vec!["8080".into(), "9000-9100".into()],
+            ip_cidrs: vec!["198.51.100.0/24".into(), "2001:db8:abcd::/48".into()],
+            ..Default::default()
+        });
+
+        let sb = cfg.to_singbox_rules();
+        let rule = sb
+            .iter()
+            .find(|r| r.get("port_range").is_some())
+            .expect("should convert range to port_range");
+        assert_eq!(rule["port"], serde_json::json!([8080]));
+        assert_eq!(rule["port_range"], serde_json::json!(["9000:9100"]));
+        assert!(rule.get("wifi_ssid").is_none());
+
+        assert!(ip_matches_cidr("198.51.100.42", "198.51.100.0/24"));
+        assert!(!ip_matches_cidr("198.51.101.42", "198.51.100.0/24"));
+        assert!(ip_matches_cidr(
+            "2001:db8:abcd:0001::5",
+            "2001:db8:abcd::/48"
+        ));
+        assert!(!ip_matches_cidr("2001:db8:ffff::5", "2001:db8:abcd::/48"));
+
+        assert!(cfg.explain("198.51.100.25", None, None, None).matched);
+        assert!(cfg.explain("some-host", None, Some(9050), None).matched);
+
+        assert!(cfg.toggle_preset("ipv6").unwrap());
+        assert!(cfg.presets.ipv6);
+        assert!(cfg.remove_rule("cidr_and_port"));
     }
 }

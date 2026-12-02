@@ -1,14 +1,28 @@
-use crate::crypto::{decrypt_secret, encrypt_secret, get_or_create_master_key, user_config_dir};
+use crate::crypto::{decrypt_auto, encrypt_fast, user_config_dir};
 use crate::error::VortexError;
 use crate::model::{Auth, Kind, OperationalMode, Profile, Subscription};
 use crate::parser::parse_any;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+type CachedProfileEntry = (Option<SystemTime>, u64, Profile);
+
+fn profile_cache() -> &'static Mutex<HashMap<PathBuf, CachedProfileEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedProfileEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_profile_cache(path: &Path) {
+    if let Ok(mut guard) = profile_cache().lock() {
+        guard.remove(path);
+    }
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -134,12 +148,12 @@ struct StoredProfile {
     pub payload_kind: crate::model::ProfilePayloadKind,
 }
 
-pub fn save_profile(p: &Profile) -> Result<(), VortexError> {
-    ensure_dirs()?;
-    let key = get_or_create_master_key()?;
+pub fn save_profile_to_dir(p: &Profile, dir: &Path) -> Result<(), VortexError> {
+    fs::create_dir_all(dir)?;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    crate::crypto::fix_file_ownership(dir);
 
-    // Encrypt sensitive config data
-    let enc_bytes = encrypt_secret(&p.data, &key)?;
+    let enc_bytes = encrypt_fast(&p.data)?;
     let enc_b64 = base64::engine::general_purpose::STANDARD.encode(enc_bytes);
 
     let stored = StoredProfile {
@@ -161,24 +175,41 @@ pub fn save_profile(p: &Profile) -> Result<(), VortexError> {
     };
 
     let json = serde_json::to_string_pretty(&stored)?;
-    let path = profiles_dir().join(format!("{}.json", p.id));
+    let path = dir.join(format!("{}.json", p.id));
     atomic_write(&path, json.as_bytes())?;
+    invalidate_profile_cache(&path);
     Ok(())
 }
 
+pub fn save_profile(p: &Profile) -> Result<(), VortexError> {
+    ensure_dirs()?;
+    save_profile_to_dir(p, &profiles_dir())
+}
+
 pub fn load_profile_from_path(path: &Path) -> Result<Profile, VortexError> {
+    let meta = fs::metadata(path).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+
+    if let Ok(guard) = profile_cache().lock() {
+        if let Some((c_mtime, c_size, c_prof)) = guard.get(path) {
+            if *c_mtime == mtime && *c_size == size {
+                return Ok(c_prof.clone());
+            }
+        }
+    }
+
     let content = fs::read_to_string(path)?;
 
-    // 1. Prefer encrypted StoredProfile format
+    // 1. Prefer encrypted StoredProfile format (x25519 fast or legacy scrypt fallback)
     if let Ok(stored) = serde_json::from_str::<StoredProfile>(&content) {
         let data_opt = if let Some(enc_b64) = stored.encrypted_data {
-            let key = get_or_create_master_key()?;
             let enc_bytes = base64::engine::general_purpose::STANDARD
                 .decode(enc_b64)
                 .map_err(|e| {
                     VortexError::Crypto(format!("Invalid base64 in encrypted data: {e}"))
                 })?;
-            Some(decrypt_secret(&enc_bytes, &key)?)
+            Some(decrypt_auto(&enc_bytes)?)
         } else {
             stored.plaintext_data
         };
@@ -202,6 +233,9 @@ pub fn load_profile_from_path(path: &Path) -> Result<Profile, VortexError> {
                 ..Default::default()
             };
             p.populate_metadata();
+            if let Ok(mut guard) = profile_cache().lock() {
+                guard.insert(path.to_path_buf(), (mtime, size, p.clone()));
+            }
             return Ok(p);
         }
     }
@@ -209,6 +243,9 @@ pub fn load_profile_from_path(path: &Path) -> Result<Profile, VortexError> {
     // 2. Fallback: legacy plaintext Profile JSON (e.g. older /etc/vortex/profiles/*.json)
     let mut legacy: Profile = serde_json::from_str(&content)?;
     legacy.populate_metadata();
+    if let Ok(mut guard) = profile_cache().lock() {
+        guard.insert(path.to_path_buf(), (mtime, size, legacy.clone()));
+    }
     Ok(legacy)
 }
 
@@ -265,6 +302,7 @@ pub fn load_all() -> Vec<Profile> {
 
 pub fn remove(id: &str) -> Result<(), VortexError> {
     let path = profiles_dir().join(format!("{id}.json"));
+    invalidate_profile_cache(&path);
     if path.exists() {
         fs::remove_file(path)?;
     }
@@ -274,6 +312,7 @@ pub fn remove(id: &str) -> Result<(), VortexError> {
         .is_none()
     {
         let sys_path = Path::new("/etc/vortex/profiles").join(format!("{id}.json"));
+        invalidate_profile_cache(&sys_path);
         if sys_path.exists() {
             let _ = fs::remove_file(sys_path);
         }
@@ -466,11 +505,99 @@ pub fn import(raw: &str) -> Result<usize, VortexError> {
     Ok(count)
 }
 
-fn fetch_subscription_nodes(url: &str) -> Result<Vec<Profile>, VortexError> {
-    let output = std::process::Command::new("curl")
-        .args(["-fsSL", "--max-time", "20", "-A", "vortex/0.3", url])
-        .output()
+#[derive(Default, Debug, Clone)]
+struct SubFetchMeta {
+    upload_bytes: Option<u64>,
+    download_bytes: Option<u64>,
+    total_bytes: Option<u64>,
+    expire_at: Option<u64>,
+    title: Option<String>,
+}
+
+fn parse_subscription_headers(raw_headers: &str) -> SubFetchMeta {
+    let mut meta = SubFetchMeta::default();
+    for line in raw_headers.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if key == "subscription-userinfo" {
+            for part in val.split(';') {
+                if let Some((pk, pv)) = part.trim().split_once('=') {
+                    let num = pv.trim().parse::<u64>().ok();
+                    match pk.trim().to_ascii_lowercase().as_str() {
+                        "upload" => meta.upload_bytes = num,
+                        "download" => meta.download_bytes = num,
+                        "total" => meta.total_bytes = num,
+                        "expire" => meta.expire_at = num,
+                        _ => {}
+                    }
+                }
+            }
+        } else if key == "profile-title" && meta.title.is_none() {
+            if let Some(b64) = val.strip_prefix("base64:") {
+                if let Ok(decoded) = crate::parser::decode_base64_flexible(b64.trim()) {
+                    if let Ok(s) = String::from_utf8(decoded) {
+                        let t = s.trim().to_string();
+                        if !t.is_empty() {
+                            meta.title = Some(t);
+                        }
+                    }
+                }
+            } else if !val.is_empty() {
+                meta.title = Some(val.to_string());
+            }
+        }
+    }
+    meta
+}
+
+fn fetch_subscription_nodes(url: &str) -> Result<(Vec<Profile>, SubFetchMeta), VortexError> {
+    let hdr_path = std::env::temp_dir().join(format!(
+        "vortex_sub_hdr_{}_{}.txt",
+        std::process::id(),
+        now_secs()
+    ));
+    let hdr_str = hdr_path.to_string_lossy().to_string();
+
+    let run_curl = |proxy: Option<&str>| {
+        let mut cmd = std::process::Command::new("curl");
+        cmd.args([
+            "-fsSL",
+            "--max-time",
+            "20",
+            "-A",
+            "vortex/0.4",
+            "--dump-header",
+            &hdr_str,
+        ]);
+        if let Some(p) = proxy {
+            cmd.args(["-x", p]);
+        }
+        cmd.arg(url).output()
+    };
+
+    let mut output = run_curl(None)
         .map_err(|e| VortexError::Network(format!("Failed to fetch subscription: {e}")))?;
+
+    if !output.status.success()
+        && std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], crate::tunnel::PROXY_PORT)),
+            std::time::Duration::from_millis(80),
+        )
+        .is_ok()
+    {
+        let proxy_url = format!("socks5h://127.0.0.1:{}", crate::tunnel::PROXY_PORT);
+        if let Ok(retry_out) = run_curl(Some(&proxy_url)) {
+            if retry_out.status.success() {
+                output = retry_out;
+            }
+        }
+    }
+
+    let raw_hdr = fs::read_to_string(&hdr_path).unwrap_or_default();
+    let _ = fs::remove_file(&hdr_path);
 
     if !output.status.success() {
         let err_msg = format!(
@@ -480,47 +607,112 @@ fn fetch_subscription_nodes(url: &str) -> Result<Vec<Profile>, VortexError> {
         return Err(VortexError::Network(err_msg));
     }
 
+    let meta = parse_subscription_headers(&raw_hdr);
     let body = String::from_utf8_lossy(&output.stdout).to_string();
-    parse_any(&body)
+    let nodes = parse_any(&body)?;
+    Ok((nodes, meta))
 }
 
 fn replace_sub_profiles(sub_id: &str, nodes: Vec<Profile>) -> Result<usize, VortexError> {
     let existing = load_all();
     let active_id = crate::tunnel::load_session().map(|s| s.id);
-    for p in &existing {
-        if p.sub_id.as_deref() == Some(sub_id) && active_id.as_deref() != Some(&p.id) {
-            let _ = remove(&p.id);
+
+    let mut old_sub_profiles: Vec<Profile> = Vec::new();
+    let mut ids: HashSet<String> = HashSet::new();
+    let mut other_data: HashSet<String> = HashSet::new();
+
+    for p in existing {
+        if p.sub_id.as_deref() == Some(sub_id) {
+            old_sub_profiles.push(p);
+        } else {
+            ids.insert(p.id.clone());
+            other_data.insert(p.data.clone());
         }
     }
 
-    let remaining = load_all();
-    let mut ids: HashSet<String> = remaining.iter().map(|p| p.id.clone()).collect();
-    let mut data_set: HashSet<String> = remaining.iter().map(|p| p.data.clone()).collect();
+    let mut seen_data: HashSet<String> = other_data;
+    let mut kept_ids: HashSet<String> = HashSet::new();
     let mut imported_count = 0;
 
     for mut p in nodes {
-        if data_set.contains(&p.data) {
+        if seen_data.contains(&p.data) {
             continue;
         }
         p.sub_id = Some(sub_id.to_string());
-        let base_id = format!("{sub_id}-{}", slug(&p.name));
-        let mut id = base_id.clone();
-        let mut idx = 2;
-        while ids.contains(&id) || profiles_dir().join(format!("{id}.json")).exists() {
-            id = format!("{base_id}-{idx}");
-            idx += 1;
+
+        // Match an existing profile from this subscription to preserve stable ID, auth, tags, created_at
+        let matched_pos = old_sub_profiles
+            .iter()
+            .position(|old| !kept_ids.contains(&old.id) && old.data == p.data)
+            .or_else(|| {
+                old_sub_profiles.iter().position(|old| {
+                    !kept_ids.contains(&old.id)
+                        && old.server == p.server
+                        && old.kind == p.kind
+                        && old.name == p.name
+                })
+            });
+
+        if let Some(pos) = matched_pos {
+            let old = &old_sub_profiles[pos];
+            p.id = old.id.clone();
+            p.created_at = old.created_at.or(Some(now_secs()));
+            p.updated_at = Some(now_secs());
+            if p.auth.is_none() {
+                p.auth = old.auth.clone();
+            }
+            if p.tags.is_empty() {
+                p.tags = old.tags.clone();
+            }
+            if p.group.is_none() {
+                p.group = old.group.clone();
+            }
+            if p.engine == crate::model::CoreEngine::Auto
+                && old.engine != crate::model::CoreEngine::Auto
+            {
+                p.engine = old.engine;
+            }
+            kept_ids.insert(p.id.clone());
+            ids.insert(p.id.clone());
+        } else {
+            let base_id = format!("{sub_id}-{}", slug(&p.name));
+            let mut id = base_id.clone();
+            let mut idx = 2;
+            while ids.contains(&id)
+                || old_sub_profiles.iter().any(|o| {
+                    !kept_ids.contains(&o.id)
+                        && o.id == id
+                        && active_id.as_deref() == Some(id.as_str())
+                })
+                || (profiles_dir().join(format!("{id}.json")).exists()
+                    && !old_sub_profiles
+                        .iter()
+                        .any(|o| o.id == id && !kept_ids.contains(&o.id)))
+            {
+                id = format!("{base_id}-{idx}");
+                idx += 1;
+            }
+            if idx > 2 {
+                p.name = format!("{} {}", p.name, idx - 1);
+            }
+            p.id = id.clone();
+            p.created_at = Some(now_secs());
+            p.updated_at = Some(now_secs());
+            kept_ids.insert(id.clone());
+            ids.insert(id);
         }
-        if idx > 2 {
-            p.name = format!("{} {}", p.name, idx - 1);
-        }
-        p.id = id.clone();
-        p.created_at = Some(now_secs());
-        p.updated_at = Some(now_secs());
+
         save_profile(&p)?;
-        ids.insert(id);
-        data_set.insert(p.data.clone());
+        seen_data.insert(p.data.clone());
         imported_count += 1;
     }
+
+    for old in old_sub_profiles {
+        if !kept_ids.contains(&old.id) && active_id.as_deref() != Some(&old.id) {
+            let _ = remove(&old.id);
+        }
+    }
+
     Ok(imported_count)
 }
 
@@ -545,17 +737,12 @@ pub fn add_sub(url: &str, name: Option<&str>) -> Result<(Subscription, usize), V
         id
     };
 
-    let nodes = match fetch_subscription_nodes(url) {
+    let (nodes, meta) = match fetch_subscription_nodes(url) {
         Ok(n) => n,
         Err(e) => {
-            let failed_sub = Subscription {
-                id: sub_id.clone(),
-                name: sub_name,
-                url: url.to_string(),
-                count: 0,
-                updated: Some(now_secs()),
-                error: Some(e.to_string()),
-            };
+            let mut failed_sub = Subscription::new(sub_id.clone(), sub_name, url.to_string());
+            failed_sub.updated = Some(now_secs());
+            failed_sub.error = Some(e.to_string());
             if let Some(pos) = existing_pos {
                 subs[pos] = failed_sub;
             } else {
@@ -566,18 +753,24 @@ pub fn add_sub(url: &str, name: Option<&str>) -> Result<(Subscription, usize), V
         }
     };
 
+    if name.filter(|s| !s.trim().is_empty()).is_none() {
+        if let Some(title) = meta.title {
+            sub_name = title;
+        }
+    }
+
     let imported_count = replace_sub_profiles(&sub_id, nodes)?;
 
-    let sub = Subscription {
-        id: sub_id,
-        name: sub_name,
-        url: url.to_string(),
-        count: imported_count,
-        updated: Some(now_secs()),
-        error: None,
-    };
+    let mut sub = Subscription::new(sub_id, sub_name, url.to_string());
+    sub.count = imported_count;
+    sub.updated = Some(now_secs());
+    sub.upload_bytes = meta.upload_bytes;
+    sub.download_bytes = meta.download_bytes;
+    sub.total_bytes = meta.total_bytes;
+    sub.expire_at = meta.expire_at;
 
     if let Some(pos) = subs.iter().position(|s| s.id == sub.id) {
+        sub.auto_update_hours = subs[pos].auto_update_hours;
         subs[pos] = sub.clone();
     } else {
         subs.push(sub.clone());
@@ -595,7 +788,18 @@ pub fn update_sub(id_or_url: &str) -> Result<(Subscription, usize), VortexError>
         .cloned()
         .ok_or_else(|| VortexError::NotFound(format!("subscription '{id_or_url}' not found")))?;
 
-    let nodes = fetch_subscription_nodes(&sub.url)?;
+    let (nodes, meta) = match fetch_subscription_nodes(&sub.url) {
+        Ok(res) => res,
+        Err(e) => {
+            let mut all_subs = load_subs();
+            if let Some(pos) = all_subs.iter().position(|s| s.id == sub.id) {
+                all_subs[pos].updated = Some(now_secs());
+                all_subs[pos].error = Some(e.to_string());
+                let _ = save_subs(&all_subs);
+            }
+            return Err(e);
+        }
+    };
     let count = replace_sub_profiles(&sub.id, nodes)?;
 
     let mut subs = load_subs();
@@ -603,6 +807,18 @@ pub fn update_sub(id_or_url: &str) -> Result<(Subscription, usize), VortexError>
     updated_sub.count = count;
     updated_sub.updated = Some(now_secs());
     updated_sub.error = None;
+    if meta.upload_bytes.is_some() {
+        updated_sub.upload_bytes = meta.upload_bytes;
+    }
+    if meta.download_bytes.is_some() {
+        updated_sub.download_bytes = meta.download_bytes;
+    }
+    if meta.total_bytes.is_some() {
+        updated_sub.total_bytes = meta.total_bytes;
+    }
+    if meta.expire_at.is_some() {
+        updated_sub.expire_at = meta.expire_at;
+    }
     if let Some(pos) = subs.iter().position(|s| s.id == updated_sub.id) {
         subs[pos] = updated_sub.clone();
     }
@@ -621,20 +837,41 @@ pub fn update_all_subs() -> Result<SubUpdateResults, VortexError> {
     }
     let mut results = Vec::new();
     for sub in subs {
-        match fetch_subscription_nodes(&sub.url)
-            .and_then(|nodes| replace_sub_profiles(&sub.id, nodes))
-        {
-            Ok(count) => {
+        match fetch_subscription_nodes(&sub.url).and_then(|(nodes, meta)| {
+            let count = replace_sub_profiles(&sub.id, nodes)?;
+            Ok((count, meta))
+        }) {
+            Ok((count, meta)) => {
                 let mut all_subs = load_subs();
                 if let Some(pos) = all_subs.iter().position(|s| s.id == sub.id) {
                     all_subs[pos].count = count;
                     all_subs[pos].updated = Some(now_secs());
                     all_subs[pos].error = None;
+                    if meta.upload_bytes.is_some() {
+                        all_subs[pos].upload_bytes = meta.upload_bytes;
+                    }
+                    if meta.download_bytes.is_some() {
+                        all_subs[pos].download_bytes = meta.download_bytes;
+                    }
+                    if meta.total_bytes.is_some() {
+                        all_subs[pos].total_bytes = meta.total_bytes;
+                    }
+                    if meta.expire_at.is_some() {
+                        all_subs[pos].expire_at = meta.expire_at;
+                    }
                     let _ = save_subs(&all_subs);
                 }
                 results.push((sub.name, Ok(count)));
             }
-            Err(e) => results.push((sub.name, Err(e))),
+            Err(e) => {
+                let mut all_subs = load_subs();
+                if let Some(pos) = all_subs.iter().position(|s| s.id == sub.id) {
+                    all_subs[pos].updated = Some(now_secs());
+                    all_subs[pos].error = Some(e.to_string());
+                    let _ = save_subs(&all_subs);
+                }
+                results.push((sub.name, Err(e)));
+            }
         }
     }
     Ok(results)
@@ -699,5 +936,16 @@ mod tests {
         remove("test-secure-node").unwrap();
         std::env::remove_var("VORTEX_CONFIG_DIR");
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_parse_subscription_headers_userinfo() {
+        let raw = "HTTP/2 200\r\ncontent-type: text/plain\r\nsubscription-userinfo: upload=1024; download=2048000; total=10737418240; expire=1790000000\r\nprofile-title: base64:Vm9ydGV4IFZJUA==\r\n\r\n";
+        let meta = parse_subscription_headers(raw);
+        assert_eq!(meta.upload_bytes, Some(1024));
+        assert_eq!(meta.download_bytes, Some(2048000));
+        assert_eq!(meta.total_bytes, Some(10737418240));
+        assert_eq!(meta.expire_at, Some(1790000000));
+        assert_eq!(meta.title.as_deref(), Some("Vortex VIP"));
     }
 }

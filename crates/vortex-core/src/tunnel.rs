@@ -15,7 +15,7 @@ use std::{
 };
 
 pub const RUN: &str = "/run/vortex";
-const TUN_IF: &str = "vx0";
+pub const TUN_IF: &str = "vx0";
 pub const PROXY_PORT: u16 = 1080;
 pub const ROUTING_FILE: &str = "/etc/vortex/routing.json";
 
@@ -88,9 +88,11 @@ fn write_session(s: &Session) -> Result<()> {
     let path = sess_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
+        crate::crypto::fix_file_ownership(parent);
     }
     fs::write(&path, serde_json::to_string(s)?)?;
     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+    crate::crypto::fix_file_ownership(&path);
     Ok(())
 }
 
@@ -98,9 +100,11 @@ fn write_session(s: &Session) -> Result<()> {
 pub fn write_secret_path(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
+        crate::crypto::fix_file_ownership(parent);
     }
     fs::write(path, content)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    crate::crypto::fix_file_ownership(path);
     Ok(())
 }
 
@@ -326,8 +330,8 @@ pub fn bytes(iface: &str) -> Option<(u64, u64)> {
         }
     }
 
-    // 4. Query WireGuard / Amnezia CLI
-    if iface.starts_with("wg") || iface.starts_with("awg") || iface == "vx0" {
+    // 4. Query WireGuard / Amnezia CLI only for wg*/awg* interfaces
+    if iface.starts_with("wg") || iface.starts_with("awg") {
         if let Some((rx, tx)) = query_wg_traffic(iface) {
             if rx > 0 || tx > 0 {
                 return Some((rx, tx));
@@ -374,13 +378,37 @@ pub fn public_ip() -> String {
         .unwrap_or_else(|| "unreachable".into())
 }
 
+fn clash_http_request(method: &str, path: &str, timeout_ms: u64) -> Option<(u16, Vec<u8>)> {
+    use std::net::{SocketAddr, TcpStream};
+
+    let addr: SocketAddr = "127.0.0.1:9090".parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(80)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
+
+    let req =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).ok()?;
+
+    let hdr_end = response.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let header_str = String::from_utf8_lossy(&response[..hdr_end]);
+    let status = header_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = response[hdr_end + 4..].to_vec();
+    Some((status, body))
+}
+
 pub fn active_flows() -> Vec<ActiveFlow> {
-    if let Ok(o) = Command::new("curl")
-        .args(["-s", "--max-time", "1", "http://127.0.0.1:9090/connections"])
-        .output()
-    {
-        if o.status.success() {
-            if let Ok(val) = serde_json::from_slice::<Value>(&o.stdout) {
+    if let Some((status, body)) = clash_http_request("GET", "/connections", 200) {
+        if (200..300).contains(&status) {
+            if let Ok(val) = serde_json::from_slice::<Value>(&body) {
                 if let Some(conns) = val["connections"].as_array() {
                     let mut flows = vec![];
                     for c in conns {
@@ -435,36 +463,43 @@ pub fn active_flows() -> Vec<ActiveFlow> {
     }
 
     let mut flows = vec![];
-    if let Ok(o) = Command::new("ss")
-        .args(["-ntp", "state", "established"])
-        .output()
-    {
-        if o.status.success() {
-            let text = String::from_utf8_lossy(&o.stdout);
-            for l in text.lines().skip(1) {
-                let parts: Vec<&str> = l.split_whitespace().collect();
-                if parts.len() >= 4 {
-                    let local = parts.get(2).unwrap_or(&"");
-                    let peer = parts.get(3).unwrap_or(&"");
-                    let proc_info = parts.get(4).unwrap_or(&"");
-                    let proc_name = if let Some((_, rest)) = proc_info.split_once("users:((\"") {
-                        rest.split_once('"').map(|(n, _)| n).unwrap_or("unknown")
-                    } else {
-                        "kernel"
-                    };
+    for ss_args in [
+        ["-ntup", "state", "established"].as_slice(),
+        ["-ntp", "state", "established"].as_slice(),
+    ] {
+        if let Ok(o) = Command::new("ss").args(ss_args).output() {
+            if o.status.success() {
+                let text = String::from_utf8_lossy(&o.stdout);
+                for l in text.lines().skip(1) {
+                    let parts: Vec<&str> = l.split_whitespace().collect();
+                    if parts.len() >= 4 {
+                        let proto = if l.starts_with("udp") { "udp" } else { "tcp" };
+                        let local = parts.get(2).unwrap_or(&"");
+                        let peer = parts.get(3).unwrap_or(&"");
+                        let proc_info = parts.get(4).unwrap_or(&"");
+                        let proc_name = if let Some((_, rest)) = proc_info.split_once("users:((\"")
+                        {
+                            rest.split_once('"').map(|(n, _)| n).unwrap_or("unknown")
+                        } else {
+                            "kernel"
+                        };
 
-                    flows.push(ActiveFlow {
-                        id: format!("{local}->{peer}"),
-                        network: "tcp".into(),
-                        host: "".into(),
-                        destination: peer.to_string(),
-                        source: local.to_string(),
-                        process: proc_name.to_string(),
-                        upload: 0,
-                        download: 0,
-                        duration_secs: None,
-                        rule: None,
-                    });
+                        flows.push(ActiveFlow {
+                            id: format!("{local}->{peer}"),
+                            network: proto.into(),
+                            host: "".into(),
+                            destination: peer.to_string(),
+                            source: local.to_string(),
+                            process: proc_name.to_string(),
+                            upload: 0,
+                            download: 0,
+                            duration_secs: None,
+                            rule: None,
+                        });
+                    }
+                }
+                if !flows.is_empty() {
+                    break;
                 }
             }
         }
@@ -472,19 +507,20 @@ pub fn active_flows() -> Vec<ActiveFlow> {
     flows
 }
 
-/// Terminates an active connection flow by ID via sing-box controller.
+/// Terminates an active connection flow by ID via sing-box Clash controller.
 pub fn kill_flow(id: &str) -> Result<()> {
-    if !id.is_empty() {
-        let _ = Command::new("curl")
-            .args([
-                "-s",
-                "-X",
-                "DELETE",
-                &format!("http://127.0.0.1:9090/connections/{id}"),
-            ])
-            .output();
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("flow ID cannot be empty");
     }
-    Ok(())
+    let path = format!("/connections/{trimmed}");
+    match clash_http_request("DELETE", &path, 300) {
+        Some((status, _)) if (200..300).contains(&status) || status == 204 => Ok(()),
+        Some((status, _)) => {
+            anyhow::bail!("Clash controller rejected kill for flow '{trimmed}' (HTTP {status})")
+        }
+        None => anyhow::bail!("sing-box Clash controller (127.0.0.1:9090) unreachable"),
+    }
 }
 
 // ───────────────────────── connect / disconnect ─────────────────────────
@@ -589,9 +625,48 @@ pub fn connect_with_credentials(p: &Profile, credentials: Option<(&str, &str)>) 
     Ok(s)
 }
 
+/// Runs a short maintenance command without ever blocking for long D-Bus timeouts.
+pub fn run_quick_command(bin: &str, args: &[&str], timeout: Duration) {
+    let Ok(mut child) = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if start.elapsed() < timeout => sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
+/// Reverts DNS state for `iface` (if provided) and flushes resolver caches with a bounded timeout.
+pub fn flush_dns_caches(iface: Option<&str>) {
+    if !have("resolvectl") {
+        return;
+    }
+    if let Some(ifc) = iface {
+        run_quick_command("resolvectl", &["revert", ifc], Duration::from_millis(700));
+    }
+    run_quick_command("resolvectl", &["flush-caches"], Duration::from_millis(700));
+}
+
 /// Stops any active session and removes runtime state files & lingering tunnel interfaces.
 pub fn disconnect() -> Result<()> {
+    let had_tun = iface_exists(TUN_IF);
+    let mut active_non_proxy_session = false;
     if let Some(s) = read_session() {
+        active_non_proxy_session = !s.iface.contains(':');
         let _ = resolve_backend_for_session(&s).stop(&s);
         let _ = fs::remove_file(&s.conf);
         let _ = fs::remove_file(run_path("xray_api_port"));
@@ -601,34 +676,35 @@ pub fn disconnect() -> Result<()> {
         let _ = fs::remove_file(Path::new(RUN).join("session.json"));
     }
 
-    if iface_exists("vxwg0") {
-        let _ = Command::new("wg-quick")
-            .args(["down", &run_path("vxwg0.conf").to_string_lossy()])
-            .output();
-        let _ = Command::new("wg-quick")
-            .args(["down", &format!("{RUN}/vxwg0.conf")])
-            .output();
-        let _ = Command::new("ip")
-            .args(["link", "delete", "dev", "vxwg0"])
-            .output();
+    for (iface, quick_bin) in [("vxwg0", "wg-quick"), ("vxawg0", "awg-quick")] {
+        if iface_exists(iface) {
+            let conf1 = run_path(&format!("{iface}.conf"))
+                .to_string_lossy()
+                .into_owned();
+            let conf2 = format!("{RUN}/{iface}.conf");
+            for conf in [&conf1, &conf2] {
+                let _ = Command::new(quick_bin).args(["down", conf]).output();
+                if iface_exists(iface) && unsafe { libc::geteuid() != 0 } {
+                    let _ = Command::new("sudo")
+                        .args(["-n", quick_bin, "down", conf])
+                        .output();
+                }
+            }
+            if iface_exists(iface) {
+                let _ = Command::new("ip")
+                    .args(["link", "delete", "dev", iface])
+                    .output();
+                if iface_exists(iface) && unsafe { libc::geteuid() != 0 } {
+                    let _ = Command::new("sudo")
+                        .args(["-n", "ip", "link", "delete", "dev", iface])
+                        .output();
+                }
+            }
+        }
     }
-    if iface_exists("vxawg0") {
-        let _ = Command::new("awg-quick")
-            .args(["down", &run_path("vxawg0.conf").to_string_lossy()])
-            .output();
-        let _ = Command::new("awg-quick")
-            .args(["down", &format!("{RUN}/vxawg0.conf")])
-            .output();
-        let _ = Command::new("ip")
-            .args(["link", "delete", "dev", "vxawg0"])
-            .output();
+    if had_tun || active_non_proxy_session || iface_exists(TUN_IF) {
+        flush_dns_caches(Some(TUN_IF));
     }
-    let _ = Command::new("resolvectl")
-        .args(["revert", TUN_IF])
-        .output();
-    let _ = Command::new("resolvectl")
-        .arg("flush-caches")
-        .output();
     if iface_exists(TUN_IF) {
         let _ = Command::new("ip")
             .args(["link", "delete", "dev", TUN_IF])
@@ -658,10 +734,14 @@ pub fn disconnect() -> Result<()> {
     Ok(())
 }
 
-fn reap_pid(pid: u32) {
+pub fn reap_pid(pid: u32) {
     unsafe {
         let _ = libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG);
     }
+}
+
+pub fn reap_dead_children() {
+    unsafe { while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {} }
 }
 
 pub fn kill_pid(pid: u32) {
@@ -825,6 +905,134 @@ pub fn sanitize_singbox_rules(rules: &mut Vec<Value>, rule_sets: &[Value]) {
             true
         }
     });
+}
+
+/// RAII handle for an isolated temporary SOCKS5/mixed proxy bound for `vortex exec`.
+pub struct EphemeralProxy {
+    pub port: u16,
+    pid: u32,
+    temp_dir: PathBuf,
+}
+
+impl EphemeralProxy {
+    pub fn socks_url(&self) -> String {
+        format!("socks5h://127.0.0.1:{}", self.port)
+    }
+
+    pub fn http_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+impl Drop for EphemeralProxy {
+    fn drop(&mut self) {
+        kill_pid(self.pid);
+        let _ = fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+/// Starts a temporary isolated unprivileged local proxy (`mixed` or `socks5`) for a profile
+/// without disturbing any global TUN session. Used by `vortex exec`.
+pub fn start_ephemeral_proxy(
+    profile: &Profile,
+    requested_port: Option<u16>,
+) -> Result<EphemeralProxy> {
+    let port = match requested_port {
+        Some(p) if p > 0 => p,
+        _ => {
+            let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+            l.local_addr()?.port()
+        }
+    };
+    let temp_dir = std::env::temp_dir().join(format!(
+        "vortex_exec_{}_{}_{}",
+        profile.id,
+        std::process::id(),
+        now()
+    ));
+    fs::create_dir_all(&temp_dir)?;
+
+    let engine = profile.effective_engine();
+    let mut cmd = if engine == crate::model::CoreEngine::Xray || profile.needs_xray_core() {
+        let bin = crate::xray::resolve_xray_binary()?;
+        let api_port = port.saturating_add(1);
+        let cfg =
+            crate::xray::config::generate_xray_bridge_config(profile, port, api_port, None, None)?;
+        let conf_path = temp_dir.join("xray.json");
+        write_secret_path(&conf_path, &serde_json::to_string_pretty(&cfg)?)?;
+        let mut c = Command::new(bin);
+        if let Some(asset_dir) = crate::xray::install::geo_assets_dir() {
+            c.env("XRAY_LOCATION_ASSET", asset_dir);
+        }
+        c.args(["run", "-c", &conf_path.to_string_lossy()]);
+        c
+    } else if profile.kind.is_singbox() {
+        let bin = crate::privilege::resolve_singbox_binary()
+            .ok_or_else(|| anyhow::anyhow!("sing-box binary not found"))?;
+        let log_path = temp_dir.join("core.log");
+        let cfg = if profile.payload_kind == crate::model::ProfilePayloadKind::CustomConfig {
+            let mut val: Value = serde_json::from_str(profile.data.trim())?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "inbounds".to_string(),
+                    serde_json::json!([{
+                        "type": "mixed",
+                        "tag": "mixed-in",
+                        "listen": "127.0.0.1",
+                        "listen_port": port
+                    }]),
+                );
+                obj.remove("experimental");
+            }
+            val
+        } else {
+            let (_, outbound, _, _) = crate::parser::singbox_outbound_from_str(&profile.data)?;
+            serde_json::json!({
+                "log": {"level": "error", "output": log_path.to_string_lossy()},
+                "dns": {"servers": [{"type": "udp", "tag": "remote", "server": "1.1.1.1"}], "final": "remote"},
+                "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": port}],
+                "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
+                "route": {"default_domain_resolver": "remote", "final": "proxy"}
+            })
+        };
+        let conf_path = temp_dir.join("singbox.json");
+        write_secret_path(&conf_path, &serde_json::to_string_pretty(&cfg)?)?;
+        let mut c = Command::new(bin);
+        c.args(["run", "-c", &conf_path.to_string_lossy()]);
+        c
+    } else {
+        anyhow::bail!(
+            "Ephemeral proxy execution is not supported for {} profiles (requires kernel TUN)",
+            profile.kind.tag()
+        );
+    };
+
+    let log = fs::File::create(temp_dir.join("exec.log"))?;
+    let pid = spawn_detached_with_log(&mut cmd, log)?;
+    for _ in 0..40 {
+        if !proc_alive(pid) {
+            let err = fs::read_to_string(temp_dir.join("exec.log")).unwrap_or_default();
+            let _ = fs::remove_dir_all(&temp_dir);
+            anyhow::bail!("Ephemeral proxy exited unexpectedly: {}", err.trim());
+        }
+        if std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_millis(50),
+        )
+        .is_ok()
+        {
+            return Ok(EphemeralProxy {
+                port,
+                pid,
+                temp_dir,
+            });
+        }
+        sleep(Duration::from_millis(50));
+    }
+
+    kill_pid(pid);
+    let _ = fs::remove_dir_all(&temp_dir);
+    anyhow::bail!("Timed out waiting for ephemeral proxy on 127.0.0.1:{port}");
 }
 
 #[cfg(test)]

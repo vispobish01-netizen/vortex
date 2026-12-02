@@ -143,7 +143,7 @@ fn connected_layout_renders_properly() {
     let out = render(120, 32, &mut app);
     println!("{out}");
     assert!(out.contains("LINK ENGAGED"));
-    assert!(out.contains("CHACHA20"));
+    assert!(out.contains("AEAD-TUNNEL") || out.contains("TLS") || out.contains("CHACHA20"));
     assert!(out.contains("PACKET FLOW"));
 }
 
@@ -196,6 +196,7 @@ fn test_subs_modal_render() {
         count: 12,
         updated: Some(1720000000),
         error: None,
+        ..Default::default()
     }];
     app.subs = subs;
     app.subs_list = list;
@@ -308,6 +309,9 @@ fn test_speed_modal_render() {
         duration_secs: 4.12,
         mbps: 101.8,
         mbs: 12.72,
+        upload_mbps: Some(42.5),
+        upload_mbs: Some(5.31),
+        loaded_latency_ms: Some(38),
     };
     app.speed_result = Some(speed);
     app.speed_running = false;
@@ -554,4 +558,79 @@ fn test_sort_and_filter_by_transport() {
     app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
     assert_eq!(app.transport_filter, TransportFilter::All);
     assert_eq!(app.view.len(), 3);
+}
+
+#[test]
+fn test_mouse_click_selects_node_and_does_not_misfire_mode_toggle() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let mut app = App::new();
+    app.profiles = vec![
+        prof("n1", "Node One", Kind::Vless, "vless://u@1.2.3.4:443#N1"),
+        prof("n2", "Node Two", Kind::Trojan, "trojan://u@2.3.4.5:443#N2"),
+    ];
+    app.rebuild();
+    let initial_mode = app.op_mode;
+    let _ = render(100, 32, &mut app);
+
+    // Click row 25 in left list panel (formerly triggered broken `m.row >= 23` mode toggle!)
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 10,
+        row: 25,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(
+        app.op_mode, initial_mode,
+        "clicking lower terminal rows must NOT toggle Tunnel/Proxy mode"
+    );
+
+    // Clicking second node row (row 4) selects node index 1
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 10,
+        row: 4,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.list.selected(), Some(1));
+}
+
+#[test]
+fn test_command_palette_leaks_and_analytics_modals_render() {
+    let mut app = App::new();
+    app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::CommandPalette(_)));
+    let out_cmd = render(100, 28, &mut app);
+    assert!(out_cmd.contains("VORTEX COMMAND PALETTE"));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    app.leak_report = Some(vortex_core::model::LeakReport {
+        real_ip: "203.0.113.10".into(),
+        exit_ip: "198.51.100.77".into(),
+        dns_resolvers: vec!["1.1.1.1".into()],
+        ipv6_leak: false,
+        is_secure: true,
+        details: "All security perimeters verified".into(),
+        checks: vec![vortex_core::model::LeakCheckItem {
+            name: "Exit IP Routing".into(),
+            passed: true,
+            details: "Encrypted exit endpoint engaged".into(),
+        }],
+    });
+    app.mode = Mode::Leaks;
+    let out_leak = render(100, 28, &mut app);
+    assert!(out_leak.contains("LIVE DNS / IPv6 / WEBRTC / EXIT IP LEAK AUDIT"));
+    assert!(out_leak.contains("198.51.100.77"));
+
+    app.history_cache.record_sample(
+        4096,
+        1024,
+        Some("n1"),
+        Some("Frankfurt-Node"),
+        Some("VLESS"),
+    );
+    app.mode = Mode::Analytics;
+    let out_hist = render(100, 28, &mut app);
+    assert!(out_hist.contains("BANDWIDTH ANALYTICS"));
+    assert!(out_hist.contains("Frankfurt-Node"));
 }

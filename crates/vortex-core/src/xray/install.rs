@@ -93,51 +93,55 @@ pub fn target_asset_names() -> (&'static str, &'static str) {
 
 /// Root data directory for managed Xray installations (~/.local/share/vortex/xray)
 pub fn xray_data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("VORTEX_DATA_DIR") {
-        if !dir.is_empty() {
-            let p = PathBuf::from(dir).join("xray");
-            if p.exists() {
-                return p;
-            }
-        }
-    }
     if unsafe { libc::geteuid() == 0 } {
         let sys_path = PathBuf::from("/var/lib/vortex/cores/xray");
         if sys_path.exists() {
             return sys_path;
         }
-        if let Ok(sudo_user) = std::env::var("SUDO_USER") {
-            if !sudo_user.is_empty() {
-                let candidate =
-                    PathBuf::from(format!("/home/{sudo_user}/.local/share/vortex/xray"));
-                if candidate.exists() {
-                    return candidate;
-                }
+    }
+    crate::crypto::user_data_dir().join("xray")
+}
+
+/// Fetches URL bytes via `curl`, falling back to local SOCKS5 proxy (`127.0.0.1:1080`) if active.
+fn curl_fetch_xray_bytes(url: &str, timeout_secs: u64, headers: &[&str]) -> Result<Vec<u8>> {
+    let t = timeout_secs.to_string();
+    let run = |proxy: Option<&str>| {
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-fsSL",
+            "--noproxy",
+            "127.0.0.1,localhost,::1",
+            "--max-time",
+            &t,
+        ]);
+        for h in headers {
+            cmd.args(["-H", h]);
+        }
+        if let Some(p) = proxy {
+            cmd.args(["-x", p]);
+        }
+        cmd.arg(url).output()
+    };
+
+    let mut out = run(None).context("Failed to execute curl")?;
+    if !out.status.success()
+        && std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], crate::tunnel::PROXY_PORT)),
+            std::time::Duration::from_millis(80),
+        )
+        .is_ok()
+    {
+        let proxy_url = format!("socks5h://127.0.0.1:{}", crate::tunnel::PROXY_PORT);
+        if let Ok(retry) = run(Some(&proxy_url)) {
+            if retry.status.success() {
+                out = retry;
             }
         }
     }
-    if let Ok(data_home) = std::env::var("XDG_DATA_HOME") {
-        if !data_home.is_empty() {
-            let p = PathBuf::from(data_home).join("vortex").join("xray");
-            if p.exists() {
-                return p;
-            }
-        }
+    if !out.status.success() {
+        bail!("Failed to download {}: curl status {}", url, out.status);
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let default_path = PathBuf::from(home).join(".local/share/vortex/xray");
-    if default_path.exists() {
-        return default_path;
-    }
-    if let Ok(sudo_user) = std::env::var("SUDO_USER") {
-        if !sudo_user.is_empty() {
-            let candidate = PathBuf::from(format!("/home/{sudo_user}/.local/share/vortex/xray"));
-            if candidate.exists() {
-                return candidate;
-            }
-        }
-    }
-    default_path
+    Ok(out.stdout)
 }
 
 /// Symlink path to active managed Xray
@@ -169,28 +173,17 @@ pub fn geo_assets_dir() -> Option<PathBuf> {
 /// Queries all releases from XTLS/Xray-core and determines the highest version release
 pub fn fetch_latest_release_info(api_url: Option<&str>) -> Result<XrayReleaseInfo> {
     let url = api_url.unwrap_or(XRAY_RELEASES_API);
-    let output = Command::new("curl")
-        .args([
-            "-sL",
-            "--max-time",
-            "15",
-            "-H",
+    let stdout = curl_fetch_xray_bytes(
+        url,
+        15,
+        &[
             "User-Agent: vortex-proxy-manager",
-            "-H",
             "Accept: application/vnd.github.v3+json",
-            url,
-        ])
-        .output()
-        .context("Failed to query GitHub API via curl")?;
+        ],
+    )
+    .context("Failed to fetch Xray releases")?;
 
-    if !output.status.success() {
-        bail!(
-            "Failed to fetch Xray releases: HTTP error (curl exit code {})",
-            output.status
-        );
-    }
-
-    let releases: serde_json::Value = serde_json::from_slice(&output.stdout)
+    let releases: serde_json::Value = serde_json::from_slice(&stdout)
         .context("Failed to parse GitHub releases response as JSON")?;
 
     let array = releases
@@ -310,6 +303,7 @@ pub fn install_xray(target_release: Option<XrayReleaseInfo>) -> Result<String> {
 
     let base_dir = xray_data_dir();
     fs::create_dir_all(&base_dir).context("Failed to create Xray data directory")?;
+    crate::crypto::fix_file_ownership(&base_dir);
 
     let version_dir = base_dir.join(&rel.tag);
     if version_dir.exists() {
@@ -320,33 +314,14 @@ pub fn install_xray(target_release: Option<XrayReleaseInfo>) -> Result<String> {
 
     info!("Downloading Xray-core {} from {}", rel.tag, rel.zip_url);
 
-    // Download zip payload into memory / temp file
-    let zip_output = Command::new("curl")
-        .args(["-sL", "--max-time", "60", &rel.zip_url])
-        .output()
-        .context("Failed to download Xray zip asset via curl")?;
-
-    if !zip_output.status.success() {
-        bail!(
-            "Failed to download Xray-core zip: curl exited with status {}",
-            zip_output.status
-        );
-    }
-    let zip_bytes = zip_output.stdout;
+    // Download zip payload into memory
+    let zip_bytes =
+        curl_fetch_xray_bytes(&rel.zip_url, 60, &[]).context("Failed to download Xray-core zip")?;
 
     // Download .dgst file
-    let dgst_output = Command::new("curl")
-        .args(["-sL", "--max-time", "30", &rel.dgst_url])
-        .output()
-        .context("Failed to download Xray .dgst asset via curl")?;
-
-    if !dgst_output.status.success() {
-        bail!(
-            "Failed to download Xray-core .dgst: curl exited with status {}",
-            dgst_output.status
-        );
-    }
-    let dgst_content = String::from_utf8_lossy(&dgst_output.stdout);
+    let dgst_bytes = curl_fetch_xray_bytes(&rel.dgst_url, 30, &[])
+        .context("Failed to download Xray-core .dgst")?;
+    let dgst_content = String::from_utf8_lossy(&dgst_bytes);
 
     // Checksum verification
     verify_checksum(&zip_bytes, &dgst_content)
@@ -391,9 +366,11 @@ pub fn install_xray(target_release: Option<XrayReleaseInfo>) -> Result<String> {
     perms.set_mode(0o755);
     fs::set_permissions(&xray_bin, perms)?;
 
-    // Rename temp extract to permanent version directory
+    // Rename temp extract to permanent version directory and restore ownership
     fs::rename(&tmp_extract_dir, &version_dir)
         .context("Failed to move extracted Xray to target version directory")?;
+    crate::crypto::fix_file_ownership(&version_dir);
+    crate::crypto::fix_file_ownership(&version_dir.join("xray"));
 
     // Atomic symlink switch
     switch_current_symlink(&rel.tag)?;
@@ -425,16 +402,13 @@ pub fn switch_current_symlink(version_tag: &str) -> Result<()> {
 
     fs::rename(&tmp_link, &current_link)
         .context("Failed to atomically update 'current' symlink")?;
+    crate::crypto::fix_file_ownership(&current_link);
 
     Ok(())
 }
 
 /// Refreshes geoip.dat and geosite.dat databases
 pub fn refresh_geo_databases() -> Result<()> {
-    if unsafe { libc::geteuid() } == 0 {
-        bail!("Never run vortex xray update as root!");
-    }
-
     let target_dir = if current_symlink_path().exists() {
         current_symlink_path()
     } else {
@@ -444,39 +418,20 @@ pub fn refresh_geo_databases() -> Result<()> {
     if !target_dir.exists() {
         fs::create_dir_all(&target_dir)?;
     }
+    crate::crypto::fix_file_ownership(&target_dir);
 
     info!("Refreshing geoip.dat and geosite.dat in {:?}", target_dir);
 
-    // Fetch geoip.dat
-    let geoip_dest = target_dir.join("geoip.dat");
-    let out = Command::new("curl")
-        .args([
-            "-sL",
-            "--max-time",
-            "30",
-            "-o",
-            geoip_dest.to_str().unwrap(),
-            GEOIP_URL,
-        ])
-        .status()?;
-    if !out.success() {
-        warn!("Failed to refresh geoip.dat");
-    }
-
-    // Fetch geosite.dat
-    let geosite_dest = target_dir.join("geosite.dat");
-    let out = Command::new("curl")
-        .args([
-            "-sL",
-            "--max-time",
-            "30",
-            "-o",
-            geosite_dest.to_str().unwrap(),
-            GEOSITE_URL,
-        ])
-        .status()?;
-    if !out.success() {
-        warn!("Failed to refresh geosite.dat");
+    for (filename, url) in [("geoip.dat", GEOIP_URL), ("geosite.dat", GEOSITE_URL)] {
+        let dest = target_dir.join(filename);
+        match curl_fetch_xray_bytes(url, 45, &[]) {
+            Ok(bytes) if !bytes.is_empty() => {
+                fs::write(&dest, bytes)?;
+                crate::crypto::fix_file_ownership(&dest);
+            }
+            Ok(_) => warn!("Empty response refreshing {}", filename),
+            Err(e) => warn!("Failed to refresh {}: {}", filename, e),
+        }
     }
 
     Ok(())

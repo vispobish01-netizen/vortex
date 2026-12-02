@@ -42,6 +42,7 @@ pub enum Kind {
     Ss,
     Hy2,
     Tuic,
+    AnyTls,
     Wg,
     Awg,
     Ovpn,
@@ -57,6 +58,7 @@ impl Kind {
             Kind::Ss => "SS",
             Kind::Hy2 => "HY2",
             Kind::Tuic => "TUIC",
+            Kind::AnyTls => "ANYTLS",
             Kind::Wg => "WG",
             Kind::Awg => "AWG",
             Kind::Ovpn => "OVPN",
@@ -72,6 +74,7 @@ impl Kind {
             Kind::Ss => "SS    ",
             Kind::Hy2 => "HY2   ",
             Kind::Tuic => "TUIC  ",
+            Kind::AnyTls => "ANYTLS",
             Kind::Wg => "WG    ",
             Kind::Awg => "AWG   ",
             Kind::Ovpn => "OVPN  ",
@@ -221,7 +224,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct Subscription {
     pub id: String,
     pub name: String,
@@ -231,6 +234,16 @@ pub struct Subscription {
     pub updated: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update_hours: Option<u32>,
 }
 
 impl Subscription {
@@ -242,6 +255,11 @@ impl Subscription {
             count: 0,
             updated: None,
             error: None,
+            upload_bytes: None,
+            download_bytes: None,
+            total_bytes: None,
+            expire_at: None,
+            auto_update_hours: None,
         }
     }
 }
@@ -406,7 +424,11 @@ impl Profile {
                 }
             }
         }
-        if crate::routing::RulesConfig::load().presets.tls_fragment
+        if !matches!(
+            self.kind,
+            Kind::Hy2 | Kind::Tuic | Kind::Wg | Kind::Awg | Kind::Ovpn
+        ) && self.transport.is_tcp()
+            && crate::routing::RulesConfig::load().presets.tls_fragment
             && matches!(self.security, Security::Tls | Security::Reality)
         {
             return true;
@@ -539,6 +561,12 @@ pub struct SpeedResult {
     pub duration_secs: f64,
     pub mbps: f64,
     pub mbs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_mbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_mbs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_latency_ms: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -573,6 +601,10 @@ pub struct ProbeResult {
     pub rtt_ms: Option<u32>,
     pub is_available: bool,
     pub real_delay_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ms: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -636,5 +668,20 @@ mod tests {
         assert_eq!(auth.username, "");
         assert_eq!(auth.password, "");
         assert!(auth.save);
+    }
+
+    #[test]
+    fn test_hy2_quic_never_requires_xray_engine() {
+        let mut p = Profile::new(
+            "hy2-1",
+            "leopard",
+            Kind::Hy2,
+            "1.2.3.4:443",
+            "hy2://pw@1.2.3.4:443",
+        );
+        p.transport = Transport::Quic;
+        p.security = Security::Tls;
+        assert!(!p.needs_xray_core());
+        assert_eq!(p.effective_engine(), CoreEngine::SingBox);
     }
 }

@@ -65,7 +65,7 @@ fn extract_primary_xray_outbound(val: &Value) -> Option<Value> {
             .cloned();
         return chosen;
     }
-    if val.get("protocol").is_some() || val.get("type").is_some() {
+    if val.get("protocol").is_some() {
         return Some(val.clone());
     }
     None
@@ -440,13 +440,19 @@ fn generate_stream_settings(p: &Profile) -> Result<Value> {
             tls_settings["pinnedPeerCertificateChainSha256"] = json!([pin]);
         }
 
-        // Post-quantum cipher support (e.g. mlkem768x25519plus)
+        // Post-quantum / TLS 1.3 cipher suite selection
         if let Some(pq) = p
             .post_quantum
             .clone()
             .or_else(|| extract_query_param(&p.data, "pq"))
         {
-            tls_settings["cipherSuites"] = json!(pq);
+            if pq.contains(".native.") || pq.contains(".0rtt.") || pq.contains(".xorpub.") {
+                tls_settings["cipherSuites"] = json!(
+                    "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"
+                );
+            } else {
+                tls_settings["cipherSuites"] = json!(pq);
+            }
         } else if p.data.contains("mlkem768x25519plus") {
             tls_settings["cipherSuites"] =
                 json!("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256");
@@ -455,10 +461,17 @@ fn generate_stream_settings(p: &Profile) -> Result<Value> {
         stream["tlsSettings"] = tls_settings;
     }
 
-    if (security == "reality" || security == "tls") && stream.get("sockopt").and_then(|s| s.get("fragment")).is_none() {
+    if (security == "reality" || security == "tls")
+        && stream
+            .get("sockopt")
+            .and_then(|s| s.get("fragment"))
+            .is_none()
+    {
         if let Some(frag) = resolve_fragment_settings(p) {
             if let Some(stream_obj) = stream.as_object_mut() {
-                let sockopt = stream_obj.entry("sockopt".to_string()).or_insert_with(|| json!({}));
+                let sockopt = stream_obj
+                    .entry("sockopt".to_string())
+                    .or_insert_with(|| json!({}));
                 if let Some(so) = sockopt.as_object_mut() {
                     so.insert("fragment".to_string(), frag);
                 }
@@ -799,11 +812,12 @@ fn build_xray_routing_rules(server_ip_strings: &[String], include_user_rules: bo
         }
     }
 
-    // Default proxy rule
+    // Default fallback rule honoring presets.proxy_all
+    let global_proxy_all = RulesConfig::load().presets.proxy_all;
     routing_rules.push(json!({
         "type": "field",
         "network": "tcp,udp",
-        "outboundTag": "proxy"
+        "outboundTag": if global_proxy_all { "proxy" } else { "freedom" }
     }));
 
     routing_rules
@@ -1078,7 +1092,10 @@ fn extract_query_param(uri: &str, param: &str) -> Option<String> {
 fn extract_credential_from_uri(uri: &str) -> Option<String> {
     if let Ok(u) = url::Url::parse(uri) {
         if !u.username().is_empty() {
-            return Some(u.username().to_string());
+            let decoded = percent_encoding::percent_decode_str(u.username())
+                .decode_utf8_lossy()
+                .into_owned();
+            return Some(decoded);
         }
     }
     None
@@ -1174,7 +1191,13 @@ mod tests {
     #[test]
     fn test_vless_fragmentation_settings() {
         let uri = "vless://b6a03649-61f4-41aa-a51b-402c3cc6c547@example.com:443?security=tls&sni=example.com&fragment=10-30,2-6,tlshello#test-frag";
-        let mut p = Profile::new("test-frag", "test-frag", Kind::Vless, "example.com:443", uri);
+        let mut p = Profile::new(
+            "test-frag",
+            "test-frag",
+            Kind::Vless,
+            "example.com:443",
+            uri,
+        );
         p.security = Security::Tls;
         p.fragment = Some("10-30,2-6,tlshello".into());
 

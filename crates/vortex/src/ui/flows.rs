@@ -17,7 +17,7 @@ pub(crate) fn extract_dst_port(flow: &ActiveFlow) -> String {
         .unwrap_or_else(|| "--".to_string())
 }
 
-pub(crate) fn flows_table(f: &mut Frame, area: Rect, app: &App) {
+pub(crate) fn flows_table(f: &mut Frame, area: Rect, app: &mut App) {
     let blk = block(
         &format!("0x03 // [3] PACKET FLOWS [ {:02} ACTIVE ]", app.flows.len()),
         app.focused_panel == 3,
@@ -58,14 +58,14 @@ pub(crate) fn flows_table(f: &mut Frame, area: Rect, app: &App) {
                 Span::styled("  ◈ SOCKS5/HTTP PROXY: ", Style::new().fg(DIM).bold()),
                 Span::styled("127.0.0.1:1080", Style::new().fg(CYAN).bold()),
                 Span::styled(
-                    " (READY FOR BURP / NMAP / CURL / PROXYCHAINS)",
+                    " (READY FOR CURL / PROXYCHAINS / APPS)",
                     Style::new().fg(FG_DIM),
                 ),
             ]),
             Line::from(vec![
                 Span::styled("  ◈ CLASH API BRIDGE : ", Style::new().fg(DIM).bold()),
                 Span::styled("127.0.0.1:9090", Style::new().fg(PURPLE).bold()),
-                Span::styled(" (TRAFFIC CONTROLLER READY)", Style::new().fg(FG_DIM)),
+                Span::styled(" (FLOW CONTROLLER READY)", Style::new().fg(FG_DIM)),
             ]),
             Line::from(""),
             Line::from(vec![Span::styled(
@@ -83,7 +83,19 @@ pub(crate) fn flows_table(f: &mut Frame, area: Rect, app: &App) {
         .filter(|flow| app.flows_filter.matches_flow(flow))
         .collect();
 
-    let mut lines = vec![];
+    if filtered_flows.is_empty() {
+        app.flows_list.select(None);
+    } else {
+        let cur = app.flows_list.selected().unwrap_or(0);
+        app.flows_list
+            .select(Some(cur.min(filtered_flows.len() - 1)));
+    }
+
+    let rows = Layout::vertical([
+        Constraint::Length(3), // Summary + header + separator
+        Constraint::Min(1),    // Scrollable interactive List
+    ])
+    .split(inner);
 
     let summary_line = Line::from(vec![
         Span::styled(
@@ -99,11 +111,13 @@ pub(crate) fn flows_table(f: &mut Frame, area: Rect, app: &App) {
             Span::raw("")
         },
         Span::styled(
-            format!("   [FILTER: {}] [P] CYCLE", app.flows_filter.label()),
+            format!(
+                "   [FILTER: {}] [P] FILTER  [X] KILL FLOW",
+                app.flows_filter.label()
+            ),
             Style::new().fg(FG_DIM),
         ),
     ]);
-    lines.push(summary_line);
 
     let header_line = if inner.width >= 75 {
         Line::from(vec![
@@ -123,71 +137,80 @@ pub(crate) fn flows_table(f: &mut Frame, area: Rect, app: &App) {
             Span::styled("STATS", Style::new().fg(CYAN).bold()),
         ])
     };
-    lines.push(header_line);
-    lines.push(Line::from(Span::styled(
+    let sep = Line::from(Span::styled(
         " ─────────────────────────────────────────────────────────────────────────────",
         Style::new().fg(BORDER),
-    )));
+    ));
+    f.render_widget(
+        Paragraph::new(vec![summary_line, header_line, sep]),
+        rows[0],
+    );
 
-    let max_rows = (inner.height as usize).saturating_sub(3);
-    for flow in filtered_flows.iter().take(max_rows) {
-        let proto = flow.network.to_ascii_uppercase();
-        let port = extract_dst_port(flow);
-        let target = if !flow.host.is_empty() {
-            &flow.host
-        } else {
-            &flow.destination
-        };
-        let stats = if flow.download > 0 || flow.upload > 0 {
-            format!("↓{} ↑{}", fmt_bytes(flow.download), fmt_bytes(flow.upload))
-        } else {
-            "OK".to_string()
-        };
-        let proto_color = match proto.as_str() {
-            "TCP" => CYAN,
-            "UDP" => PURPLE,
-            "ICMP" => YELLOW,
-            _ => FG_DIM,
-        };
-        if inner.width >= 75 {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {:<5} ", proto),
-                    Style::new().fg(proto_color).bold(),
-                ),
-                Span::styled(format!("{:<6}", port), Style::new().fg(FG_DIM)),
-                Span::styled(
-                    format!("{:<16} ", trunc(&flow.source, 15)),
-                    Style::new().fg(FG_DIM),
-                ),
-                Span::styled(
-                    format!("{:<24} ", trunc(target, 23)),
-                    Style::new().fg(FG).bold(),
-                ),
-                Span::styled(
-                    format!("{:<10} ", trunc(&flow.process, 9)),
-                    Style::new().fg(YELLOW),
-                ),
-                Span::styled(stats, Style::new().fg(GREEN)),
-            ]));
-        } else {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {:<5} ", proto),
-                    Style::new().fg(proto_color).bold(),
-                ),
-                Span::styled(format!("{:<6}", port), Style::new().fg(FG_DIM)),
-                Span::styled(
-                    format!("{:<21} ", trunc(target, 20)),
-                    Style::new().fg(FG).bold(),
-                ),
-                Span::styled(
-                    format!("{:<10} ", trunc(&flow.process, 9)),
-                    Style::new().fg(YELLOW),
-                ),
-                Span::styled(stats, Style::new().fg(GREEN)),
-            ]));
-        }
-    }
-    f.render_widget(Paragraph::new(lines), inner);
+    let items: Vec<ListItem> = filtered_flows
+        .iter()
+        .map(|flow| {
+            let proto = flow.network.to_ascii_uppercase();
+            let port = extract_dst_port(flow);
+            let target = if !flow.host.is_empty() {
+                &flow.host
+            } else {
+                &flow.destination
+            };
+            let stats = if flow.download > 0 || flow.upload > 0 {
+                format!("↓{} ↑{}", fmt_bytes(flow.download), fmt_bytes(flow.upload))
+            } else {
+                "OK".to_string()
+            };
+            let proto_color = match proto.as_str() {
+                "TCP" => CYAN,
+                "UDP" => PURPLE,
+                "ICMP" => YELLOW,
+                _ => FG_DIM,
+            };
+            if inner.width >= 75 {
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!(" {:<5} ", proto),
+                        Style::new().fg(proto_color).bold(),
+                    ),
+                    Span::styled(format!("{:<6}", port), Style::new().fg(FG_DIM)),
+                    Span::styled(
+                        format!("{:<16} ", trunc(&flow.source, 15)),
+                        Style::new().fg(FG_DIM),
+                    ),
+                    Span::styled(
+                        format!("{:<24} ", trunc(target, 23)),
+                        Style::new().fg(FG).bold(),
+                    ),
+                    Span::styled(
+                        format!("{:<10} ", trunc(&flow.process, 9)),
+                        Style::new().fg(YELLOW),
+                    ),
+                    Span::styled(stats, Style::new().fg(GREEN)),
+                ]))
+            } else {
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!(" {:<5} ", proto),
+                        Style::new().fg(proto_color).bold(),
+                    ),
+                    Span::styled(format!("{:<6}", port), Style::new().fg(FG_DIM)),
+                    Span::styled(
+                        format!("{:<21} ", trunc(target, 20)),
+                        Style::new().fg(FG).bold(),
+                    ),
+                    Span::styled(
+                        format!("{:<10} ", trunc(&flow.process, 9)),
+                        Style::new().fg(YELLOW),
+                    ),
+                    Span::styled(stats, Style::new().fg(GREEN)),
+                ]))
+            }
+        })
+        .collect();
+
+    let list_widget = List::new(items)
+        .highlight_style(Style::new().bg(SEL_BG).fg(SEL_FG).bold())
+        .highlight_symbol("▶ ");
+    f.render_stateful_widget(list_widget, rows[1], &mut app.flows_list);
 }

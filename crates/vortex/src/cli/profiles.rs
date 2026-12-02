@@ -47,7 +47,9 @@ pub fn find(q: &str) -> Result<store::Profile> {
             if exact_matches.len() == 1 {
                 return Ok((**exact_matches[0]).clone());
             } else if exact_matches.len() > 1 {
-                println!("\x1b[1;33mAmbiguous profile name '{q}' matches multiple profiles:\x1b[0m");
+                println!(
+                    "\x1b[1;33mAmbiguous profile name '{q}' matches multiple profiles:\x1b[0m"
+                );
                 for (idx, p) in all.iter().enumerate() {
                     if p.name.to_lowercase() == q || p.id == q {
                         let flag = crate::cli::status::detect_country_flag(&p.name);
@@ -70,7 +72,8 @@ pub fn find(q: &str) -> Result<store::Profile> {
     }
 }
 
-pub fn handle_list() -> Result<()> {
+pub fn handle_list(args: &[String]) -> Result<()> {
+    let json_mode = args.iter().any(|a| a == "--json" || a == "-j");
     let active = if let Some(client) = get_ipc() {
         match client.request_sync(&IpcRequest::GetStatus) {
             Ok(IpcResponse::Status(st)) => st.active_profile.map(|p| p.id),
@@ -80,6 +83,10 @@ pub fn handle_list() -> Result<()> {
         tunnel::load_session().map(|s| s.id)
     };
     let all = load_profiles();
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&all)?);
+        return Ok(());
+    }
     if all.is_empty() {
         println!("no profiles found — use `vortex add <link|file>`");
         return Ok(());
@@ -349,25 +356,34 @@ pub fn handle_rename(args: &[String]) -> Result<()> {
     if args.len() < 3 {
         bail!("usage: vortex rename <profile> <new-name>");
     }
-    let p = find(args.get(1).map(String::as_str).unwrap_or(""))?;
-    let new_name = args[2.min(args.len())..].join(" ");
+    let (p, new_name) = if let Ok(found) = find(&args[1]) {
+        (found, args[2..].join(" "))
+    } else if args.len() >= 3 {
+        let split_at = args.len() - 1;
+        let found = find(&args[1..split_at].join(" "))?;
+        (found, args[split_at].clone())
+    } else {
+        bail!("usage: vortex rename <profile> <new-name>");
+    };
+    let new_name = new_name.trim().to_string();
+    if new_name.is_empty() {
+        bail!("new profile name cannot be empty");
+    }
     if let Some(client) = get_ipc() {
         match client.request_sync(&IpcRequest::RenameProfile {
             id: p.id.clone(),
             new_name: new_name.clone(),
         })? {
             IpcResponse::Ok => {
-                println!("renamed");
+                println!("renamed '{}' -> '{}'", p.name, new_name);
                 return Ok(());
             }
             IpcResponse::Error(e) => bail!("Rename error: {e}"),
             _ => {}
         }
     }
-    let mut p2 = p.clone();
-    p2.name = new_name;
-    store::save(&p2)?;
-    println!("renamed");
+    store::rename(&p.id, &new_name)?;
+    println!("renamed '{}' -> '{}'", p.name, new_name);
     Ok(())
 }
 

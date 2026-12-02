@@ -26,6 +26,9 @@ pub fn ensure_dirs() -> Result<()> {
     if unsafe { libc::geteuid() } == 0 {
         let _ = fs::create_dir_all(crate::tunnel::RUN);
         let _ = fs::set_permissions(crate::tunnel::RUN, fs::Permissions::from_mode(0o755));
+        crate::crypto::repair_user_tree_ownership(&crate::crypto::user_config_dir());
+        crate::crypto::repair_user_tree_ownership(&crate::crypto::user_data_dir());
+        crate::privilege::repair_broken_managed_singbox();
     }
     crate::storage::ensure_dirs()?;
     Ok(())
@@ -154,6 +157,7 @@ pub fn export_to_file(p: &Profile) -> Result<PathBuf> {
 
     fs::write(&target, content)?;
     let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o600));
+    crate::crypto::fix_file_ownership(&target);
     Ok(target)
 }
 
@@ -233,7 +237,7 @@ pub fn scan_clipboard_qr() -> Result<String> {
         if let Ok(u) = std::env::var("SUDO_USER") {
             if !u.is_empty() && u != "root" {
                 if let Ok(o) = Command::new("sudo")
-                    .args(["-u", &u, "wl-paste", "--type", "image/png"])
+                    .args(["-n", "-u", &u, "wl-paste", "--type", "image/png"])
                     .output()
                 {
                     if o.status.success() && !o.stdout.is_empty() {
@@ -455,6 +459,7 @@ mod tests {
             Kind::Ss,
             Kind::Hy2,
             Kind::Tuic,
+            Kind::AnyTls,
             Kind::Wg,
             Kind::Awg,
             Kind::Ovpn,
@@ -514,6 +519,7 @@ mod tests {
             count: 42,
             updated: Some(1720000000),
             error: None,
+            ..Default::default()
         };
         let js = serde_json::to_string(&sub).unwrap();
         let sub2: Subscription = serde_json::from_str(&js).unwrap();

@@ -65,8 +65,15 @@ pub fn set_enabled_preference(enabled: bool) {
     if enabled {
         if let Some(parent) = flag.parent() {
             let _ = fs::create_dir_all(parent);
+            crate::crypto::fix_file_ownership(parent);
         }
-        let _ = fs::write(&flag, "1");
+        let tmp = flag.with_extension(format!("tmp.{}", std::process::id()));
+        if fs::write(&tmp, "1").is_ok() {
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+            crate::crypto::fix_file_ownership(&tmp);
+            let _ = fs::rename(&tmp, &flag);
+            crate::crypto::fix_file_ownership(&flag);
+        }
     } else {
         let _ = fs::remove_file(&flag);
         let _ = fs::remove_file(SHIELD_ENABLED_FLAG);
@@ -211,27 +218,65 @@ pub fn generate_nftables_ruleset(
         .join(", ");
     out.push_str(&format!("        oifname {{ {iface_list} }} accept\n\n"));
 
-    if let Some(endpoint) = server_endpoint.filter(|s| !s.is_empty()) {
-        let (host, port_opt) = parse_endpoint(endpoint);
-        let port = port_opt.unwrap_or(443);
-        let ips = resolve_server_ips(&host, port);
+    if let Some(endpoint_list) = server_endpoint.filter(|s| !s.is_empty()) {
+        out.push_str("        # 6. Exempt remote VPN server endpoint(s)\n");
+        for endpoint in endpoint_list
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let port_spec = endpoint
+                .rsplit_once(':')
+                .map(|(_, p)| p.split('/').next().unwrap_or(p))
+                .unwrap_or("443");
+            let is_range = port_spec.contains('-');
+            let (host, port_opt) = if is_range {
+                let h = endpoint
+                    .rsplit_once(':')
+                    .map(|(x, _)| x)
+                    .unwrap_or(endpoint)
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .to_string();
+                let first_port = port_spec
+                    .split('-')
+                    .next()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(443);
+                (h, Some(first_port))
+            } else {
+                parse_endpoint(endpoint)
+            };
+            let resolve_port = port_opt.unwrap_or(443);
+            let dport_expr = if is_range {
+                port_spec.to_string()
+            } else {
+                resolve_port.to_string()
+            };
+            let ips = resolve_server_ips(&host, resolve_port);
 
-        out.push_str("        # 6. Exempt remote VPN server endpoint\n");
-        if ips.is_empty() {
-            // Unresolved hostname fallback
-            out.push_str(&format!(
-                "        # Host: {host} (unresolved at ruleset generation)\n"
-            ));
-        } else {
-            for ip in ips {
-                match ip {
-                    IpAddr::V4(v4) => {
-                        out.push_str(&format!("        ip daddr {v4} tcp dport {port} accept\n"));
-                        out.push_str(&format!("        ip daddr {v4} udp dport {port} accept\n"));
-                    }
-                    IpAddr::V6(v6) => {
-                        out.push_str(&format!("        ip6 daddr {v6} tcp dport {port} accept\n"));
-                        out.push_str(&format!("        ip6 daddr {v6} udp dport {port} accept\n"));
+            if ips.is_empty() {
+                out.push_str(&format!(
+                    "        # Host: {host} (unresolved at ruleset generation)\n"
+                ));
+            } else {
+                for ip in ips {
+                    match ip {
+                        IpAddr::V4(v4) => {
+                            out.push_str(&format!(
+                                "        ip daddr {v4} tcp dport {dport_expr} accept\n"
+                            ));
+                            out.push_str(&format!(
+                                "        ip daddr {v4} udp dport {dport_expr} accept\n"
+                            ));
+                        }
+                        IpAddr::V6(v6) => {
+                            out.push_str(&format!(
+                                "        ip6 daddr {v6} tcp dport {dport_expr} accept\n"
+                            ));
+                            out.push_str(&format!(
+                                "        ip6 daddr {v6} udp dport {dport_expr} accept\n"
+                            ));
+                        }
                     }
                 }
             }
@@ -410,9 +455,11 @@ pub fn arm_with_options(
     let state_path = shield_state_path();
     if let Some(parent) = state_path.parent() {
         let _ = fs::create_dir_all(parent);
+        crate::crypto::fix_file_ownership(parent);
     }
     let _ = fs::write(&state_path, serde_json::to_string_pretty(&status)?);
     let _ = fs::set_permissions(&state_path, fs::Permissions::from_mode(0o644));
+    crate::crypto::fix_file_ownership(&state_path);
     Ok(())
 }
 

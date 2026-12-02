@@ -13,14 +13,29 @@ pub fn handle_proxy(args: &[String]) -> Result<()> {
     let sub = args.get(1).map(String::as_str).unwrap_or("status");
     match sub {
         "env" => {
-            println!("export http_proxy=http://127.0.0.1:1080");
-            println!("export https_proxy=http://127.0.0.1:1080");
-            println!("export all_proxy=socks5h://127.0.0.1:1080");
-            println!("export no_proxy=localhost,127.0.0.1,::1");
-            println!("export HTTP_PROXY=http://127.0.0.1:1080");
-            println!("export HTTPS_PROXY=http://127.0.0.1:1080");
-            println!("export ALL_PROXY=socks5h://127.0.0.1:1080");
-            println!("export NO_PROXY=localhost,127.0.0.1,::1");
+            let is_fish = args.iter().any(|a| a == "--fish")
+                || std::env::var("SHELL")
+                    .map(|s| s.ends_with("/fish") || s == "fish")
+                    .unwrap_or(false);
+            if is_fish {
+                println!("set -gx http_proxy http://127.0.0.1:1080");
+                println!("set -gx https_proxy http://127.0.0.1:1080");
+                println!("set -gx all_proxy socks5h://127.0.0.1:1080");
+                println!("set -gx no_proxy localhost,127.0.0.1,::1");
+                println!("set -gx HTTP_PROXY http://127.0.0.1:1080");
+                println!("set -gx HTTPS_PROXY http://127.0.0.1:1080");
+                println!("set -gx ALL_PROXY socks5h://127.0.0.1:1080");
+                println!("set -gx NO_PROXY localhost,127.0.0.1,::1");
+            } else {
+                println!("export http_proxy=http://127.0.0.1:1080");
+                println!("export https_proxy=http://127.0.0.1:1080");
+                println!("export all_proxy=socks5h://127.0.0.1:1080");
+                println!("export no_proxy=localhost,127.0.0.1,::1");
+                println!("export HTTP_PROXY=http://127.0.0.1:1080");
+                println!("export HTTPS_PROXY=http://127.0.0.1:1080");
+                println!("export ALL_PROXY=socks5h://127.0.0.1:1080");
+                println!("export NO_PROXY=localhost,127.0.0.1,::1");
+            }
         }
         "set" | "system" | "on" => {
             let _ = Command::new("gsettings")
@@ -56,7 +71,15 @@ pub fn handle_proxy(args: &[String]) -> Result<()> {
             let _ = Command::new("gsettings")
                 .args(["set", "org.gnome.system.proxy", "mode", "'none'"])
                 .output();
-            println!("unset http_proxy https_proxy ftp_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY");
+            let is_fish = args.iter().any(|a| a == "--fish")
+                || std::env::var("SHELL")
+                    .map(|s| s.ends_with("/fish") || s == "fish")
+                    .unwrap_or(false);
+            if is_fish {
+                println!("set -e http_proxy https_proxy ftp_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY");
+            } else {
+                println!("unset http_proxy https_proxy ftp_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY");
+            }
         }
         "test" => {
             let out = Command::new("curl")
@@ -198,26 +221,39 @@ pub fn handle_mode(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn handle_speed() -> Result<()> {
+pub fn handle_speed(args: &[String]) -> Result<()> {
+    let json_mode = args.iter().any(|a| a == "--json" || a == "-j");
     let sess = tunnel::load_session();
-    match sess {
-        Some(s) => println!("\x1b[1;36m⚡ VORTEX // RUNNING LIVE THROUGHPUT BENCHMARK (TUNNEL: {})\x1b[0m...", s.name),
-        None => println!("\x1b[1;33m⚡ VORTEX // RUNNING DIRECT THROUGHPUT BENCHMARK (NO TUNNEL ENGAGED)\x1b[0m..."),
+    if !json_mode {
+        match &sess {
+            Some(s) => println!("\x1b[1;36m⚡ VORTEX // RUNNING LIVE THROUGHPUT BENCHMARK (TUNNEL: {})\x1b[0m...", s.name),
+            None => println!("\x1b[1;33m⚡ VORTEX // RUNNING DIRECT THROUGHPUT BENCHMARK (NO TUNNEL ENGAGED)\x1b[0m..."),
+        }
     }
     let res = if let Some(client) = get_ipc() {
         match client.request_sync(&IpcRequest::RunSpeedTest)? {
             IpcResponse::Speed(r) => r,
             IpcResponse::Error(e) => bail!("Speed test failed: {e}"),
-            _ => benchmark::run_speed_test(4)?,
+            _ => benchmark::run_speed_test(benchmark::DEFAULT_TEST_DURATION_SECS)?,
         }
     } else {
-        benchmark::run_speed_test(4)?
+        benchmark::run_speed_test(benchmark::DEFAULT_TEST_DURATION_SECS)?
     };
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+        return Ok(());
+    }
     println!("\x1b[1;32m✔ Benchmark Complete\x1b[0m");
     println!(
-        "  Throughput  : \x1b[1;32m{:.2} Mbps\x1b[0m ({:.2} MB/s)",
+        "  Download    : \x1b[1;32m{:.2} Mbps\x1b[0m ({:.2} MB/s)",
         res.mbps, res.mbs
     );
+    if let (Some(up_mbps), Some(up_mbs)) = (res.upload_mbps, res.upload_mbs) {
+        println!("  Upload      : \x1b[1;35m{up_mbps:.2} Mbps\x1b[0m ({up_mbs:.2} MB/s)");
+    }
+    if let Some(lat) = res.loaded_latency_ms {
+        println!("  Loaded RTT  : \x1b[1;36m{lat} ms\x1b[0m (under load)");
+    }
     println!(
         "  Transferred : {:.2} MB in {:.2}s",
         res.bytes as f64 / 1_048_576.0,
@@ -234,7 +270,27 @@ pub fn handle_speed() -> Result<()> {
     Ok(())
 }
 
-pub fn handle_flows() -> Result<()> {
+pub fn handle_flows(args: &[String]) -> Result<()> {
+    let json_mode = args.iter().any(|a| a == "--json" || a == "-j");
+    if let Some(pos) = args.iter().position(|a| a == "--kill" || a == "-k") {
+        let id = args
+            .get(pos + 1)
+            .ok_or_else(|| anyhow::anyhow!("usage: vortex flows --kill <flow_id>"))?;
+        if let Some(client) = get_ipc() {
+            match client.request_sync(&IpcRequest::KillFlow { id: id.clone() })? {
+                IpcResponse::Ok => {
+                    println!("✔ terminated flow {id}");
+                    return Ok(());
+                }
+                IpcResponse::Error(e) => bail!("Kill flow error: {e}"),
+                _ => {}
+            }
+        }
+        tunnel::kill_flow(id)?;
+        println!("✔ terminated flow {id}");
+        return Ok(());
+    }
+
     let flows = if let Some(client) = get_ipc() {
         match client.request_sync(&IpcRequest::GetFlows) {
             Ok(IpcResponse::Flows(f)) => f,
@@ -243,6 +299,10 @@ pub fn handle_flows() -> Result<()> {
     } else {
         tunnel::active_flows()
     };
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&flows)?);
+        return Ok(());
+    }
     println!(
         "\x1b[1;36m◈ 0xNET // ACTIVE FLOWS & SOCKET MATRIX ({} ESTABLISHED)\x1b[0m",
         flows.len()
@@ -252,20 +312,21 @@ pub fn handle_flows() -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<5} {:<18} {:<32} {:<24}",
-        "PROTO", "PROCESS", "TARGET DESTINATION", "LOCAL SOURCE"
+        "{:<10} {:<5} {:<16} {:<30} {:<22}",
+        "ID", "PROTO", "PROCESS", "TARGET DESTINATION", "LOCAL SOURCE"
     );
-    for f in flows.iter().take(25) {
+    for f in flows.iter().take(40) {
         let target = if !f.host.is_empty() {
             format!("{} ({})", f.destination, f.host)
         } else {
             f.destination.clone()
         };
         println!(
-            "{:<5} {:<18} {:<32} {:<24}",
+            "{:<10} {:<5} {:<16} {:<30} {:<22}",
+            trunc_str(&f.id, 10),
             f.network.to_uppercase(),
-            trunc_str(&f.process, 18),
-            trunc_str(&target, 32),
+            trunc_str(&f.process, 16),
+            trunc_str(&target, 30),
             f.source
         );
     }
@@ -348,10 +409,15 @@ pub fn handle_history(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn handle_ping() -> Result<()> {
+pub fn handle_ping(args: &[String]) -> Result<()> {
+    let json_mode = args.iter().any(|a| a == "--json" || a == "-j");
     let profiles = load_profiles();
     if profiles.is_empty() {
-        println!("no profiles yet — run `vortex add <link>`");
+        if json_mode {
+            println!("[]");
+        } else {
+            println!("no profiles yet — run `vortex add <link>`");
+        }
         return Ok(());
     }
 
@@ -359,17 +425,25 @@ pub fn handle_ping() -> Result<()> {
         if let Ok(IpcResponse::Probe(results)) =
             client.request_sync(&IpcRequest::RunProbe { profile_id: None })
         {
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+                return Ok(());
+            }
             let res_map: std::collections::HashMap<_, _> = results
                 .into_iter()
-                .map(|r| (r.profile_id, (r.rtt_ms, r.real_delay_ms)))
+                .map(|r| (r.profile_id.clone(), r))
                 .collect();
             for p in &profiles {
                 let flag = detect_country_flag(&p.name);
-                let (latency, real_delay) = res_map.get(&p.id).cloned().unwrap_or((None, None));
-                let ping_str = match (latency, real_delay) {
-                    (_, Some(rd)) => format!("\x1b[1;32m{:>4} ms\x1b[0m (HTTP)", rd),
-                    (Some(lat), None) => format!("{:>4} ms", lat),
-                    (None, None) => "\x1b[1;31m timeout\x1b[0m".to_string(),
+                let pr = res_map.get(&p.id);
+                let ping_str = match pr {
+                    Some(r) if r.real_delay_ms.is_some() => {
+                        format!("\x1b[1;32m{:>4} ms\x1b[0m (HTTP)", r.real_delay_ms.unwrap())
+                    }
+                    Some(r) if r.rtt_ms.is_some() => {
+                        format!("{:>4} ms (TLS/TCP)", r.rtt_ms.unwrap())
+                    }
+                    _ => "\x1b[1;31m timeout\x1b[0m        ".to_string(),
                 };
                 println!(
                     "{}  {flag} [{:<5}] {:<28} {}",
@@ -383,10 +457,27 @@ pub fn handle_ping() -> Result<()> {
         }
     }
 
-    if tunnel::load_session().is_some() {
+    if !json_mode && tunnel::load_session().is_some() {
         eprintln!("note: a tunnel is active — numbers are measured through it. `vortex down` first for real ones.");
     }
-    for (p, r) in ping::measure_all(profiles) {
+    let measured = ping::measure_all(profiles);
+    if json_mode {
+        let json_rows: Vec<_> = measured
+            .iter()
+            .map(|(p, r)| {
+                serde_json::json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "kind": p.kind.tag(),
+                    "server": p.server,
+                    "rtt_ms": match r { ping::Ping::Ms(ms) => Some(*ms), ping::Ping::Timeout => None }
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&json_rows)?);
+        return Ok(());
+    }
+    for (p, r) in measured {
         let flag = detect_country_flag(&p.name);
         println!(
             "{}  {flag} [{:<5}] {:<28} {}",
@@ -467,8 +558,11 @@ pub fn handle_recon(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn handle_leaks() -> Result<()> {
-    println!("\x1b[1;36m🛡 VORTEX // EXECUTING LEAK INTEGRITY SUITE...\x1b[0m\n");
+pub fn handle_leaks(args: &[String]) -> Result<()> {
+    let json_mode = args.iter().any(|a| a == "--json" || a == "-j");
+    if !json_mode {
+        println!("\x1b[1;36m🛡 VORTEX // EXECUTING LEAK INTEGRITY SUITE...\x1b[0m\n");
+    }
     let rep = if let Some(client) = get_ipc() {
         match client.request_sync(&IpcRequest::RunLeakTest)? {
             IpcResponse::Leak(r) => r,
@@ -477,25 +571,22 @@ pub fn handle_leaks() -> Result<()> {
                 let sess = tunnel::load_session();
                 let is_sec = sess.is_some();
                 let srv = sess.as_ref().map(|s| s.server.as_str());
-                let exit_ip = sess.as_ref().map(|_| tunnel::public_ip());
-                tokio::runtime::Runtime::new()?.block_on(vortex_core::leak::run_leak_suite(
-                    is_sec,
-                    srv,
-                    exit_ip.as_deref(),
-                ))
+                tokio::runtime::Runtime::new()?
+                    .block_on(vortex_core::leak::run_leak_suite(is_sec, srv, None))
             }
         }
     } else {
         let sess = tunnel::load_session();
         let is_sec = sess.is_some();
         let srv = sess.as_ref().map(|s| s.server.as_str());
-        let exit_ip = sess.as_ref().map(|_| tunnel::public_ip());
-        tokio::runtime::Runtime::new()?.block_on(vortex_core::leak::run_leak_suite(
-            is_sec,
-            srv,
-            exit_ip.as_deref(),
-        ))
+        tokio::runtime::Runtime::new()?
+            .block_on(vortex_core::leak::run_leak_suite(is_sec, srv, None))
     };
+
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+        return Ok(());
+    }
 
     println!(
         "  \x1b[1mStatus:\x1b[0m       {}",
@@ -641,36 +732,85 @@ pub fn handle_check() -> Result<()> {
     Ok(())
 }
 
-pub fn handle_doctor() -> Result<()> {
+pub fn handle_doctor(args: &[String]) -> Result<()> {
+    let json_mode = args.iter().any(|a| a == "--json" || a == "-j");
+    let xray_rep = vortex_core::xray::run_xray_doctor();
+    let singbox_path = vortex_core::privilege::resolve_singbox_binary();
+    let singbox_ver = singbox_path
+        .as_ref()
+        .and_then(|p| vortex_core::privilege::get_singbox_version(p));
+    let cached_rules: Vec<&str> = vortex_core::core_mgr::RULESET_FILES
+        .iter()
+        .filter_map(|(f, _)| vortex_core::core_mgr::cached_ruleset_path(f).map(|_| *f))
+        .collect();
+    let tun_ok = std::path::Path::new("/dev/net/tun").exists();
+    let nft_ok = vortex_core::shield::is_nftables_active()
+        || Command::new("nft").arg("--version").output().is_ok();
+    let iptables_ok = Command::new("iptables").arg("--version").output().is_ok();
+    let resolvers = vortex_core::leak::get_system_dns_resolvers();
+    let preflight = vortex_core::privilege::run_preflight_check();
+    let sock_path = vortex_core::ipc::active_socket_path();
+    let sock_active = get_ipc().is_some();
+
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "singbox": { "path": singbox_path, "version": singbox_ver },
+                "xray": { "path": xray_rep.binary_path, "version": xray_rep.binary_version, "healthy": xray_rep.is_healthy() },
+                "cached_rulesets": cached_rules,
+                "tun_device": tun_ok,
+                "nftables": nft_ok,
+                "iptables": iptables_ok,
+                "resolvers": resolvers,
+                "tun_ready": preflight.ready_for_tun,
+                "daemon_online": sock_active,
+                "daemon_socket": sock_path,
+            }))?
+        );
+        return Ok(());
+    }
+
     println!("\x1b[1;36m◈ VORTEX // SYSTEM & ENVIRONMENT DOCTOR\x1b[0m");
     println!("──────────────────────────────────────────────────────────");
 
-    // 1. Core binaries
-    let xray_rep = vortex_core::xray::run_xray_doctor();
-    println!("  [CORES & BINARIES]");
+    println!("  [CORES & ASSETS]");
     println!(
-        "  • Xray-Core Binary   : {}",
+        "  • Sing-Box Binary    : {} {}",
+        singbox_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(
+                || "\x1b[1;31mNOT FOUND (`vortex core install sing-box`)\x1b[0m".into()
+            ),
+        singbox_ver
+            .as_deref()
+            .map(|v| format!("\x1b[1;32m({v})\x1b[0m"))
+            .unwrap_or_default()
+    );
+    println!(
+        "  • Xray-Core Binary   : {} {}",
         xray_rep
             .binary_path
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "\x1b[1;31mNOT FOUND (run `vortex xray install`)\x1b[0m".into())
+            .unwrap_or_else(|| "\x1b[1;31mNOT FOUND (`vortex xray install`)\x1b[0m".into()),
+        xray_rep
+            .binary_version
+            .as_deref()
+            .map(|v| format!("\x1b[1;32m({v})\x1b[0m"))
+            .unwrap_or_default()
     );
-    if let Some(v) = &xray_rep.binary_version {
-        println!("  • Xray-Core Version  : \x1b[1;32m{v}\x1b[0m");
-    }
-    let singbox = vortex_core::privilege::resolve_singbox_binary();
     println!(
-        "  • Sing-Box Binary    : {}",
-        singbox
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "\x1b[2mNot installed (optional)\x1b[0m".into())
+        "  • Cached Rule-Sets   : {}",
+        if cached_rules.is_empty() {
+            "none (`vortex core rules-update`)".to_string()
+        } else {
+            cached_rules.join(", ")
+        }
     );
 
-    // 2. Network device & Firewall
     println!("\n  [NETWORK STACK & FIREWALL]");
-    let tun_ok = std::path::Path::new("/dev/net/tun").exists();
     println!(
         "  • Linux TUN Device   : {}",
         if tun_ok {
@@ -679,11 +819,6 @@ pub fn handle_doctor() -> Result<()> {
             "\x1b[1;31mMISSING (run `sudo modprobe tun`)\x1b[0m"
         }
     );
-    let nft_ok = vortex_core::shield::is_nftables_active()
-        || std::process::Command::new("nft")
-            .arg("--version")
-            .output()
-            .is_ok();
     println!(
         "  • NFTables Firewall  : {}",
         if nft_ok {
@@ -692,10 +827,6 @@ pub fn handle_doctor() -> Result<()> {
             "\x1b[1;33mNFT not found (iptables fallback active)\x1b[0m"
         }
     );
-    let iptables_ok = std::process::Command::new("iptables")
-        .arg("--version")
-        .output()
-        .is_ok();
     println!(
         "  • Legacy IPtables    : {}",
         if iptables_ok {
@@ -705,11 +836,8 @@ pub fn handle_doctor() -> Result<()> {
         }
     );
 
-    // 3. DNS Configuration
     println!("\n  [DNS RESOLUTION & PRIVILEGES]");
-    let resolvers = vortex_core::leak::get_system_dns_resolvers();
     println!("  • System Resolvers   : {}", resolvers.join(", "));
-    let preflight = vortex_core::privilege::run_preflight_check();
     println!(
         "  • Tunnel Readiness   : {}",
         if preflight.ready_for_tun {
@@ -719,9 +847,6 @@ pub fn handle_doctor() -> Result<()> {
         }
     );
 
-    // 4. Daemon IPC Socket
-    let sock_path = vortex_core::ipc::active_socket_path();
-    let sock_active = sock_path.exists();
     println!(
         "  • Vortex Daemon IPC  : {}",
         if sock_active {
@@ -732,6 +857,280 @@ pub fn handle_doctor() -> Result<()> {
     );
 
     println!("──────────────────────────────────────────────────────────\n");
+    Ok(())
+}
+
+pub fn handle_core(args: &[String]) -> Result<()> {
+    let sub = args.get(1).map(String::as_str).unwrap_or("status");
+    let target = args.get(2).cloned().unwrap_or_else(|| "all".to_string());
+    match sub {
+        "status" | "version" | "info" => {
+            if let Some(client) = get_ipc() {
+                if let Ok(IpcResponse::CoreInfo {
+                    singbox_version,
+                    singbox_path,
+                    singbox_managed,
+                    xray_version,
+                    xray_path,
+                    xray_managed,
+                    cached_rules,
+                }) = client.request_sync(&IpcRequest::CoreVersion)
+                {
+                    println!("\x1b[1;36m◈ VORTEX // MANAGED CORE STATUS\x1b[0m");
+                    println!(
+                        "  sing-box : {} ({}, managed={})",
+                        singbox_version.unwrap_or_else(|| "missing".into()),
+                        singbox_path.unwrap_or_else(|| "none".into()),
+                        singbox_managed
+                    );
+                    println!(
+                        "  xray     : {} ({}, managed={})",
+                        xray_version.unwrap_or_else(|| "missing".into()),
+                        xray_path.unwrap_or_else(|| "none".into()),
+                        xray_managed
+                    );
+                    println!(
+                        "  rules    : {}",
+                        if cached_rules.is_empty() {
+                            "none".into()
+                        } else {
+                            cached_rules.join(", ")
+                        }
+                    );
+                    return Ok(());
+                }
+            }
+            handle_doctor(&[])
+        }
+        "install" => {
+            let t = args.get(2).cloned().unwrap_or_else(|| "sing-box".into());
+            if let Some(client) = get_ipc() {
+                if let Ok(IpcResponse::CoreAction { ok, message, .. }) =
+                    client.request_sync(&IpcRequest::CoreInstall { target: t.clone() })
+                {
+                    if ok {
+                        println!("\x1b[1;32m✔ {message}\x1b[0m");
+                        return Ok(());
+                    }
+                    bail!("{message}");
+                }
+            }
+            match t.as_str() {
+                "xray" => {
+                    let v = vortex_core::xray::install_xray(None)?;
+                    println!("\x1b[1;32m✔ Installed xray {v}\x1b[0m");
+                }
+                _ => {
+                    let v = vortex_core::core_mgr::install_singbox(None)?;
+                    println!("\x1b[1;32m✔ Installed static sing-box {v}\x1b[0m");
+                }
+            }
+            Ok(())
+        }
+        "update" => {
+            if let Some(client) = get_ipc() {
+                if let Ok(IpcResponse::CoreAction { ok, message, .. }) =
+                    client.request_sync(&IpcRequest::CoreUpdate {
+                        target: target.clone(),
+                    })
+                {
+                    if ok {
+                        println!("\x1b[1;32m✔ {message}\x1b[0m");
+                        return Ok(());
+                    }
+                    bail!("{message}");
+                }
+            }
+            if target == "xray" || target == "all" {
+                let v = vortex_core::xray::install_xray(None)?;
+                let _ = vortex_core::xray::refresh_geo_databases();
+                println!("\x1b[1;32m✔ xray {v} + geo databases updated\x1b[0m");
+            }
+            if target == "sing-box" || target == "singbox" || target == "all" {
+                let v = vortex_core::core_mgr::install_singbox(None)?;
+                let rules = vortex_core::core_mgr::refresh_rulesets().unwrap_or_default();
+                println!(
+                    "\x1b[1;32m✔ sing-box {v} updated (rules: {})\x1b[0m",
+                    rules.join(", ")
+                );
+            }
+            Ok(())
+        }
+        "rollback" => {
+            let t = args.get(2).cloned().unwrap_or_else(|| "sing-box".into());
+            if let Some(client) = get_ipc() {
+                if let Ok(IpcResponse::CoreAction { ok, message, .. }) =
+                    client.request_sync(&IpcRequest::CoreRollback { target: t.clone() })
+                {
+                    if ok {
+                        println!("\x1b[1;32m✔ {message}\x1b[0m");
+                        return Ok(());
+                    }
+                    bail!("{message}");
+                }
+            }
+            match t.as_str() {
+                "xray" => {
+                    let v = vortex_core::xray::rollback_xray()?;
+                    println!("\x1b[1;32m✔ Rolled back xray to {v}\x1b[0m");
+                }
+                _ => {
+                    let v = vortex_core::core_mgr::rollback_singbox()?;
+                    println!("\x1b[1;32m✔ Rolled back sing-box to {v}\x1b[0m");
+                }
+            }
+            Ok(())
+        }
+        "rules-update" | "rules" => {
+            if let Some(client) = get_ipc() {
+                if let Ok(IpcResponse::CoreAction { ok, message, .. }) =
+                    client.request_sync(&IpcRequest::CoreRulesUpdate)
+                {
+                    if ok {
+                        println!("\x1b[1;32m✔ {message}\x1b[0m");
+                        return Ok(());
+                    }
+                    bail!("{message}");
+                }
+            }
+            let files = vortex_core::core_mgr::refresh_rulesets()?;
+            println!(
+                "\x1b[1;32m✔ Updated .srs rules: {}\x1b[0m",
+                files.join(", ")
+            );
+            Ok(())
+        }
+        other => bail!(
+            "unknown core command '{other}' — try status, install, update, rollback, rules-update"
+        ),
+    }
+}
+
+pub fn handle_failover(args: &[String]) -> Result<()> {
+    use vortex_core::probe::SelectionMode;
+    let client = get_ipc().ok_or_else(|| {
+        anyhow::anyhow!(
+            "vortexd must be running (`systemctl --user start vortexd`) to manage daemon failover"
+        )
+    })?;
+    let sub = args.get(1).map(String::as_str).unwrap_or("status");
+    if sub == "status" || sub == "get" {
+        match client.request_sync(&IpcRequest::GetSelectionMode)? {
+            IpcResponse::SelectionMode(m) => {
+                println!("failover mode: {m:?}");
+                return Ok(());
+            }
+            IpcResponse::Error(e) => bail!("{e}"),
+            _ => bail!("unexpected daemon response"),
+        }
+    }
+    let next = match sub.to_ascii_lowercase().as_str() {
+        "manual" | "off" => SelectionMode::Manual,
+        "auto" | "auto_best" | "best" => SelectionMode::AutoBest,
+        "fallback" => SelectionMode::FallbackGroup,
+        "lb" | "load_balance" | "loadbalance" => SelectionMode::LoadBalanceGroup,
+        other => {
+            bail!("unknown failover mode '{other}' — choices: manual, auto, fallback, load_balance")
+        }
+    };
+    match client.request_sync(&IpcRequest::SetSelectionMode { mode: next })? {
+        IpcResponse::SelectionMode(m) => {
+            println!("\x1b[1;32m✔ Daemon failover policy set to {m:?}\x1b[0m");
+            Ok(())
+        }
+        IpcResponse::Error(e) => bail!("{e}"),
+        _ => bail!("unexpected daemon response"),
+    }
+}
+
+pub fn handle_logs(args: &[String]) -> Result<()> {
+    let follow = args.iter().any(|a| a == "-f" || a == "--follow");
+    let json_mode = args.iter().any(|a| a == "--json" || a == "-j");
+    let lines_n = args
+        .iter()
+        .position(|a| a == "-n" || a == "--lines")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(60);
+
+    let initial = if let Some(client) = get_ipc() {
+        match client.request_sync(&IpcRequest::GetLogs { lines: lines_n }) {
+            Ok(IpcResponse::Logs(l)) => l,
+            _ => tunnel::tail_log(lines_n),
+        }
+    } else {
+        tunnel::tail_log(lines_n)
+    };
+    for line in &initial {
+        if json_mode {
+            println!("{}", serde_json::json!({"line": line}));
+        } else {
+            println!("{line}");
+        }
+    }
+    if !follow {
+        return Ok(());
+    }
+
+    if let Some(client) = get_ipc() {
+        let mut stream = std::os::unix::net::UnixStream::connect(&client.sock_path)?;
+        vortex_core::ipc::write_frame_sync(&mut stream, &IpcRequest::SubscribeEvents)?;
+        while let Ok(ev) =
+            vortex_core::ipc::read_frame_sync::<_, vortex_core::ipc::DaemonEvent>(&mut stream)
+        {
+            if let vortex_core::ipc::DaemonEvent::LogLine(line) = ev {
+                if json_mode {
+                    println!("{}", serde_json::json!({"line": line}));
+                } else {
+                    println!("{line}");
+                }
+            }
+        }
+    } else {
+        use std::io::{BufRead, BufReader, Seek, SeekFrom};
+        let path = tunnel::run_path("core.log");
+        let mut offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.len() < offset {
+                    offset = 0;
+                }
+                if meta.len() > offset {
+                    if let Ok(mut f) = std::fs::File::open(&path) {
+                        if f.seek(SeekFrom::Start(offset)).is_ok() {
+                            let mut reader = BufReader::new(f);
+                            let mut buf = String::new();
+                            while let Ok(n) = reader.read_line(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                offset += n as u64;
+                                println!("{}", buf.trim_end());
+                                buf.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn handle_watch() -> Result<()> {
+    let client = get_ipc()
+        .ok_or_else(|| anyhow::anyhow!("vortexd must be running to watch daemon events"))?;
+    let mut stream = std::os::unix::net::UnixStream::connect(&client.sock_path)?;
+    vortex_core::ipc::write_frame_sync(&mut stream, &IpcRequest::SubscribeEvents)?;
+    println!(
+        "\x1b[1;36m◈ VORTEX WATCH // Subscribed to live daemon events (Ctrl-C to exit)\x1b[0m"
+    );
+    while let Ok(ev) =
+        vortex_core::ipc::read_frame_sync::<_, vortex_core::ipc::DaemonEvent>(&mut stream)
+    {
+        println!("{}", serde_json::to_string(&ev)?);
+    }
     Ok(())
 }
 

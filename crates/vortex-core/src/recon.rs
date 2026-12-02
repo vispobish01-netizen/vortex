@@ -58,9 +58,15 @@ pub fn probe_recon(p: &Profile) -> Result<ReconReport> {
             }
         });
 
+    let connect_target = if primary_ip.contains(':') {
+        format!("[{primary_ip}]:{port}")
+    } else {
+        format!("{primary_ip}:{port}")
+    };
+
     // 3. Multi-probe TCP latency & Jitter (3 probes)
     let mut pings = vec![];
-    let probe_addr: Option<SocketAddr> = format!("{primary_ip}:{port}")
+    let probe_addr: Option<SocketAddr> = connect_target
         .to_socket_addrs()
         .ok()
         .and_then(|mut it| it.next());
@@ -117,26 +123,39 @@ pub fn probe_recon(p: &Profile) -> Result<ReconReport> {
     // 5. TLS Fingerprint & Certificate inspection (for TLS nodes)
     let is_tls = port == 443 || p.kind.is_singbox();
     let (tls_version, tls_cipher, tls_cert_subject, tls_cert_issuer) = if is_tls {
-        let sni = if let Ok((_, ob, _, _)) = crate::store::outbound(&p.data) {
-            ob["tls"]["server_name"]
-                .as_str()
-                .map(String::from)
-                .unwrap_or_else(|| host.clone())
-        } else {
-            host.clone()
-        };
+        let sni = crate::store::outbound(&p.data)
+            .ok()
+            .and_then(|(_, ob, _, _)| ob["tls"]["server_name"].as_str().map(String::from))
+            .or_else(|| p.sni.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| host.clone());
 
-        let tls_cmd = Command::new("openssl")
+        let tls_cmd = Command::new("timeout")
             .args([
+                "4",
+                "openssl",
                 "s_client",
                 "-connect",
-                &format!("{primary_ip}:{port}"),
+                &connect_target,
                 "-servername",
                 &sni,
                 "-brief",
             ])
             .stdin(std::process::Stdio::null())
-            .output();
+            .output()
+            .or_else(|_| {
+                Command::new("openssl")
+                    .args([
+                        "s_client",
+                        "-connect",
+                        &connect_target,
+                        "-servername",
+                        &sni,
+                        "-brief",
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+            });
 
         match tls_cmd {
             Ok(o) => {
@@ -152,20 +171,26 @@ pub fn probe_recon(p: &Profile) -> Result<ReconReport> {
 
                 for l in text.lines() {
                     let t = l.trim();
-                    if t.starts_with("Protocol:") {
+                    if t.starts_with("Protocol:") || t.starts_with("Protocol version:") {
                         proto = t.split_once(':').map(|(_, v)| v.trim().to_string());
-                    } else if t.starts_with("Cipher:") || t.contains("Cipher is ") {
+                    } else if t.starts_with("Cipher:")
+                        || t.starts_with("Ciphersuite:")
+                        || t.contains("Cipher is ")
+                    {
                         cipher = if let Some((_, c)) = t.split_once("Cipher is ") {
                             Some(c.trim().to_string())
                         } else {
                             t.split_once(':').map(|(_, v)| v.trim().to_string())
                         };
-                    } else if t.starts_with("subject=") {
-                        subj = Some(t.trim_start_matches("subject=").trim().to_string());
+                    } else if t.starts_with("subject=") || t.starts_with("Peer certificate:") {
+                        subj = Some(
+                            t.trim_start_matches("subject=")
+                                .trim_start_matches("Peer certificate:")
+                                .trim()
+                                .to_string(),
+                        );
                     } else if t.starts_with("issuer=") {
                         iss = Some(t.trim_start_matches("issuer=").trim().to_string());
-                    } else if t.contains("CONNECTION ESTABLISHED") {
-                        // parsed from brief mode e.g. "Protocol version: TLSv1.3"
                     }
                 }
                 (proto, cipher, subj, iss)
@@ -176,14 +201,23 @@ pub fn probe_recon(p: &Profile) -> Result<ReconReport> {
         (None, None, None, None)
     };
 
-    // 6. Trace Exit Info
-    let trace_out = Command::new("curl")
-        .args([
-            "-s",
-            "--max-time",
-            "3",
-            "https://cloudflare.com/cdn-cgi/trace",
-        ])
+    // 6. Trace Exit Info (proxy-aware when local :1080 is active in Proxy mode)
+    let use_proxy = crate::storage::get_mode_preference().is_proxy()
+        && TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], crate::tunnel::PROXY_PORT)),
+            Duration::from_millis(60),
+        )
+        .is_ok();
+    let mut trace_cmd = Command::new("curl");
+    trace_cmd.args(["-s", "--max-time", "3"]);
+    if use_proxy {
+        trace_cmd.args([
+            "-x",
+            &format!("socks5h://127.0.0.1:{}", crate::tunnel::PROXY_PORT),
+        ]);
+    }
+    let trace_out = trace_cmd
+        .arg("https://cloudflare.com/cdn-cgi/trace")
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string());

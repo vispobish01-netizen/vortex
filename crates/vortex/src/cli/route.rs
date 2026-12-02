@@ -43,7 +43,12 @@ pub fn handle_route(args: &[String]) -> Result<()> {
     let sub = args.get(1).map(String::as_str).unwrap_or("list");
     match sub {
         "list" => {
+            let json_mode = args.iter().any(|a| a == "--json" || a == "-j");
             let rcfg = load_rules();
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&rcfg)?);
+                return Ok(());
+            }
             println!("\x1b[1;36m◈ 0xROUTE // SPLIT TUNNELING & ROUTING RULES MATRIX\x1b[0m");
             println!("  \x1b[1mPreset Filters:\x1b[0m");
             println!(
@@ -90,6 +95,10 @@ pub fn handle_route(args: &[String]) -> Result<()> {
                 }
             );
             println!(
+                "    IPv6 Stack / FakeDNS    : ipv6={}  fake_dns={}  dns={}",
+                rcfg.presets.ipv6, rcfg.presets.fake_dns, rcfg.presets.dns_remote
+            );
+            println!(
                 "\n  \x1b[1mCustom Rules ({} active):\x1b[0m",
                 rcfg.custom_rules.len()
             );
@@ -110,10 +119,16 @@ pub fn handle_route(args: &[String]) -> Result<()> {
             println!("\n\x1b[2mExplain resolution with `vortex route explain <target>`\x1b[0m");
         }
         "explain" => {
+            let json_mode = args.iter().any(|a| a == "--json" || a == "-j");
             let target = args
                 .get(2)
-                .ok_or_else(|| anyhow::anyhow!("usage: vortex route explain <target>"))?;
+                .filter(|s| !s.starts_with('-'))
+                .ok_or_else(|| anyhow::anyhow!("usage: vortex route explain <target> [--json]"))?;
             let res = explain_target(target)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                return Ok(());
+            }
             println!("\x1b[1;36m◈ ROUTE POLICY RESOLUTION FOR:\x1b[0m {target}\n");
             println!(
                 "  Matched Rule : \x1b[1m{}\x1b[0m (Rule #{})",
@@ -148,6 +163,35 @@ pub fn handle_route(args: &[String]) -> Result<()> {
                 println!("added blocked domain: {domain}");
             }
         }
+        "app" => {
+            let proc_name = args
+                .get(2)
+                .ok_or_else(|| anyhow::anyhow!("usage: vortex route app <process> [direct|proxy|block]"))?;
+            let action = match args.get(3).map(String::as_str).unwrap_or("direct") {
+                "proxy" => RuleAction::Proxy,
+                "block" => RuleAction::Block,
+                _ => RuleAction::Direct,
+            };
+            let mut rcfg = load_rules();
+            if rcfg.add_process_rule(proc_name, action) {
+                save_rules(&rcfg)?;
+                println!("added per-app {:?} rule for '{proc_name}'", action);
+            } else {
+                println!("rule for process '{proc_name}' already exists");
+            }
+        }
+        "rm" | "remove" | "del" => {
+            let target = args
+                .get(2)
+                .ok_or_else(|| anyhow::anyhow!("usage: vortex route rm <rule_id|index|domain|process>"))?;
+            let mut rcfg = load_rules();
+            if rcfg.remove_rule(target) {
+                save_rules(&rcfg)?;
+                println!("removed routing entry '{target}'");
+            } else {
+                bail!("no matching rule or entry '{target}' found");
+            }
+        }
         "clear" => {
             let mut rcfg = load_rules();
             if rcfg.clear_cli_domain_rules() {
@@ -159,7 +203,7 @@ pub fn handle_route(args: &[String]) -> Result<()> {
             let name = args
                 .get(2)
                 .map(String::as_str)
-                .ok_or_else(|| anyhow::anyhow!("usage: vortex route preset <lan|ads|domestic|fragment|proxy_all> <on|off>"))?;
+                .ok_or_else(|| anyhow::anyhow!("usage: vortex route preset <lan|ads|domestic|fragment|proxy_all|ipv6|fake_dns> <on|off>"))?;
             let val = args
                 .get(3)
                 .map(String::as_str)
@@ -172,7 +216,9 @@ pub fn handle_route(args: &[String]) -> Result<()> {
                 "domestic" | "direct_domestic" => rcfg.presets.direct_domestic = val,
                 "fragment" | "tls_fragment" | "dpi" => rcfg.presets.tls_fragment = val,
                 "proxy_all" | "fallback" => rcfg.presets.proxy_all = val,
-                other => bail!("unknown preset '{other}' — choices: lan, ads, domestic, fragment, proxy_all"),
+                "ipv6" | "v6" => rcfg.presets.ipv6 = val,
+                "fake_dns" | "fakedns" => rcfg.presets.fake_dns = val,
+                other => bail!("unknown preset '{other}' — choices: lan, ads, domestic, fragment, proxy_all, ipv6, fake_dns"),
             }
             save_rules(&rcfg)?;
             println!(
@@ -181,7 +227,7 @@ pub fn handle_route(args: &[String]) -> Result<()> {
                 if val { "ENABLED" } else { "DISABLED" }
             );
         }
-        other => bail!("unknown route command '{other}' — try list, explain, bypass, block, clear, preset"),
+        other => bail!("unknown route command '{other}' — try list, explain, bypass, block, app, rm, clear, preset"),
     }
     Ok(())
 }

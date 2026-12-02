@@ -2,7 +2,7 @@ use super::*;
 use ratatui::{prelude::*, widgets::*};
 use vortex_core::model::OperationalMode;
 use vortex_core::ping::Ping;
-use vortex_core::shield;
+use vortex_core::probe::SelectionMode;
 use vortex_core::store::{self, Kind};
 use vortex_core::tunnel;
 
@@ -10,26 +10,27 @@ pub(crate) fn header(f: &mut Frame, a: Rect, app: &App) {
     if a.height == 0 {
         return;
     }
-    let cur_mode = vortex_core::storage::get_mode_preference();
+    let cur_mode = app.op_mode;
+    let p = pal();
     let mode_btn = match cur_mode {
         OperationalMode::Tunnel => vec![
-            Span::styled(" [m] ", Style::new().fg(BLACK).bg(CYAN).bold()),
-            Span::styled("● TUNNEL ", Style::new().fg(BLACK).bg(CYAN).bold()),
-            Span::styled("○ proxy ", Style::new().fg(FG_DIM).bg(BG_DARK)),
+            Span::styled(" [m] ", Style::new().fg(p.black).bg(p.cyan).bold()),
+            Span::styled("● TUNNEL ", Style::new().fg(p.black).bg(p.cyan).bold()),
+            Span::styled("○ proxy ", Style::new().fg(p.fg_dim).bg(p.bg_dark)),
         ],
         OperationalMode::Proxy => vec![
-            Span::styled(" [m] ", Style::new().fg(BLACK).bg(YELLOW).bold()),
-            Span::styled("○ tunnel ", Style::new().fg(FG_DIM).bg(BG_DARK)),
-            Span::styled("● PROXY ", Style::new().fg(BLACK).bg(YELLOW).bold()),
+            Span::styled(" [m] ", Style::new().fg(p.black).bg(p.yellow).bold()),
+            Span::styled("○ tunnel ", Style::new().fg(p.fg_dim).bg(p.bg_dark)),
+            Span::styled("● PROXY ", Style::new().fg(p.black).bg(p.yellow).bold()),
         ],
     };
     let mut left_spans = vec![
-        Span::styled("⚡ VORTEX", Style::new().fg(GREEN).bold()),
-        Span::styled(" // ", Style::new().fg(BORDER)),
-        Span::styled("CYBER WARFARE NETWORK TUNNEL", Style::new().fg(CYAN).bold()),
+        Span::styled("⚡ VORTEX", Style::new().fg(p.green).bold()),
+        Span::styled(" // ", Style::new().fg(p.border)),
+        Span::styled("NETWORK TUNNEL", Style::new().fg(p.cyan).bold()),
         Span::styled(
             format!("  v{}", env!("CARGO_PKG_VERSION")),
-            Style::new().fg(FG_DIM),
+            Style::new().fg(p.fg_dim),
         ),
         Span::styled("  ", Style::new()),
     ];
@@ -41,20 +42,20 @@ pub(crate) fn header(f: &mut Frame, a: Rect, app: &App) {
         Line::from(vec![
             Span::styled(
                 format!("[⌁ SWEEP: {b} {sp}] "),
-                Style::new().fg(YELLOW).bold(),
+                Style::new().fg(p.yellow).bold(),
             ),
-            Span::styled("SCANNING ROUTE...", Style::new().fg(FG_DIM)),
+            Span::styled("SCANNING ROUTE...", Style::new().fg(p.fg_dim)),
         ])
     } else if let Some(s) = &app.session {
         let mut v = vec![
-            Span::styled("[● LINK ENGAGED] ", Style::new().fg(GREEN).bold()),
+            Span::styled("[● LINK ENGAGED] ", Style::new().fg(p.green).bold()),
             Span::styled(
                 format!("{}: ", s.kind.tag()),
                 Style::new().fg(kind_color(s.kind)).bold(),
             ),
             Span::styled(
                 format!("{} ", trunc(&s.name, 18)),
-                Style::new().fg(FG).bold(),
+                Style::new().fg(p.fg).bold(),
             ),
         ];
         if let Some(ms) = app.rtt {
@@ -65,16 +66,16 @@ pub(crate) fn header(f: &mut Frame, a: Rect, app: &App) {
         }
         v.push(Span::styled(
             format!("[UP: {}] ", fmt_dur(tunnel::now().saturating_sub(s.since))),
-            Style::new().fg(FG_DIM),
+            Style::new().fg(p.fg_dim),
         ));
         Line::from(v)
     } else {
         Line::from(vec![
             Span::styled(
                 "[○ STANDBY // DIRECT PROBE ACTIVE] ",
-                Style::new().fg(FG_DIM),
+                Style::new().fg(p.fg_dim),
             ),
-            Span::styled("[PROXY: 127.0.0.1:1080] ", Style::new().fg(PURPLE).bold()),
+            Span::styled("[PROXY: 127.0.0.1:1080] ", Style::new().fg(p.purple).bold()),
         ])
     };
 
@@ -84,60 +85,60 @@ pub(crate) fn header(f: &mut Frame, a: Rect, app: &App) {
         return;
     }
 
-    let armed = app.shield_armed || shield::is_armed();
+    let armed = app.shield_armed;
+    let xray_ver = app.xray_ver.as_deref().unwrap_or("");
+    let sb_ver = app.singbox_ver.as_deref().unwrap_or("");
     let (core_tag, core_val) = if let Some(s) = &app.session {
         match s.backend.as_deref() {
-            Some("sing-box+xray") => {
-                let ver = vortex_core::xray::active_xray_version().unwrap_or_default();
-                (
-                    "  BRIDGE: ",
-                    if ver.is_empty() {
-                        "sing-box + xray".to_string()
-                    } else {
-                        format!("sing-box + xray {ver}")
-                    },
-                )
-            }
-            Some("xray") | Some("xray-bridge") => {
-                let ver = vortex_core::xray::active_xray_version().unwrap_or_default();
-                (
-                    "  XRAY: ",
-                    if ver.is_empty() {
-                        "xray-core".to_string()
-                    } else {
-                        format!("xray {ver}")
-                    },
-                )
-            }
+            Some("sing-box+xray") => (
+                "  BRIDGE: ",
+                if xray_ver.is_empty() {
+                    "sing-box + xray".to_string()
+                } else {
+                    format!("sing-box + xray {xray_ver}")
+                },
+            ),
+            Some("xray") | Some("xray-bridge") => (
+                "  XRAY: ",
+                if xray_ver.is_empty() {
+                    "xray-core".to_string()
+                } else {
+                    format!("xray {xray_ver}")
+                },
+            ),
             Some("wireguard") => ("  SYS: ", "wireguard".to_string()),
-            Some("amnezia") => ("  SYS: ", "amneziawg".to_string()),
+            Some("amnezia") | Some("amneziawg") => ("  SYS: ", "amneziawg".to_string()),
             Some("openvpn") => ("  SYS: ", "openvpn".to_string()),
             Some("hysteria2") => ("  SYS: ", "hysteria2".to_string()),
-            Some("sing-box") => ("  SYS: ", "sing-box/bpf".to_string()),
-            _ if s.kind == Kind::Xray || s.conf.contains("xray") => {
-                let ver = vortex_core::xray::active_xray_version().unwrap_or_default();
-                (
-                    "  XRAY: ",
-                    if ver.is_empty() {
-                        "xray-core".to_string()
-                    } else {
-                        format!("xray {ver}")
-                    },
-                )
-            }
+            Some("sing-box") => (
+                "  CORE: ",
+                if sb_ver.is_empty() {
+                    "sing-box".to_string()
+                } else {
+                    format!("sing-box {sb_ver}")
+                },
+            ),
+            _ if s.kind == Kind::Xray || s.conf.contains("xray") => (
+                "  XRAY: ",
+                if xray_ver.is_empty() {
+                    "xray-core".to_string()
+                } else {
+                    format!("xray {xray_ver}")
+                },
+            ),
             _ if s.kind == Kind::Wg => ("  SYS: ", "wireguard".to_string()),
             _ if s.kind == Kind::Awg => ("  SYS: ", "amneziawg".to_string()),
             _ if s.kind == Kind::Ovpn => ("  SYS: ", "openvpn".to_string()),
-            _ => ("  SYS: ", "sing-box/bpf".to_string()),
+            _ => ("  CORE: ", "sing-box".to_string()),
         }
-    } else if vortex_core::privilege::resolve_singbox_binary().is_some()
-        && vortex_core::xray::active_xray_version().is_some()
-    {
-        ("  BRIDGE: ", "sing-box + xray".to_string())
-    } else if let Some(ver) = vortex_core::xray::active_xray_version() {
-        ("  XRAY: ", format!("xray {ver}"))
+    } else if !sb_ver.is_empty() && !xray_ver.is_empty() {
+        ("  BRIDGE: ", format!("sing-box {sb_ver} + xray"))
+    } else if !sb_ver.is_empty() {
+        ("  CORE: ", format!("sing-box {sb_ver}"))
+    } else if !xray_ver.is_empty() {
+        ("  XRAY: ", format!("xray {xray_ver}"))
     } else {
-        ("  SYS: ", "sing-box/bpf".to_string())
+        ("  SYS: ", "no core".to_string())
     };
 
     let kernel_val = if cur_mode.is_tunnel() {
@@ -146,48 +147,62 @@ pub(crate) fn header(f: &mut Frame, a: Rect, app: &App) {
         "none (proxy)"
     };
     let (mode_lbl, mode_lbl_color) = match cur_mode {
-        OperationalMode::Tunnel => ("TUNNEL", CYAN),
-        OperationalMode::Proxy => ("PROXY", YELLOW),
+        OperationalMode::Tunnel => ("TUNNEL", p.cyan),
+        OperationalMode::Proxy => ("PROXY", p.yellow),
+    };
+    let dns_lbl = if app.rules_cfg.presets.fake_dns {
+        format!("{}+FakeIP", app.rules_cfg.presets.dns_remote)
+    } else {
+        format!("{}:DoH", app.rules_cfg.presets.dns_remote)
+    };
+    let failover_lbl = match app.selection_mode {
+        SelectionMode::Manual => "MANUAL",
+        SelectionMode::AutoBest => "AUTO",
+        SelectionMode::FallbackGroup => "FALLBK",
+        SelectionMode::LoadBalanceGroup => "LB",
     };
 
     let (sub_line, right_sub) = if a.width >= 100 {
         (
             Line::from(vec![
-                Span::styled(core_tag, Style::new().fg(DIM).bold()),
-                Span::styled(core_val.clone(), Style::new().fg(CYAN)),
-                Span::styled("  ◈  KERNEL: ", Style::new().fg(DIM).bold()),
-                Span::styled(kernel_val, Style::new().fg(FG)),
-                Span::styled("  ◈  PROXY: ", Style::new().fg(DIM).bold()),
-                Span::styled("127.0.0.1:1080", Style::new().fg(CYAN)),
-                Span::styled("  ◈  DNS: ", Style::new().fg(DIM).bold()),
-                Span::styled("1.1.1.1:DoH", Style::new().fg(GREEN)),
+                Span::styled(core_tag, Style::new().fg(p.dim).bold()),
+                Span::styled(trunc(&core_val, 24).into_owned(), Style::new().fg(p.cyan)),
+                Span::styled("  ◈  KERNEL: ", Style::new().fg(p.dim).bold()),
+                Span::styled(kernel_val, Style::new().fg(p.fg)),
+                Span::styled("  ◈  PROXY: ", Style::new().fg(p.dim).bold()),
+                Span::styled("127.0.0.1:1080", Style::new().fg(p.cyan)),
+                Span::styled("  ◈  DNS: ", Style::new().fg(p.dim).bold()),
+                Span::styled(trunc(&dns_lbl, 18).into_owned(), Style::new().fg(p.green)),
             ]),
             Line::from(vec![
-                Span::styled("[MODE: ", Style::new().fg(DIM)),
+                Span::styled(
+                    format!("[FAIL:{failover_lbl} · MODE:"),
+                    Style::new().fg(p.dim),
+                ),
                 Span::styled(mode_lbl, Style::new().fg(mode_lbl_color).bold()),
-                Span::styled(" · SHIELD: ", Style::new().fg(DIM)),
+                Span::styled(" · SHIELD:", Style::new().fg(p.dim)),
                 if armed {
-                    Span::styled("ARMED] ", Style::new().fg(GREEN).bold())
+                    Span::styled("ARMED] ", Style::new().fg(p.green).bold())
                 } else {
-                    Span::styled("OFF] ", Style::new().fg(RED).bold())
+                    Span::styled("OFF] ", Style::new().fg(p.red).bold())
                 },
             ]),
         )
     } else {
         (
             Line::from(vec![
-                Span::styled("  CORE: ", Style::new().fg(DIM).bold()),
-                Span::styled(core_val, Style::new().fg(CYAN)),
-                Span::styled("  ◈  PROXY: :1080  ◈  DNS: DoH", Style::new().fg(FG_DIM)),
+                Span::styled("  CORE: ", Style::new().fg(p.dim).bold()),
+                Span::styled(trunc(&core_val, 18).into_owned(), Style::new().fg(p.cyan)),
+                Span::styled("  ◈  PROXY: :1080", Style::new().fg(p.fg_dim)),
             ]),
             Line::from(vec![
-                Span::styled("[", Style::new().fg(DIM)),
+                Span::styled("[", Style::new().fg(p.dim)),
                 Span::styled(mode_lbl, Style::new().fg(mode_lbl_color).bold()),
-                Span::styled(" · SHIELD: ", Style::new().fg(DIM)),
+                Span::styled(" · SHIELD:", Style::new().fg(p.dim)),
                 if armed {
-                    Span::styled("ARMED] ", Style::new().fg(GREEN).bold())
+                    Span::styled("ARMED] ", Style::new().fg(p.green).bold())
                 } else {
-                    Span::styled("OFF] ", Style::new().fg(RED).bold())
+                    Span::styled("OFF] ", Style::new().fg(p.red).bold())
                 },
             ]),
         )
@@ -289,44 +304,56 @@ pub(crate) fn spark(f: &mut Frame, r: Rect, data: &[u64], c: Color) {
     f.render_widget(Sparkline::default().data(d).style(Style::new().fg(c)), r);
 }
 
-pub(crate) fn info(f: &mut Frame, area: Rect, app: &App) {
+pub(crate) fn info(f: &mut Frame, area: Rect, app: &mut App) {
+    let p = pal();
     if app.show_log {
+        let pause_tag = if app.log_paused {
+            " [PAUSED · Z]"
+        } else {
+            " [LIVE · Z:PAUSE · PgUp/Dn:SCROLL]"
+        };
         let blk = block(
-            "0x04 // [2] KERNEL AUDIT & CORE LOGS",
+            &format!("0x04 // [2] KERNEL AUDIT & CORE LOGS{pause_tag}"),
             app.focused_panel == 2,
         );
         let inner = blk.inner(area);
         f.render_widget(blk, area);
         let inner = inner.inner(Margin::new(1, 1));
-        let lines: Vec<Line> = tunnel::tail_log(inner.height as usize)
-            .into_iter()
+        let max_lines = inner.height.max(1) as usize;
+        let total = app.logs.len();
+        let skip = total.saturating_sub(max_lines + app.log_scroll);
+        let visible = app.logs.iter().skip(skip).take(max_lines);
+        let lines: Vec<Line> = visible
             .map(|l| {
                 let lower = l.to_lowercase();
                 let (prefix, c) = if lower.contains("error")
                     || lower.contains("fatal")
                     || lower.contains("panic")
                 {
-                    ("[✕ ALERT] ", RED)
+                    ("[✕ ALERT] ", p.red)
                 } else if lower.contains("warn") {
-                    ("[! WARN ] ", YELLOW)
+                    ("[! WARN ] ", p.yellow)
                 } else if lower.contains("connected")
                     || lower.contains("ready")
                     || lower.contains("success")
                     || lower.contains("started")
                 {
-                    ("[✔ OK   ] ", GREEN)
+                    ("[✔ OK   ] ", p.green)
                 } else if lower.contains("dns")
                     || lower.contains("route")
                     || lower.contains("tun")
                     || lower.contains("inbound")
                 {
-                    ("[◈ NET  ] ", CYAN)
+                    ("[◈ NET  ] ", p.cyan)
                 } else {
-                    ("[· CORE ] ", FG_DIM)
+                    ("[· CORE ] ", p.fg_dim)
                 };
                 Line::from(vec![
                     Span::styled(prefix, Style::new().fg(c).bold()),
-                    Span::styled(l, Style::new().fg(if c == RED { RED } else { FG })),
+                    Span::styled(
+                        l.clone(),
+                        Style::new().fg(if c == p.red { p.red } else { p.fg }),
+                    ),
                 ])
             })
             .collect();
@@ -392,10 +419,28 @@ pub(crate) fn info(f: &mut Frame, area: Rect, app: &App) {
     let mut lines = vec![];
     match &app.session {
         Some(s) => {
-            let cipher_tag = if inner.width >= 72 {
-                "CHACHA20-POLY1305"
-            } else {
-                "CHACHA20"
+            let cipher_tag = match s.kind {
+                Kind::Wg | Kind::Awg => {
+                    if inner.width >= 72 {
+                        "CHACHA20-NOISE"
+                    } else {
+                        "CHACHA20"
+                    }
+                }
+                _ => {
+                    let sec = cur_p
+                        .map(|pr| pr.display_security())
+                        .unwrap_or_else(|| "TLS 1.3".into());
+                    if sec.to_ascii_lowercase().contains("reality") {
+                        "REALITY-TLS1.3"
+                    } else if sec.to_ascii_lowercase().contains("tls") {
+                        "TLS1.3-AEAD"
+                    } else if s.kind == Kind::Hy2 || s.kind == Kind::Tuic {
+                        "QUIC-TLS1.3"
+                    } else {
+                        "AEAD-TUNNEL"
+                    }
+                }
             };
             lines.push(circuit_diagram(
                 &s.iface,
@@ -407,9 +452,14 @@ pub(crate) fn info(f: &mut Frame, area: Rect, app: &App) {
             lines.push(Line::from(""));
             lines.push(kv("status", "● ENGAGED // ENCRYPTED TUNNEL ACTIVE", GREEN));
             lines.push(kv("target", trunc(&name, nw), FG));
+            let route_label = if app.op_mode.is_proxy() {
+                "PROXY / :1080"
+            } else {
+                "STRICT-ROUTE / TUN"
+            };
             lines.push(kv(
                 "protocol",
-                format!("{} [STRICT-ROUTE / TUN]", s.kind.tag()),
+                format!("{} [{route_label}]", s.kind.tag()),
                 kind_color(s.kind),
             ));
             lines.push(kv("transport", transport_str, CYAN));
@@ -447,12 +497,8 @@ pub(crate) fn info(f: &mut Frame, area: Rect, app: &App) {
                 FG_DIM,
             ));
             lines.push(match app.rtt {
-                Some(ms) => kv(
-                    "latency",
-                    format!("{ms} ms [REALTIME ICMP ECHO]"),
-                    ms_color(ms),
-                ),
-                None => kv("latency", "PROBING ICMP...", FG_DIM),
+                Some(ms) => kv("latency", format!("{ms} ms [LIVE ECHO]"), ms_color(ms)),
+                None => kv("latency", "PROBING...", FG_DIM),
             });
             lines.push(kv(
                 "proxy",
@@ -461,16 +507,12 @@ pub(crate) fn info(f: &mut Frame, area: Rect, app: &App) {
             ));
             lines.push(kv(
                 "shield",
-                if app.shield_armed || shield::is_armed() {
+                if app.shield_armed {
                     "ARMED // STRICT LEAK-PREVENTION ACTIVE"
                 } else {
                     "OFF // CLEAR-NET UNPROTECTED ON DROP"
                 },
-                if app.shield_armed || shield::is_armed() {
-                    GREEN
-                } else {
-                    RED
-                },
+                if app.shield_armed { GREEN } else { RED },
             ));
         }
         None => {
@@ -515,16 +557,12 @@ pub(crate) fn info(f: &mut Frame, area: Rect, app: &App) {
             lines.push(kv("proxy", "127.0.0.1:1080 [READY ON TUNNEL UP]", DIM));
             lines.push(kv(
                 "shield",
-                if app.shield_armed || shield::is_armed() {
+                if app.shield_armed {
                     "ARMED // WILL ENGAGE ON CONNECT"
                 } else {
                     "OFF // DISARMED"
                 },
-                if app.shield_armed || shield::is_armed() {
-                    GREEN
-                } else {
-                    RED
-                },
+                if app.shield_armed { GREEN } else { RED },
             ));
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
@@ -605,6 +643,12 @@ pub(crate) fn info(f: &mut Frame, area: Rect, app: &App) {
             ])
         };
         let sub = if inner.width >= 62 {
+            let mtu_val = app.rules_cfg.presets.tun_mtu;
+            let v6_str = if app.rules_cfg.presets.ipv6 {
+                "DUAL"
+            } else {
+                "V4"
+            };
             Line::from(vec![
                 Span::styled("CUMULATIVE: ", Style::new().fg(DIM).bold()),
                 Span::styled(
@@ -615,7 +659,10 @@ pub(crate) fn info(f: &mut Frame, area: Rect, app: &App) {
                     ),
                     Style::new().fg(FG_DIM),
                 ),
-                Span::styled("  │  MTU: 9000  │  BBR: ENGAGED", Style::new().fg(GREEN)),
+                Span::styled(
+                    format!("  │  MTU: {mtu_val}  │  STACK: {v6_str}"),
+                    Style::new().fg(GREEN),
+                ),
             ])
         } else {
             Line::from(vec![
@@ -685,16 +732,21 @@ pub(crate) fn info(f: &mut Frame, area: Rect, app: &App) {
                 Some(vortex_core::model::CoreEngine::OpenVpn) => "openvpn           ",
                 _ => "sing-box/bpf      ",
             };
-            let routing_desc = if vortex_core::storage::get_mode_preference().is_proxy() {
+            let routing_desc = if app.op_mode.is_proxy() {
                 "PROXY (:1080)      "
             } else {
                 "STRICT-ROUTE (vx0) "
             };
-            let armed = app.shield_armed || shield::is_armed();
+            let armed = app.shield_armed;
             let shield_desc = if armed {
                 "KILL-SWITCH ARMED  "
             } else {
                 "STANDBY (OFF)      "
+            };
+            let dns_short = if app.rules_cfg.presets.fake_dns {
+                format!("{}+FakeIP", app.rules_cfg.presets.dns_remote)
+            } else {
+                format!("{} (DoH)", app.rules_cfg.presets.dns_remote)
             };
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -710,7 +762,10 @@ pub(crate) fn info(f: &mut Frame, area: Rect, app: &App) {
             ]));
             lines.push(Line::from(vec![
                 Span::styled(" │ DNS : ", Style::new().fg(BORDER)),
-                Span::styled("1.1.1.1 (DoH)      ", Style::new().fg(GREEN)),
+                Span::styled(
+                    format!("{:<19}", trunc(&dns_short, 19)),
+                    Style::new().fg(GREEN),
+                ),
                 Span::styled(" SHIELD : ", Style::new().fg(BORDER)),
                 Span::styled(
                     shield_desc,

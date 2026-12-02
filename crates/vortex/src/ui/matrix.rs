@@ -4,26 +4,27 @@ use ratatui::{prelude::*, widgets::*};
 use vortex_core::ping::Ping;
 
 pub(crate) fn ping_cell(app: &App, id: &str) -> Span<'static> {
+    let p = pal();
     if app.pending.contains(id) {
-        return Span::styled("  ⌁ PROBING ", Style::new().fg(CYAN).bold());
+        return Span::styled("  ⌁ PROBING ", Style::new().fg(p.cyan).bold());
     }
     match app.pings.get(id) {
         Some(Ping::Ms(ms)) => {
             let (bars, col) = if *ms < 60 {
-                ("▰▰▰▰▰", GREEN)
+                ("▰▰▰▰▰", p.green)
             } else if *ms < 120 {
-                ("▰▰▰▰▱", CYAN)
+                ("▰▰▰▰▱", p.cyan)
             } else if *ms < 250 {
-                ("▰▰▰▱▱", YELLOW)
+                ("▰▰▰▱▱", p.yellow)
             } else if *ms < 400 {
                 ("▰▰▱▱▱", Color::Rgb(0xff, 0x88, 0x00))
             } else {
-                ("▰▱▱▱▱", RED)
+                ("▰▱▱▱▱", p.red)
             };
             Span::styled(format!("{bars} {ms:>3}ms "), Style::new().fg(col).bold())
         }
-        Some(Ping::Timeout) => Span::styled("  ✕ TIMEOUT ", Style::new().fg(RED).bold()),
-        None => Span::styled(" ▱▱▱▱▱ --ms ", Style::new().fg(DIM)),
+        Some(Ping::Timeout) => Span::styled("  ✕ TIMEOUT ", Style::new().fg(p.red).bold()),
+        None => Span::styled(" ▱▱▱▱▱ --ms ", Style::new().fg(p.dim)),
     }
 }
 

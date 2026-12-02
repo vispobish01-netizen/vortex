@@ -6,7 +6,7 @@ _vortex_completions() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    opts="add list ls up down toggle best ping pick qr conf proxy mode shield leaks recon speed flows route history sub update auth rename rm status completion"
+    opts="add list ls up connect down toggle best ping exec pick qr conf proxy mode shield failover leaks recon speed flows logs watch route history sub update auth rename rm core xray check doctor setup status completion"
 
     if [[ ${COMP_CWORD} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "${opts}" -- ${cur}) )
@@ -14,8 +14,8 @@ _vortex_completions() {
     fi
 
     case "${prev}" in
-        up|recon|qr|conf|auth|rename|rm|pick)
-            local profiles=$(vortex list 2>/dev/null | awk '{print $3}')
+        up|connect|recon|qr|conf|auth|rename|rm|pick)
+            local profiles=$(vortex list 2>/dev/null | awk '{print $4}')
             COMPREPLY=( $(compgen -W "${profiles}" -- ${cur}) )
             return 0
             ;;
@@ -23,16 +23,32 @@ _vortex_completions() {
             COMPREPLY=( $(compgen -W "tunnel proxy toggle status" -- ${cur}) )
             return 0
             ;;
+        failover)
+            COMPREPLY=( $(compgen -W "manual auto fallback load_balance status" -- ${cur}) )
+            return 0
+            ;;
+        core)
+            COMPREPLY=( $(compgen -W "status install update rollback rules-update" -- ${cur}) )
+            return 0
+            ;;
+        xray)
+            COMPREPLY=( $(compgen -W "install update version rollback doctor test" -- ${cur}) )
+            return 0
+            ;;
+        proxy)
+            COMPREPLY=( $(compgen -W "env set unset test status" -- ${cur}) )
+            return 0
+            ;;
         status)
             COMPREPLY=( $(compgen -W "--json --waybar" -- ${cur}) )
             return 0
             ;;
         shield)
-            COMPREPLY=( $(compgen -W "on off status" -- ${cur}) )
+            COMPREPLY=( $(compgen -W "on off toggle status" -- ${cur}) )
             return 0
             ;;
         route)
-            COMPREPLY=( $(compgen -W "list explain bypass block clear" -- ${cur}) )
+            COMPREPLY=( $(compgen -W "list explain bypass block app rm preset clear" -- ${cur}) )
             return 0
             ;;
         completion)
@@ -51,24 +67,34 @@ _vortex() {
         'add:import share link, sub URL, QR image, or .conf/.ovpn'
         'list:list all imported profiles'
         'up:connect to profile by name or number'
+        'connect:connect to profile by name or number'
         'down:disconnect active tunnel'
         'toggle:connect fastest if down, disconnect if up'
         'best:test latency and connect to fastest node'
-        'ping:measure RTT of all profiles'
+        'ping:measure RTT and delay of all profiles'
+        'exec:run command isolated through a node proxy'
         'pick:interactive fuzzy node selector (rofi/fuzzel/zenity)'
         'qr:display terminal QR code for mobile import'
         'conf:show raw configuration text'
         'proxy:manage local SOCKS5/HTTP proxy bridge (:1080)'
         'mode:set or inspect operational mode (tunnel vs proxy)'
         'shield:toggle nftables stealth kill switch'
+        'failover:configure daemon auto-failover mode'
         'leaks:run comprehensive DNS, IPv6, and STUN leak audit'
         'recon:perform deep node reconnaissance'
-        'speed:measure live bandwidth throughput under load'
-        'flows:live socket and packet traffic sniffer'
-        'route:manage split tunneling, LAN bypass, and domain rules'
+        'speed:measure live download, upload, and loaded latency'
+        'flows:live socket sniffer or kill active flow'
+        'logs:stream or tail tunnel core logs'
+        'watch:stream live daemon telemetry events'
+        'route:manage split tunneling, per-app bypass, and rules'
         'history:inspect traffic accounting and metrics'
         'sub:manage remote subscriptions'
         'update:sync all subscriptions'
+        'core:manage sing-box/xray binaries and .srs rule-sets'
+        'xray:manage Xray-core backend'
+        'check:preflight TUN/capability audit'
+        'doctor:system and runtime diagnostics'
+        'setup:grant CAP_NET_ADMIN capabilities'
         'status:display active tunnel & shield status'
         'completion:generate shell autocompletions'
     )
@@ -82,17 +108,28 @@ complete -c vortex -f
 complete -c vortex -n "__fish_use_subcommand" -a "add" -d "Import share link or config"
 complete -c vortex -n "__fish_use_subcommand" -a "list" -d "List profiles"
 complete -c vortex -n "__fish_use_subcommand" -a "up" -d "Connect to profile"
+complete -c vortex -n "__fish_use_subcommand" -a "connect" -d "Connect to profile"
 complete -c vortex -n "__fish_use_subcommand" -a "down" -d "Disconnect tunnel"
 complete -c vortex -n "__fish_use_subcommand" -a "toggle" -d "Toggle tunnel connection"
 complete -c vortex -n "__fish_use_subcommand" -a "best" -d "Connect to fastest node"
 complete -c vortex -n "__fish_use_subcommand" -a "ping" -d "Test latency of all nodes"
+complete -c vortex -n "__fish_use_subcommand" -a "exec" -d "Run command via node SOCKS5 proxy"
 complete -c vortex -n "__fish_use_subcommand" -a "pick" -d "Interactive node selector"
 complete -c vortex -n "__fish_use_subcommand" -a "mode" -d "Set or inspect operational mode"
 complete -c vortex -n "__fish_seen_subcommand_from mode" -a "tunnel proxy toggle status" -d "Operational modes"
 complete -c vortex -n "__fish_use_subcommand" -a "shield" -d "Toggle kill switch shield"
+complete -c vortex -n "__fish_use_subcommand" -a "failover" -d "Configure auto-failover mode"
+complete -c vortex -n "__fish_seen_subcommand_from failover" -a "manual auto fallback load_balance status" -d "Failover modes"
+complete -c vortex -n "__fish_use_subcommand" -a "core" -d "Manage sing-box, xray & .srs rule-sets"
+complete -c vortex -n "__fish_seen_subcommand_from core" -a "status install update rollback rules-update" -d "Core actions"
 complete -c vortex -n "__fish_use_subcommand" -a "leaks" -d "Run leak audit"
+complete -c vortex -n "__fish_use_subcommand" -a "flows" -d "Inspect/kill active flows"
+complete -c vortex -n "__fish_use_subcommand" -a "logs" -d "Stream core logs"
+complete -c vortex -n "__fish_use_subcommand" -a "watch" -d "Stream daemon events"
 complete -c vortex -n "__fish_use_subcommand" -a "route" -d "Split tunneling rules"
+complete -c vortex -n "__fish_seen_subcommand_from route" -a "list explain bypass block app rm preset clear" -d "Route actions"
 complete -c vortex -n "__fish_use_subcommand" -a "history" -d "Traffic history"
+complete -c vortex -n "__fish_use_subcommand" -a "doctor" -d "System environment check"
 complete -c vortex -n "__fish_use_subcommand" -a "status" -d "Show tunnel status"
 complete -c vortex -n "__fish_seen_subcommand_from status" -l json -d "Output Waybar/JSON status"
 complete -c vortex -n "__fish_seen_subcommand_from status" -l waybar -d "Output Waybar/JSON status"

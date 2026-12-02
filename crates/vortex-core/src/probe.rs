@@ -272,22 +272,21 @@ impl MultiLayerProber {
             _ => 443,
         };
 
-        // 1. TCP connect probe
+        // 1. TCP connect probe (skipped for pure UDP WireGuard/QUIC? keep short check for TCP-backed nodes)
         let tcp_ms = probe_tcp_connect(&p.server, default_port, self.timeout).await;
 
-        // 2. TLS handshake probe (for TLS protocols or port 443)
+        // 2. TLS handshake probe (for TLS protocols or port 443, using profile SNI when known)
         let is_tls = default_port == 443 || p.kind.is_singbox();
         let tls_ms = if is_tls && tcp_ms.is_some() {
-            probe_tls_handshake(&p.server, default_port, None, self.timeout).await
+            probe_tls_handshake(&p.server, default_port, p.sni.as_deref(), self.timeout).await
         } else {
             None
         };
 
-        // 3. Real Delay probe (if proxy bridge active or through isolated Xray instance)
+        // 3. Real HTTP delay probe via active proxy, isolated Xray instance, or ephemeral sing-box
         let real_delay_ms = if let Some(ref proxy) = self.proxy_addr {
             probe_real_delay(Some(proxy), DEFAULT_PROBE_URL, self.timeout).await
-        } else if (p.effective_engine() == crate::model::CoreEngine::Xray
-            || p.kind.is_xray_capable())
+        } else if (p.effective_engine() == crate::model::CoreEngine::Xray || p.needs_xray_core())
             && crate::xray::resolve_xray_binary().is_ok()
         {
             let p_clone = p.clone();
@@ -300,12 +299,176 @@ impl MultiLayerProber {
             .await
             .ok()
             .flatten()
+        } else if p.kind.is_singbox() && crate::privilege::resolve_singbox_binary().is_some() {
+            let p_clone = p.clone();
+            let to = self.timeout;
+            let map = probe_singbox_batch(&[&p_clone], to).await;
+            map.get(&p.id).copied().flatten()
         } else {
             None
         };
 
         (tcp_ms, tls_ms, real_delay_ms)
     }
+}
+
+/// Probes real HTTP delay for up to N sing-box profiles concurrently through a single ephemeral
+/// `sing-box` instance exposing Clash API `/proxies/<tag>/delay`.
+pub async fn probe_singbox_batch(
+    profiles: &[&Profile],
+    timeout: Duration,
+) -> std::collections::HashMap<String, Option<u32>> {
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    let mut results: HashMap<String, Option<u32>> = HashMap::new();
+    let Some(singbox_bin) = crate::privilege::resolve_singbox_binary() else {
+        return results;
+    };
+
+    let mut outbounds = Vec::new();
+    let mut tag_to_id: Vec<(String, String)> = Vec::new();
+    for (idx, p) in profiles.iter().enumerate() {
+        if !p.kind.is_singbox()
+            || p.needs_xray_core()
+            || p.payload_kind == crate::model::ProfilePayloadKind::CustomConfig
+        {
+            continue;
+        }
+        if let Ok((_, mut ob, _, _)) = crate::parser::singbox_outbound_from_str(&p.data) {
+            let tag = format!("p{idx}");
+            ob["tag"] = serde_json::json!(&tag);
+            outbounds.push(ob);
+            tag_to_id.push((tag, p.id.clone()));
+        }
+    }
+    if outbounds.is_empty() {
+        return results;
+    }
+
+    let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+        return results;
+    };
+    let clash_port = listener.local_addr().map(|a| a.port()).unwrap_or(19091);
+    drop(listener);
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "vortex_sb_batch_{}_{}",
+        std::process::id(),
+        now_secs()
+    ));
+    if std::fs::create_dir_all(&tmp_dir).is_err() {
+        return results;
+    }
+    let conf_path = tmp_dir.join("probe.json");
+    let cfg = crate::backends::SingBoxBackend::build_probe_config(outbounds, clash_port);
+    if crate::tunnel::write_secret_path(
+        &conf_path,
+        &serde_json::to_string(&cfg).unwrap_or_default(),
+    )
+    .is_err()
+    {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return results;
+    }
+
+    let Ok(child) = std::process::Command::new(&singbox_bin)
+        .args(["run", "-c", &conf_path.to_string_lossy()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return results;
+    };
+    let pid = child.id();
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], clash_port));
+    let mut ready = false;
+    for _ in 0..30 {
+        if !crate::tunnel::proc_alive(pid) {
+            break;
+        }
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    if ready {
+        let timeout_ms = (timeout.as_millis() as u64).clamp(1500, 10_000);
+        let sem = Arc::new(Semaphore::new(12));
+        let mut handles = Vec::new();
+        for (tag, id) in tag_to_id {
+            let permit = sem.clone().acquire_owned().await.ok();
+            handles.push(tokio::spawn(async move {
+                let _p = permit;
+                let delay = tokio::task::spawn_blocking(move || {
+                    let mut stream =
+                        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200))
+                            .ok()?;
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms + 800)));
+                    let req = format!(
+                        "GET /proxies/{tag}/delay?timeout={timeout_ms}&url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204 HTTP/1.1\r\nHost: 127.0.0.1:{clash_port}\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(req.as_bytes()).ok()?;
+                    let mut buf = Vec::new();
+                    stream.read_to_end(&mut buf).ok()?;
+                    let body_idx = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+                    let val: serde_json::Value = serde_json::from_slice(&buf[body_idx..]).ok()?;
+                    val["delay"].as_u64().map(|d| d as u32)
+                })
+                .await
+                .ok()
+                .flatten();
+                (id, delay)
+            }));
+        }
+        for h in handles {
+            if let Ok((id, delay)) = h.await {
+                results.insert(id, delay);
+            }
+        }
+    }
+
+    crate::tunnel::kill_pid(pid);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    results
+}
+
+pub fn default_metrics_path() -> std::path::PathBuf {
+    crate::crypto::user_data_dir().join("metrics.json")
+}
+
+pub fn load_metrics_map() -> std::collections::HashMap<String, NodeMetrics> {
+    let p = default_metrics_path();
+    let Ok(raw) = std::fs::read_to_string(&p) else {
+        return std::collections::HashMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_metrics_map(
+    map: &std::collections::HashMap<String, NodeMetrics>,
+) -> anyhow::Result<()> {
+    let p = default_metrics_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        crate::crypto::fix_file_ownership(parent);
+    }
+    let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(map)?)?;
+    let _ = std::fs::set_permissions(
+        &tmp,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    );
+    crate::crypto::fix_file_ownership(&tmp);
+    std::fs::rename(&tmp, &p)?;
+    crate::crypto::fix_file_ownership(&p);
+    Ok(())
 }
 
 /// Chooses the optimal node from a candidate list according to selection mode.

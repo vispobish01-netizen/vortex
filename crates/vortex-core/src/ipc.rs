@@ -43,18 +43,6 @@ pub fn active_socket_path() -> PathBuf {
         if sys.exists() {
             return sys;
         }
-        if let Ok(uid_str) = std::env::var("SUDO_UID") {
-            if let Ok(uid) = uid_str.parse::<u32>() {
-                let user_run = PathBuf::from(format!("/run/user/{uid}/vortex.sock"));
-                if user_run.exists() {
-                    return user_run;
-                }
-                let user_tmp = PathBuf::from(format!("/tmp/vortex-{uid}.sock"));
-                if user_tmp.exists() {
-                    return user_tmp;
-                }
-            }
-        }
         let root_tmp = PathBuf::from("/tmp/vortex-0.sock");
         if root_tmp.exists() {
             return root_tmp;
@@ -183,6 +171,20 @@ pub enum IpcRequest {
     SetMode {
         mode: crate::model::OperationalMode,
     },
+    SetBaselineIp {
+        ip: Option<String>,
+    },
+    CoreInstall {
+        target: String,
+    },
+    CoreUpdate {
+        target: String,
+    },
+    CoreRollback {
+        target: String,
+    },
+    CoreVersion,
+    CoreRulesUpdate,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -236,6 +238,20 @@ pub enum IpcResponse {
         version: Option<String>,
         issues: Vec<String>,
     },
+    CoreInfo {
+        singbox_version: Option<String>,
+        singbox_path: Option<String>,
+        singbox_managed: bool,
+        xray_version: Option<String>,
+        xray_path: Option<String>,
+        xray_managed: bool,
+        cached_rules: Vec<String>,
+    },
+    CoreAction {
+        ok: bool,
+        message: String,
+        version: Option<String>,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -278,9 +294,15 @@ pub struct DaemonStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xray_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub singbox_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     #[serde(default)]
     pub mode: crate::model::OperationalMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_ip: Option<String>,
+    #[serde(default)]
+    pub selection_mode: SelectionMode,
 }
 
 // ───────────────────────── Async Frame I/O ─────────────────────────
@@ -379,18 +401,34 @@ impl IpcClient {
     }
 
     pub fn request_sync(&self, req: &IpcRequest) -> Result<IpcResponse, VortexError> {
+        let timeout_secs = match req {
+            IpcRequest::RunSpeedTest
+            | IpcRequest::RunProbe { .. }
+            | IpcRequest::UpdateSubscriptions { .. }
+            | IpcRequest::CoreInstall { .. }
+            | IpcRequest::CoreUpdate { .. }
+            | IpcRequest::CoreRulesUpdate
+            | IpcRequest::XrayInstall
+            | IpcRequest::XrayUpdate => 120,
+            _ => 30,
+        };
+        self.request_sync_with_timeout(req, timeout_secs)
+    }
+
+    pub fn request_sync_with_timeout(
+        &self,
+        req: &IpcRequest,
+        timeout_secs: u64,
+    ) -> Result<IpcResponse, VortexError> {
         let mut stream = std::os::unix::net::UnixStream::connect(&self.sock_path).map_err(|e| {
             VortexError::Ipc(format!(
                 "Cannot connect to vortexd at {:?}: {e}",
                 self.sock_path
             ))
         })?;
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(15)))
-            .ok();
-        stream
-            .set_write_timeout(Some(std::time::Duration::from_secs(15)))
-            .ok();
+        let dur = Some(std::time::Duration::from_secs(timeout_secs.max(1)));
+        stream.set_read_timeout(dur).ok();
+        stream.set_write_timeout(dur).ok();
         write_frame_sync(&mut stream, req)?;
         read_frame_sync::<_, IpcResponse>(&mut stream)
     }

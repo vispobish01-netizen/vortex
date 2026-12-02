@@ -13,38 +13,41 @@ vortex — elite cyber warfare VPN & proxy manager for Omarchy
   vortex                         open the cyber warfare TUI
   vortex mode [tunnel|proxy|toggle] inspect or set operational mode (VPN vs SOCKS5/HTTP)
   vortex add <x>                 import share link, sub URL, QR image (.png), or .conf/.ovpn
-  vortex list                    list profiles
-  vortex up [n|name]             connect (number from `list`, or part of name; no arg = last used)
+  vortex list [--json]           list profiles
+  vortex up|connect [n|name]     connect (number from `list`, or part of name; no arg = last used)
   vortex down                    disconnect active tunnel
   vortex toggle                  toggle connection (disconnect if up, connect best/last if down)
   vortex best                    test every server, connect to the fastest
-  vortex ping                    test latency of every profile
+  vortex ping [--json]           test latency of every profile
+  vortex exec [--node X] -- CMD  run command via isolated node SOCKS5/HTTP proxy (per-app)
   vortex pick [query]            interactive fuzzy node picker (rofi / fuzzel / zenity / menu)
   vortex qr [n|name]             render compact terminal QR code for mobile scanning
   vortex conf [n|name]           show full config text (--copy to clipboard, --export to file)
-  vortex proxy [env|unset|test]  manage local SOCKS5/HTTP proxy bridge (:1080) for tools
+  vortex proxy [env|unset|test]  manage local SOCKS5/HTTP proxy bridge (:1080) (--fish supported)
   vortex shield [on|off]         stealth kill switch & anti-leak shield (alias: killswitch)
-  vortex leaks                   comprehensive leak audit (IP, DNS, IPv6, WebRTC/STUN)
+  vortex failover [mode]         configure daemon failover (manual|auto|fallback|load_balance)
+  vortex leaks [--json]          comprehensive leak audit (IP, DNS, IPv6, WebRTC/STUN)
   vortex recon [n|name]          deep node reconnaissance (ASN, GeoIP, TLS cert, jitter)
-  vortex speed                   measure live throughput & bandwidth under load
-  vortex flows                   live socket & traffic sniffer (active connections)
-  vortex route                   manage split tunneling, LAN bypass, and domain rules
+  vortex speed [--json]          measure live download, upload & loaded latency
+  vortex flows [--kill ID|--json] live socket & traffic sniffer (active connections)
+  vortex logs [-f] [-n N]        stream or tail tunnel core logs
+  vortex watch                   stream real-time daemon events & throughput
+  vortex route                   split tunneling (list|explain|bypass|block|app|rm|preset|clear)
   vortex history [--json]        inspect cumulative traffic accounting & usage metrics
-  vortex sub list                list tracked subscriptions
-  vortex sub add <url>           add subscription and import nodes
-  vortex sub update              update subscriptions from remote endpoints
-  vortex sub rm <id>             remove a tracked subscription
+  vortex sub list|add|update|rm  manage tracked subscriptions & quota tracking
   vortex update                  sync all subscriptions
   vortex auth <n|name> [--clear] manage OpenVPN username & password (with save mode)
   vortex rename <n|name> <new>   rename a profile
   vortex rm <n|name>             delete a profile
-  vortex check                   preflight audit of root, capabilities, and TUN device
-  vortex setup                   grant network capabilities to Vortex sing-box binary
+  vortex core [cmd]              manage cores & rule-sets (status|install|update|rollback|rules-update)
   vortex xray [cmd]              manage Xray-core backend (install|update|version|doctor|rollback|test)
+  vortex check                   preflight audit of root, capabilities, and TUN device
+  vortex doctor [--json]         system & runtime environment health check
+  vortex setup                   grant network capabilities to Vortex managed binaries
   vortex completion <shell>      generate shell autocompletions (bash, zsh, fish)
 
-protocols: VLESS · VMess · Trojan · Shadowsocks · Hysteria2 · REALITY · XHTTP (via Xray & sing-box)
-           WireGuard · AmneziaWG · OpenVPN · Amnezia vpn:// links
+protocols: VLESS · VMess · Trojan · Shadowsocks · Hysteria2 · TUIC · AnyTLS · REALITY · XHTTP
+           WireGuard · AmneziaWG · OpenVPN · Clash/Mihomo YAML · Amnezia vpn:// links
 ";
 
 fn main() -> Result<()> {
@@ -66,13 +69,18 @@ fn main() -> Result<()> {
 
     // Diagnostic, proxy, status, inspection, and desktop commands that do not require root:
     match args.first().map(String::as_str) {
-        Some("doctor") => return handle_doctor(),
+        Some("doctor") => return handle_doctor(&args),
         Some("check") | Some("--check") => return handle_check(),
         Some("setup") => return handle_setup(&args),
         Some("proxy") => return handle_proxy(&args),
         Some("mode") => return handle_mode(&args),
-        Some("speed") | Some("benchmark") => return handle_speed(),
-        Some("flows") | Some("net") | Some("connections") => return handle_flows(),
+        Some("speed") | Some("benchmark") => return handle_speed(&args),
+        Some("flows") | Some("net") | Some("connections") => return handle_flows(&args),
+        Some("logs") | Some("log") => return handle_logs(&args),
+        Some("watch") => return handle_watch(),
+        Some("failover") => return handle_failover(&args),
+        Some("core") => return handle_core(&args),
+        Some("exec") => return handle_exec(&args),
         Some("status") => return handle_status(&args),
         Some("toggle") => return handle_toggle(),
         Some("down") | Some("disconnect") => return handle_down(),
@@ -80,12 +88,12 @@ fn main() -> Result<()> {
         Some("shield") | Some("killswitch") | Some("kill-switch") => return handle_shield(&args),
         Some("history") | Some("hist") => return handle_history(&args),
         Some("completion") => return handle_completion(&args),
-        Some("list") | Some("ls") => return handle_list(),
-        Some("ping") | Some("test") => return handle_ping(),
+        Some("list") | Some("ls") => return handle_list(&args),
+        Some("ping") | Some("test") => return handle_ping(&args),
         Some("qr") => return handle_qr(&args),
         Some("conf") | Some("config") | Some("export") => return handle_conf(&args),
         Some("recon") | Some("inspect") => return handle_recon(&args),
-        Some("leaks") | Some("leak") => return handle_leaks(),
+        Some("leaks") | Some("leak") => return handle_leaks(&args),
         Some("route") | Some("routing") | Some("routes") => return handle_route(&args),
         Some("sub") | Some("subs") => return handle_sub(&args),
         Some("add") | Some("import") => return handle_add(&args),
@@ -94,7 +102,7 @@ fn main() -> Result<()> {
         Some("update") | Some("sync") => return handle_update(),
         Some("xray") => return handle_xray(&args),
         Some("best") => return handle_best(),
-        Some("up") => {
+        Some("up") | Some("connect") => {
             let p = find(&args[1..].join(" "))?;
             return connect_profile(&p);
         }
@@ -109,7 +117,9 @@ fn main() -> Result<()> {
                 && cli::get_ipc().is_none()
             {
                 let preflight = vortex_core::privilege::run_preflight_check();
-                if !preflight.singbox_has_caps && !preflight.xray_has_caps {
+                let caps_ok = preflight.singbox_has_caps
+                    || (!preflight.singbox_found && preflight.xray_has_caps);
+                if !caps_ok {
                     return reexec_sudo(&args);
                 }
             }

@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod backends;
 pub mod benchmark;
+pub mod core_mgr;
 pub mod crypto;
 pub mod error;
 pub mod history;

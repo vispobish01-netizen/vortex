@@ -20,12 +20,17 @@ pub enum Mode {
     Help,
     Add(String),
     Edit(String),
+    CommandPalette(String),
+    RuleAdd(String),
+    RuleExplain(String),
     Qr,
     Subs,
     Recon,
     Speed,
     Rules,
     ModeSelect,
+    Leaks,
+    Analytics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,7 +96,7 @@ pub enum Action {
     ManageAuth,
     PasteClipboard,
 
-    // Modal sub-actions
+    // Modal sub-actions & power commands
     ExportConfig,
     NextSub,
     PrevSub,
@@ -101,6 +106,21 @@ pub enum Action {
     RetrySpeedTest,
     ManageRules,
     ToggleRule,
+    TogglePreset(u8),
+    AddRulePrompt,
+    DeleteRule,
+    ExplainRulePrompt,
+    OpenCommandPalette,
+    KillFlow,
+    ToggleLogPause,
+    ScrollLogUp,
+    ScrollLogDown,
+    ScrollHelpUp,
+    ScrollHelpDown,
+    RunLeakAudit,
+    RefreshBaselineIp,
+    ShowAnalytics,
+    CycleFailoverMode,
 }
 
 impl Action {
@@ -161,6 +181,21 @@ impl Action {
             Action::DeleteSub => "delete_sub",
             Action::RetryProbe => "retry_probe",
             Action::RetrySpeedTest => "retry_speed_test",
+            Action::TogglePreset(_) => "toggle_preset",
+            Action::AddRulePrompt => "add_rule_prompt",
+            Action::DeleteRule => "delete_rule",
+            Action::ExplainRulePrompt => "explain_rule_prompt",
+            Action::OpenCommandPalette => "open_command_palette",
+            Action::KillFlow => "kill_flow",
+            Action::ToggleLogPause => "toggle_log_pause",
+            Action::ScrollLogUp => "scroll_log_up",
+            Action::ScrollLogDown => "scroll_log_down",
+            Action::ScrollHelpUp => "scroll_help_up",
+            Action::ScrollHelpDown => "scroll_help_down",
+            Action::RunLeakAudit => "run_leak_audit",
+            Action::RefreshBaselineIp => "refresh_baseline_ip",
+            Action::ShowAnalytics => "show_analytics",
+            Action::CycleFailoverMode => "cycle_failover_mode",
         }
     }
 
@@ -221,6 +256,20 @@ impl Action {
             "retry_speed_test" => Some(Action::RetrySpeedTest),
             "manage_rules" | "rules" => Some(Action::ManageRules),
             "toggle_rule" => Some(Action::ToggleRule),
+            "add_rule_prompt" => Some(Action::AddRulePrompt),
+            "delete_rule" => Some(Action::DeleteRule),
+            "explain_rule_prompt" => Some(Action::ExplainRulePrompt),
+            "open_command_palette" | "palette" => Some(Action::OpenCommandPalette),
+            "kill_flow" => Some(Action::KillFlow),
+            "toggle_log_pause" => Some(Action::ToggleLogPause),
+            "scroll_log_up" => Some(Action::ScrollLogUp),
+            "scroll_log_down" => Some(Action::ScrollLogDown),
+            "scroll_help_up" => Some(Action::ScrollHelpUp),
+            "scroll_help_down" => Some(Action::ScrollHelpDown),
+            "run_leak_audit" | "leaks" => Some(Action::RunLeakAudit),
+            "refresh_baseline_ip" => Some(Action::RefreshBaselineIp),
+            "show_analytics" | "analytics" | "stats" => Some(Action::ShowAnalytics),
+            "cycle_failover_mode" | "failover" => Some(Action::CycleFailoverMode),
             _ => None,
         }
     }
@@ -445,10 +494,46 @@ pub const HELP_ENTRIES: &[KeyHelp] = &[
     KeyHelp {
         category: "VIEWS",
         key: "i",
-        description: "IP info / deep recon & leak check",
+        description: "IP info / deep recon inspection",
         action: Action::ShowIpInfo,
     },
+    KeyHelp {
+        category: "VIEWS",
+        key: "L (Shift+l)",
+        description: "Full DNS / IPv6 / WebRTC / Exit leak audit",
+        action: Action::RunLeakAudit,
+    },
+    KeyHelp {
+        category: "VIEWS",
+        key: "H (Shift+h)",
+        description: "Bandwidth analytics, quotas & node stats",
+        action: Action::ShowAnalytics,
+    },
+    KeyHelp {
+        category: "VIEWS",
+        key: "R (Shift+r)",
+        description: "Manage routing presets & split rules",
+        action: Action::ManageRules,
+    },
+    KeyHelp {
+        category: "VIEWS",
+        key: "x",
+        description: "Kill selected active flow (when Flows open)",
+        action: Action::KillFlow,
+    },
     // General
+    KeyHelp {
+        category: "GENERAL",
+        key: ":",
+        description: "Command palette (:connect, :mode, :shield, :rule...)",
+        action: Action::OpenCommandPalette,
+    },
+    KeyHelp {
+        category: "GENERAL",
+        key: "F (Shift+f)",
+        description: "Cycle failover mode (Manual/AutoBest/Fallback)",
+        action: Action::CycleFailoverMode,
+    },
     KeyHelp {
         category: "GENERAL",
         key: "?",
@@ -643,8 +728,19 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
                 KeyCode::Char('u') => Some(Action::UpdateSubs),
                 KeyCode::Char('S') => Some(Action::ManageSubs),
                 KeyCode::Char('s') if shift => Some(Action::ManageSubs),
-                KeyCode::Char('f') => Some(Action::ToggleFlows),
-                KeyCode::Char('l') => Some(Action::ToggleLog),
+                KeyCode::Char('f') if !shift => Some(Action::ToggleFlows),
+                KeyCode::Char('F') => Some(Action::CycleFailoverMode),
+                KeyCode::Char('f') if shift => Some(Action::CycleFailoverMode),
+                KeyCode::Char('x') | KeyCode::Char('X') => Some(Action::KillFlow),
+                KeyCode::Char('l') if !shift => Some(Action::ToggleLog),
+                KeyCode::Char('L') => Some(Action::RunLeakAudit),
+                KeyCode::Char('l') if shift => Some(Action::RunLeakAudit),
+                KeyCode::Char('z') | KeyCode::Char('Z') => Some(Action::ToggleLogPause),
+                KeyCode::Char('H') => Some(Action::ShowAnalytics),
+                KeyCode::Char('h') if shift => Some(Action::ShowAnalytics),
+                KeyCode::Char(':') => Some(Action::OpenCommandPalette),
+                KeyCode::PageDown => Some(Action::ScrollLogDown),
+                KeyCode::PageUp => Some(Action::ScrollLogUp),
                 KeyCode::Char('i') => Some(Action::ShowIpInfo),
                 KeyCode::Char('?') => Some(Action::Help),
                 KeyCode::Char('q') => Some(Action::Quit),
@@ -682,21 +778,15 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
             KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
                 Some(Action::Cancel)
             }
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::PageDown => Some(Action::ScrollHelpDown),
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::PageUp => Some(Action::ScrollHelpUp),
             _ => None,
         },
-        Mode::Add(_) => {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            match key.code {
-                KeyCode::Esc => Some(Action::Cancel),
-                KeyCode::Enter => Some(Action::Submit),
-                KeyCode::Backspace => Some(Action::Backspace),
-                KeyCode::Char('u') if ctrl => Some(Action::ClearInput),
-                KeyCode::Char('w') if ctrl => Some(Action::ClearInput),
-                KeyCode::Char(c) if !ctrl => Some(Action::InputChar(c)),
-                _ => None,
-            }
-        }
-        Mode::Edit(_) => {
+        Mode::Add(_)
+        | Mode::Edit(_)
+        | Mode::CommandPalette(_)
+        | Mode::RuleAdd(_)
+        | Mode::RuleExplain(_) => {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             match key.code {
                 KeyCode::Esc => Some(Action::Cancel),
@@ -745,6 +835,26 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
             KeyCode::Char('j') | KeyCode::Down => Some(Action::NextNode),
             KeyCode::Char('k') | KeyCode::Up => Some(Action::PrevNode),
             KeyCode::Char(' ') | KeyCode::Enter => Some(Action::ToggleRule),
+            KeyCode::Char('1') => Some(Action::TogglePreset(1)),
+            KeyCode::Char('2') => Some(Action::TogglePreset(2)),
+            KeyCode::Char('3') => Some(Action::TogglePreset(3)),
+            KeyCode::Char('4') => Some(Action::TogglePreset(4)),
+            KeyCode::Char('5') => Some(Action::TogglePreset(5)),
+            KeyCode::Char('6') => Some(Action::TogglePreset(6)),
+            KeyCode::Char('7') => Some(Action::TogglePreset(7)),
+            KeyCode::Char('a') => Some(Action::AddRulePrompt),
+            KeyCode::Char('d') | KeyCode::Char('x') => Some(Action::DeleteRule),
+            KeyCode::Char('e') => Some(Action::ExplainRulePrompt),
+            _ => None,
+        },
+        Mode::Leaks => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Some(Action::Cancel),
+            KeyCode::Char('r') | KeyCode::Char('R') => Some(Action::RunLeakAudit),
+            KeyCode::Char('b') | KeyCode::Char('B') => Some(Action::RefreshBaselineIp),
+            _ => None,
+        },
+        Mode::Analytics => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Some(Action::Cancel),
             _ => None,
         },
         Mode::ModeSelect => match key.code {
@@ -804,6 +914,11 @@ mod tests {
             Mode::Recon,
             Mode::Speed,
             Mode::Rules,
+            Mode::CommandPalette("mode".into()),
+            Mode::RuleAdd("".into()),
+            Mode::RuleExplain("".into()),
+            Mode::Leaks,
+            Mode::Analytics,
         ];
         for mode in &modes {
             assert_eq!(

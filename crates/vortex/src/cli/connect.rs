@@ -455,3 +455,96 @@ pub fn handle_pick(args: &[String]) -> Result<()> {
     let p = find(trimmed)?;
     connect_profile(&p)
 }
+
+/// Runs an arbitrary subprocess through an isolated SOCKS5/HTTP proxy for a specific profile
+/// (or reuses active `127.0.0.1:1080` when `--node` is omitted and proxy is listening).
+pub fn handle_exec(args: &[String]) -> Result<()> {
+    let mut node_query: Option<String> = None;
+    let mut port_opt: Option<u16> = None;
+    let mut cmd_start: Option<usize> = None;
+
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                cmd_start = Some(i + 1);
+                break;
+            }
+            "--node" | "-n" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--node requires a profile name/number"))?;
+                node_query = Some(val.clone());
+                i += 2;
+            }
+            "--port" | "-p" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--port requires a port number"))?;
+                port_opt = Some(val.parse::<u16>()?);
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                cmd_start = Some(i);
+                break;
+            }
+            other => bail!(
+                "unknown flag '{other}' for `vortex exec` (use `--node`, `--port`, `-- cmd ...`)"
+            ),
+        }
+    }
+
+    let idx = cmd_start.ok_or_else(|| {
+        anyhow::anyhow!(
+            "usage: vortex exec [--node <name|n>] [--port <p>] [--] <command> [args...]"
+        )
+    })?;
+    if idx >= args.len() {
+        bail!("missing command to execute");
+    }
+    let bin = &args[idx];
+    let cmd_args = &args[idx + 1..];
+
+    let active_1080 = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], tunnel::PROXY_PORT)),
+        std::time::Duration::from_millis(60),
+    )
+    .is_ok();
+
+    let (_guard, socks_url, http_url) = if node_query.is_none() && port_opt.is_none() && active_1080
+    {
+        (
+            None,
+            format!("socks5h://127.0.0.1:{}", tunnel::PROXY_PORT),
+            format!("http://127.0.0.1:{}", tunnel::PROXY_PORT),
+        )
+    } else {
+        let p = find(node_query.as_deref().unwrap_or(""))?;
+        eprintln!(
+            "\x1b[1;36m◈ VORTEX EXEC // Spawning isolated proxy for '{}'...\x1b[0m",
+            p.name
+        );
+        let guard = tunnel::start_ephemeral_proxy(&p, port_opt)?;
+        let s = guard.socks_url();
+        let h = guard.http_url();
+        (Some(guard), s, h)
+    };
+
+    let status = Command::new(bin)
+        .args(cmd_args)
+        .env("http_proxy", &http_url)
+        .env("https_proxy", &http_url)
+        .env("HTTP_PROXY", &http_url)
+        .env("HTTPS_PROXY", &http_url)
+        .env("all_proxy", &socks_url)
+        .env("ALL_PROXY", &socks_url)
+        .env("no_proxy", "localhost,127.0.0.1,::1")
+        .env("NO_PROXY", "localhost,127.0.0.1,::1")
+        .status()?;
+
+    drop(_guard);
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}

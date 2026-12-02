@@ -367,6 +367,18 @@ pub(crate) fn subs_popup(
             .enumerate()
             .map(|(i, s)| {
                 let up = time_ago(s.updated);
+                let quota_str = match (s.upload_bytes, s.download_bytes, s.total_bytes) {
+                    (u, d, Some(tot)) if tot > 0 => {
+                        let used = u.unwrap_or(0).saturating_add(d.unwrap_or(0));
+                        format!(" [{}/{}]", fmt_bytes(used), fmt_bytes(tot))
+                    }
+                    _ => String::new(),
+                };
+                let url_display = if let Some(ref err) = s.error {
+                    format!("ERR: {}", trunc(err, 22))
+                } else {
+                    format!("{}{}", trunc(&s.url, 18), quota_str)
+                };
                 let line = Line::from(vec![
                     Span::styled(format!(" {:>2}  ", i + 1), Style::new().fg(BORDER)),
                     Span::styled(
@@ -375,7 +387,10 @@ pub(crate) fn subs_popup(
                     ),
                     Span::styled(format!("{:>4} nodes  ", s.count), Style::new().fg(GREEN)),
                     Span::styled(format!("{:<13} ", up), Style::new().fg(FG_DIM)),
-                    Span::styled(trunc(&s.url, 26), Style::new().fg(BLUE)),
+                    Span::styled(
+                        url_display,
+                        Style::new().fg(if s.error.is_some() { RED } else { BLUE }),
+                    ),
                 ]);
                 ListItem::new(line)
             })
@@ -429,32 +444,18 @@ pub(crate) fn rules_popup(
     ])
     .split(inner);
 
-    // 1. Presets status
-    let p_lan = if cfg.presets.bypass_lan {
-        "[●] BYPASS LAN"
-    } else {
-        "[○] BYPASS LAN"
+    // 1. Presets status (interactive 1..7)
+    let badge = |on: bool, label: &str| {
+        if on {
+            format!("[●] {label}")
+        } else {
+            format!("[○] {label}")
+        }
     };
-    let p_ads = if cfg.presets.block_ads {
-        "[●] BLOCK ADS"
-    } else {
-        "[○] BLOCK ADS"
-    };
-    let p_geo = if cfg.presets.direct_domestic {
-        "[●] DOMESTIC GEOIP"
-    } else {
-        "[○] DOMESTIC GEOIP"
-    };
-    let p_all = if cfg.presets.proxy_all {
-        "[●] GLOBAL PROXY"
-    } else {
-        "[○] GLOBAL PROXY"
-    };
-
     let preset_line = Line::from(vec![
         Span::styled(" PRESETS: ", Style::new().fg(BORDER).bold()),
         Span::styled(
-            format!("{p_lan}  "),
+            format!("{} ", badge(cfg.presets.bypass_lan, "1:LAN")),
             Style::new()
                 .fg(if cfg.presets.bypass_lan {
                     GREEN
@@ -464,13 +465,13 @@ pub(crate) fn rules_popup(
                 .bold(),
         ),
         Span::styled(
-            format!("{p_ads}  "),
+            format!("{} ", badge(cfg.presets.block_ads, "2:ADS")),
             Style::new()
                 .fg(if cfg.presets.block_ads { RED } else { FG_DIM })
                 .bold(),
         ),
         Span::styled(
-            format!("{p_geo}  "),
+            format!("{} ", badge(cfg.presets.direct_domestic, "3:GEO")),
             Style::new()
                 .fg(if cfg.presets.direct_domestic {
                     CYAN
@@ -480,13 +481,35 @@ pub(crate) fn rules_popup(
                 .bold(),
         ),
         Span::styled(
-            p_all,
+            format!("{} ", badge(cfg.presets.proxy_all, "4:GLOB")),
             Style::new()
                 .fg(if cfg.presets.proxy_all {
                     PURPLE
                 } else {
                     FG_DIM
                 })
+                .bold(),
+        ),
+        Span::styled(
+            format!("{} ", badge(cfg.presets.tls_fragment, "5:FRAG")),
+            Style::new()
+                .fg(if cfg.presets.tls_fragment {
+                    YELLOW
+                } else {
+                    FG_DIM
+                })
+                .bold(),
+        ),
+        Span::styled(
+            format!("{} ", badge(cfg.presets.ipv6, "6:V6")),
+            Style::new()
+                .fg(if cfg.presets.ipv6 { BLUE } else { FG_DIM })
+                .bold(),
+        ),
+        Span::styled(
+            badge(cfg.presets.fake_dns, "7:FAKEIP"),
+            Style::new()
+                .fg(if cfg.presets.fake_dns { CYAN } else { FG_DIM })
                 .bold(),
         ),
     ]);
@@ -573,18 +596,27 @@ pub(crate) fn rules_popup(
 
     // 4. Footer hints
     let hints = Line::from(vec![
-        Span::styled(" [SPACE] ", Style::new().fg(CYAN).bold()),
-        Span::styled("TOGGLE RULE   ", Style::new().fg(FG_DIM)),
-        Span::styled("[J / K] ", Style::new().fg(CYAN).bold()),
-        Span::styled("NAVIGATE   ", Style::new().fg(FG_DIM)),
-        Span::styled("[ESC / Q] ", Style::new().fg(RED).bold()),
-        Span::styled("DISMISS ROUTING MODAL", Style::new().fg(FG_DIM)),
+        Span::styled(" [1-7] ", Style::new().fg(YELLOW).bold()),
+        Span::styled("PRESET  ", Style::new().fg(FG_DIM)),
+        Span::styled("[SPACE] ", Style::new().fg(CYAN).bold()),
+        Span::styled("TOGGLE  ", Style::new().fg(FG_DIM)),
+        Span::styled("[A] ", Style::new().fg(GREEN).bold()),
+        Span::styled("ADD  ", Style::new().fg(FG_DIM)),
+        Span::styled("[D] ", Style::new().fg(RED).bold()),
+        Span::styled("DEL  ", Style::new().fg(FG_DIM)),
+        Span::styled("[E] ", Style::new().fg(PURPLE).bold()),
+        Span::styled("EXPLAIN  ", Style::new().fg(FG_DIM)),
+        Span::styled("[ESC/Q] ", Style::new().fg(RED).bold()),
+        Span::styled("CLOSE", Style::new().fg(FG_DIM)),
     ]);
     f.render_widget(Paragraph::new(vec![hints]), rows[3]);
 }
 
-pub(crate) fn mode_select_popup(f: &mut Frame, area: Rect) {
-    let cur_mode = vortex_core::storage::get_mode_preference();
+pub(crate) fn mode_select_popup(
+    f: &mut Frame,
+    area: Rect,
+    cur_mode: vortex_core::model::OperationalMode,
+) {
     let w = (area.width.saturating_sub(4)).min(78);
     let h = (area.height.saturating_sub(4)).min(18);
     let r = Rect {
@@ -894,16 +926,15 @@ pub(crate) fn recon_popup(f: &mut Frame, area: Rect, report_res: &Result<ReconRe
                     ),
                 ]),
                 Line::from(Span::styled(
-                    " ├─[ LEAK AUDIT & PERIMETER INTEGRITY ]─────────────────────────────┤",
+                    " ├─[ LEAK AUDIT SUMMARY ]───────────────────────────────────────────┤",
                     Style::new().fg(BORDER),
                 )),
                 Line::from(vec![
-                    Span::styled(" │ DNS LEAK: ", Style::new().fg(BORDER)),
-                    Span::styled("SECURE [0 LEAKS]", Style::new().fg(GREEN).bold()),
-                    Span::styled("   IPV6 DUAL-STACK: ", Style::new().fg(BORDER)),
-                    Span::styled("SHIELDED", Style::new().fg(GREEN).bold()),
-                    Span::styled("   WEBRTC/STUN: ", Style::new().fg(BORDER)),
-                    Span::styled("PROTECTED", Style::new().fg(GREEN).bold()),
+                    Span::styled(" │ SECURITY AUDIT: ", Style::new().fg(BORDER)),
+                    Span::styled(
+                        "PRESS [L] FROM DASHBOARD FOR LIVE DNS/IPv6/WEBRTC AUDIT",
+                        Style::new().fg(YELLOW).bold(),
+                    ),
                 ]),
                 Line::from(Span::styled(
                     " └──────────────────────────────────────────────────────────────────┘",
@@ -1000,7 +1031,7 @@ pub(crate) fn speed_popup(f: &mut Frame, area: Rect, result: Option<&SpeedResult
                 ("CONGESTED / HIGH JITTER", RED)
             };
 
-            let lines = vec![
+            let mut lines = vec![
                 Line::from(""),
                 Line::from(vec![
                     Span::styled("  DOWNLOAD THROUGHPUT : ", Style::new().fg(CYAN).bold()),
@@ -1012,6 +1043,26 @@ pub(crate) fn speed_popup(f: &mut Frame, area: Rect, result: Option<&SpeedResult
                         format!("  ({:.2} MB/s)", res.mbs),
                         Style::new().fg(FG).bold(),
                     ),
+                ]),
+                Line::from(vec![
+                    Span::styled("  UPLOAD THROUGHPUT   : ", Style::new().fg(CYAN).bold()),
+                    match (res.upload_mbps, res.upload_mbs) {
+                        (Some(u_mbps), Some(u_mbs)) => Span::styled(
+                            format!("{u_mbps:.2} Mbps ({u_mbs:.2} MB/s)"),
+                            Style::new().fg(PURPLE).bold(),
+                        ),
+                        _ => Span::styled("--", Style::new().fg(FG_DIM)),
+                    },
+                ]),
+                Line::from(vec![
+                    Span::styled("  LOADED LATENCY      : ", Style::new().fg(CYAN).bold()),
+                    match res.loaded_latency_ms {
+                        Some(ms) => Span::styled(
+                            format!("{ms} ms (under load)"),
+                            Style::new().fg(ms_color(ms)).bold(),
+                        ),
+                        None => Span::styled("--", Style::new().fg(FG_DIM)),
+                    },
                 ]),
                 Line::from(vec![
                     Span::styled("  DATA TRANSFERRED    : ", Style::new().fg(CYAN).bold()),
@@ -1037,15 +1088,16 @@ pub(crate) fn speed_popup(f: &mut Frame, area: Rect, result: Option<&SpeedResult
                     Span::styled("DISMISS", Style::new().fg(FG_DIM)),
                 ]),
             ];
+            let _ = &mut lines;
             f.render_widget(Paragraph::new(lines), inner);
         }
     }
 }
 
-pub(crate) fn help(f: &mut Frame, area: Rect) {
+pub(crate) fn help(f: &mut Frame, area: Rect, scroll: usize) {
     let entries = keymap::HELP_ENTRIES;
-    let h = ((entries.len() + 10) as u16).min(area.height.saturating_sub(2));
-    let w = 74.min(area.width.saturating_sub(4));
+    let h = ((entries.len() + 12) as u16).min(area.height.saturating_sub(2));
+    let w = 78.min(area.width.saturating_sub(4));
     let r = Rect {
         x: area.x + (area.width.saturating_sub(w)) / 2,
         y: area.y + (area.height.saturating_sub(h)) / 2,
@@ -1053,14 +1105,17 @@ pub(crate) fn help(f: &mut Frame, area: Rect) {
         height: h,
     };
     f.render_widget(Clear, r);
-    let blk = block("0x?? // COMMAND DIRECTORY & KEYMAP", true);
+    let blk = block(
+        "0x?? // COMMAND DIRECTORY & KEYMAP [j/k SCROLL · ESC CLOSE]",
+        true,
+    );
     let inner = blk.inner(r).inner(Margin::new(1, 1));
     f.render_widget(blk, r);
 
     let mut lines = vec![];
     let mut last_cat = "";
     for entry in entries {
-        if entry.category != last_cat && inner.height >= 18 {
+        if entry.category != last_cat && inner.height >= 16 {
             if !last_cat.is_empty() {
                 lines.push(Line::from(""));
             }
@@ -1082,5 +1137,255 @@ pub(crate) fn help(f: &mut Frame, area: Rect) {
             Span::styled(entry.description, Style::new().fg(FG)),
         ]));
     }
+    let max_offset = lines.len().saturating_sub(inner.height as usize);
+    let clamped = scroll.min(max_offset);
+    f.render_widget(Paragraph::new(lines).scroll((clamped as u16, 0)), inner);
+}
+
+pub(crate) fn command_palette_popup(f: &mut Frame, area: Rect, input: &str) {
+    let w = area.width.saturating_sub(4).min(84);
+    let h = 11.min(area.height);
+    let r = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + area.height.saturating_sub(h) / 3,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, r);
+    let blk = block("0xCMD // VORTEX COMMAND PALETTE", true);
+    let inner = blk.inner(r).inner(Margin::new(1, 1));
+    f.render_widget(blk, r);
+
+    let cmds = [
+        ("connect <node>", "Switch to matching node"),
+        ("mode tunnel | proxy", "Switch operational mode"),
+        ("shield on | off", "Arm/disarm leak kill-switch"),
+        (
+            "failover manual|auto|fallback|lb",
+            "Set auto-failover strategy",
+        ),
+        (
+            "rule add <domain>|app:<name>",
+            "Add direct bypass routing rule",
+        ),
+        ("explain <host>", "Simulate routing decision"),
+        (
+            "leaks / analytics / core",
+            "Open audit/stats or update cores",
+        ),
+        ("quit", "Exit TUI"),
+    ];
+    let q = input.trim().to_ascii_lowercase();
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(" :", Style::new().fg(CYAN).bold()),
+            Span::styled(input.to_string(), Style::new().fg(FG).bold()),
+            Span::styled("█", Style::new().fg(GREEN)),
+        ]),
+        Line::from(Span::styled(
+            " ────────────────────────────────────────────────────────────────────────",
+            Style::new().fg(BORDER),
+        )),
+    ];
+    for (cmd, desc) in cmds {
+        if q.is_empty() || cmd.contains(&q) || desc.to_ascii_lowercase().contains(&q) {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {:<34}", cmd), Style::new().fg(CYAN).bold()),
+                Span::styled(desc, Style::new().fg(FG_DIM)),
+            ]));
+        }
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+pub(crate) fn leaks_popup(
+    f: &mut Frame,
+    area: Rect,
+    report: Option<&vortex_core::model::LeakReport>,
+    running: bool,
+) {
+    let w = area.width.saturating_sub(2).min(90);
+    let h = area.height.saturating_sub(2).min(24);
+    let r = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, r);
+    let blk = block(
+        "0xSEC // LIVE DNS / IPv6 / WEBRTC / EXIT IP LEAK AUDIT",
+        true,
+    );
+    let inner = blk.inner(r).inner(Margin::new(1, 1));
+    f.render_widget(blk, r);
+
+    if running {
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                " ⌁ EXECUTING MULTI-VECTOR LEAK PERIMETER AUDIT...",
+                Style::new().fg(YELLOW).bold(),
+            )),
+            Line::from(Span::styled(
+                "   Checking public exit IP, ISP baseline, DNS resolvers, IPv6 routes & STUN...",
+                Style::new().fg(FG_DIM),
+            )),
+        ];
+        f.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
+
+    let Some(rep) = report else {
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                " [!] Press [R] to execute leak audit or [B] to refresh ISP baseline IP.",
+                Style::new().fg(FG_DIM),
+            )),
+        ];
+        f.render_widget(Paragraph::new(lines), inner);
+        return;
+    };
+
+    let status_col = if rep.is_secure { GREEN } else { YELLOW };
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(" STATUS   : ", Style::new().fg(CYAN).bold()),
+            Span::styled(&rep.details, Style::new().fg(status_col).bold()),
+        ]),
+        Line::from(vec![
+            Span::styled(" ISP BASE : ", Style::new().fg(CYAN).bold()),
+            Span::styled(&rep.real_ip, Style::new().fg(FG)),
+            Span::styled("   EXIT IP : ", Style::new().fg(CYAN).bold()),
+            Span::styled(&rep.exit_ip, Style::new().fg(GREEN).bold()),
+        ]),
+        Line::from(Span::styled(
+            " ────────────────────────────────────────────────────────────────────────",
+            Style::new().fg(BORDER),
+        )),
+    ];
+    for c in &rep.checks {
+        let (mark, col) = if c.passed {
+            ("PASS", GREEN)
+        } else {
+            ("FAIL", RED)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" [{mark}] "), Style::new().fg(col).bold()),
+            Span::styled(format!("{:<24} ", c.name), Style::new().fg(FG).bold()),
+            Span::styled(
+                trunc(&c.details, (inner.width as usize).saturating_sub(34)),
+                Style::new().fg(FG_DIM),
+            ),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(" [R] ", Style::new().fg(CYAN).bold()),
+        Span::styled("RE-RUN AUDIT  ", Style::new().fg(FG_DIM)),
+        Span::styled("[B] ", Style::new().fg(YELLOW).bold()),
+        Span::styled("REFRESH BASELINE IP  ", Style::new().fg(FG_DIM)),
+        Span::styled("[ESC/Q] ", Style::new().fg(RED).bold()),
+        Span::styled("CLOSE", Style::new().fg(FG_DIM)),
+    ]));
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+pub(crate) fn analytics_popup(
+    f: &mut Frame,
+    area: Rect,
+    history: &vortex_core::history::TrafficHistory,
+    subs: &[store::Subscription],
+    selection_mode: vortex_core::probe::SelectionMode,
+) {
+    let w = area.width.saturating_sub(2).min(92);
+    let h = area.height.saturating_sub(2).min(26);
+    let r = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, r);
+    let blk = block(
+        "0xHIST // BANDWIDTH ANALYTICS, NODE STATS & SUB QUOTAS",
+        true,
+    );
+    let inner = blk.inner(r).inner(Margin::new(1, 1));
+    f.render_widget(blk, r);
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(" CUMULATIVE TRAFFIC : ", Style::new().fg(CYAN).bold()),
+            Span::styled(
+                format!(
+                    "↓ {}   ↑ {}",
+                    fmt_bytes(history.total_rx),
+                    fmt_bytes(history.total_tx)
+                ),
+                Style::new().fg(GREEN).bold(),
+            ),
+            Span::styled(
+                format!("   [FAILOVER: {:?}]", selection_mode),
+                Style::new().fg(PURPLE).bold(),
+            ),
+        ]),
+        Line::from(Span::styled(
+            " ── TOP NODES BY TRAFFIC ───────────────────────────────────────────────",
+            Style::new().fg(BORDER),
+        )),
+    ];
+    let top_nodes = history.node_totals();
+    if top_nodes.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No per-node traffic recorded yet.",
+            Style::new().fg(FG_DIM),
+        )));
+    } else {
+        for (name, rx, tx) in top_nodes.iter().take(6) {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {:<28} ", trunc(name, 27)),
+                    Style::new().fg(FG).bold(),
+                ),
+                Span::styled(format!("↓ {:<10} ", fmt_bytes(*rx)), Style::new().fg(CYAN)),
+                Span::styled(format!("↑ {:<10}", fmt_bytes(*tx)), Style::new().fg(PURPLE)),
+            ]));
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        " ── SUBSCRIPTION QUOTAS ────────────────────────────────────────────────",
+        Style::new().fg(BORDER),
+    )));
+    if subs.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No subscriptions registered.",
+            Style::new().fg(FG_DIM),
+        )));
+    } else {
+        for s in subs.iter().take(5) {
+            let q = match s.total_bytes {
+                Some(tot) if tot > 0 => {
+                    let used = s.upload_bytes.unwrap_or(0) + s.download_bytes.unwrap_or(0);
+                    let pct = ((used as f64 / tot as f64) * 100.0).min(100.0);
+                    format!("{} / {} ({pct:.0}%)", fmt_bytes(used), fmt_bytes(tot))
+                }
+                _ => format!("{} nodes (quota n/a)", s.count),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {:<24} ", trunc(&s.name, 23)),
+                    Style::new().fg(FG).bold(),
+                ),
+                Span::styled(q, Style::new().fg(YELLOW)),
+            ]));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(" [ESC / Q] ", Style::new().fg(RED).bold()),
+        Span::styled("CLOSE ANALYTICS", Style::new().fg(FG_DIM)),
+    ]));
     f.render_widget(Paragraph::new(lines), inner);
 }

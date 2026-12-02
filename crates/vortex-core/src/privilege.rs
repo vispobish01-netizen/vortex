@@ -63,31 +63,84 @@ pub struct PreflightReport {
 
 /// Returns the path to the Vortex-managed sing-box binary (~/.local/share/vortex/bin/sing-box).
 pub fn managed_singbox_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
-    PathBuf::from(home)
-        .join(MANAGED_SINGBOX_DIR)
+    crate::crypto::user_data_dir()
+        .join("bin")
         .join(MANAGED_SINGBOX_BIN)
 }
 
+/// Checks if a sing-box binary can actually load and execute `sing-box version`.
+/// Guards against stale dynamically-linked copies after distro library upgrades (e.g. libsimdutf).
+pub fn is_singbox_runnable(binary: &Path) -> bool {
+    if !binary.is_file() {
+        return false;
+    }
+    Command::new(binary)
+        .arg("version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn get_singbox_version(binary: &Path) -> Option<String> {
+    let out = Command::new(binary).arg("version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    s.lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(2))
+        .map(|v| format!("v{}", v.trim_start_matches('v')))
+}
+
 /// Resolves the preferred sing-box binary:
-/// 1. First, check if the managed binary (~/.local/share/vortex/bin/sing-box) exists and has capabilities.
-/// 2. Second, check system sing-box in PATH.
-/// 3. Third, fallback to managed binary if it exists.
+/// 1. Prefer a runnable managed binary (~/.local/share/vortex/bin/sing-box or managed release)
+///    when it has capabilities (or system binary is absent/older).
+/// 2. Otherwise prefer a runnable system sing-box in PATH.
+///
+/// Never returns a broken dynamically-linked copy whose shared libs fail to load.
 pub fn resolve_singbox_binary() -> Option<PathBuf> {
     let managed = managed_singbox_path();
-    if managed.exists() && check_file_caps(&managed).0 {
-        return Some(managed);
-    }
+    let release_bin = crate::core_mgr::managed_singbox_release_binary();
+    let sys_bin = crate::xray::install::which_in_path("sing-box");
 
-    if let Some(path) = crate::xray::install::which_in_path("sing-box") {
-        return Some(path);
-    }
+    let managed_candidate = if is_singbox_runnable(&managed) {
+        Some(managed)
+    } else if is_singbox_runnable(&release_bin) {
+        Some(release_bin)
+    } else {
+        None
+    };
 
-    if managed.exists() {
-        return Some(managed);
-    }
+    let sys_candidate = sys_bin.filter(|p| is_singbox_runnable(p));
 
-    None
+    match (managed_candidate, sys_candidate) {
+        (Some(man), Some(sys)) => {
+            let man_caps = check_file_caps(&man).0;
+            let sys_caps = check_file_caps(&sys).0;
+            let man_ver =
+                get_singbox_version(&man).and_then(|v| crate::xray::install::SemVer::parse(&v));
+            let sys_ver =
+                get_singbox_version(&sys).and_then(|v| crate::xray::install::SemVer::parse(&v));
+            let man_not_older = match (man_ver, sys_ver) {
+                (Some(mv), Some(sv)) => mv >= sv,
+                _ => true,
+            };
+            if (man_caps && !sys_caps) || (man_caps && man_not_older) {
+                Some(man)
+            } else if sys_caps || !man_not_older {
+                Some(sys)
+            } else {
+                Some(man)
+            }
+        }
+        (Some(man), None) => Some(man),
+        (None, Some(sys)) => Some(sys),
+        (None, None) => None,
+    }
 }
 
 /// Checks effective process capabilities via /proc/self/status.
@@ -247,10 +300,11 @@ pub fn run_preflight_check() -> PreflightReport {
         issues.push("/dev/net/tun cannot be opened with read/write permissions".into());
     }
 
-    // Determine privilege strategy
+    // Determine privilege strategy (sing-box is the primary TUN router; Xray-only caps do not cover sing-box)
+    let has_effective_caps = singbox_has_caps || (!singbox_found && xray_has_caps);
     let strategy = if is_root {
         PrivilegeStrategy::DirectRoot
-    } else if singbox_has_caps || xray_has_caps {
+    } else if has_effective_caps {
         PrivilegeStrategy::FileCapabilities
     } else if can_sudo_passwordless {
         PrivilegeStrategy::SudoPasswordless
@@ -265,8 +319,7 @@ pub fn run_preflight_check() -> PreflightReport {
     };
 
     let ready_for_tun = is_root
-        || singbox_has_caps
-        || xray_has_caps
+        || has_effective_caps
         || can_sudo_passwordless
         || strategy == PrivilegeStrategy::SudoInteractive
         || strategy == PrivilegeStrategy::Pkexec;
@@ -275,7 +328,7 @@ pub fn run_preflight_check() -> PreflightReport {
         Some("Run `sudo modprobe tun` to load the Linux virtual network TUN driver.".into())
     } else if !singbox_found && !xray_found {
         Some("Install sing-box (`sudo pacman -S sing-box`) or Xray (`vortex xray install`).".into())
-    } else if is_root || singbox_has_caps || xray_has_caps || can_sudo_passwordless {
+    } else if is_root || has_effective_caps || can_sudo_passwordless {
         None
     } else {
         Some("Run `vortex setup` to grant network capabilities to sing-box / Xray binaries for passwordless tunneling, or authenticate via sudo.".into())
@@ -360,24 +413,37 @@ pub fn apply_caps_to_binary(binary: &Path) -> Result<()> {
 pub fn setup_managed_caps() -> Result<Vec<PathBuf>> {
     let mut configured = Vec::new();
 
-    // 1. sing-box setup
-    if let Some(system_bin) = crate::xray::install::which_in_path("sing-box") {
-        let target_path = managed_singbox_path();
+    // 1. sing-box setup: prefer static managed release if installed, else sync runnable system sing-box
+    let target_path = managed_singbox_path();
+    let static_rel = crate::core_mgr::managed_singbox_release_binary();
+    if is_singbox_runnable(&static_rel) {
         if let Some(parent) = target_path.parent() {
             let _ = fs::create_dir_all(parent);
+            crate::crypto::fix_file_ownership(parent);
         }
-        if fs::copy(&system_bin, &target_path).is_ok() {
+        if fs::copy(&static_rel, &target_path).is_ok() {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(0o755));
+            crate::crypto::fix_file_ownership(&target_path);
             if apply_caps_to_binary(&target_path).is_ok() {
                 configured.push(target_path);
             }
         }
-    } else if managed_singbox_path().exists() {
-        let target_path = managed_singbox_path();
-        if apply_caps_to_binary(&target_path).is_ok() {
-            configured.push(target_path);
+    } else if let Some(system_bin) = crate::xray::install::which_in_path("sing-box") {
+        if let Some(parent) = target_path.parent() {
+            let _ = fs::create_dir_all(parent);
+            crate::crypto::fix_file_ownership(parent);
         }
+        if fs::copy(&system_bin, &target_path).is_ok() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(0o755));
+            crate::crypto::fix_file_ownership(&target_path);
+            if apply_caps_to_binary(&target_path).is_ok() {
+                configured.push(target_path);
+            }
+        }
+    } else if is_singbox_runnable(&target_path) && apply_caps_to_binary(&target_path).is_ok() {
+        configured.push(target_path);
     }
 
     // 2. Xray setup
@@ -408,6 +474,32 @@ pub fn setup_managed_caps() -> Result<Vec<PathBuf>> {
     }
 
     Ok(configured)
+}
+
+/// When running as root (`sudo vortex`), refreshes a stale/broken Vortex-managed `sing-box` copy
+/// (e.g. after distro `libsimdutf` updates) without prompting.
+pub fn repair_broken_managed_singbox() {
+    if unsafe { libc::geteuid() != 0 } {
+        return;
+    }
+    let managed = managed_singbox_path();
+    if !managed.exists() || is_singbox_runnable(&managed) {
+        return;
+    }
+    let static_rel = crate::core_mgr::managed_singbox_release_binary();
+    let replacement = if is_singbox_runnable(&static_rel) {
+        Some(static_rel)
+    } else {
+        crate::xray::install::which_in_path("sing-box").filter(|p| is_singbox_runnable(p))
+    };
+    if let Some(src) = replacement {
+        if fs::copy(&src, &managed).is_ok() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&managed, fs::Permissions::from_mode(0o755));
+            crate::crypto::fix_file_ownership(&managed);
+            let _ = apply_caps_to_binary(&managed);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -62,9 +62,11 @@ impl XrayBackend {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            crate::crypto::fix_file_ownership(parent);
         }
         fs::write(path, content)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        crate::crypto::fix_file_ownership(path);
         Ok(())
     }
 
@@ -81,13 +83,18 @@ impl XrayBackend {
             .unwrap_or(false)
     }
 
-    /// Cleanly kills a process with SIGTERM, then SIGKILL fallback (no orphans)
+    /// Cleanly kills a process with SIGTERM, reaps it, and falls back to SIGKILL (no zombies)
     pub fn kill_cleanly(pid: u32) {
+        let reap = |p: u32| unsafe {
+            let _ = libc::waitpid(p as i32, std::ptr::null_mut(), libc::WNOHANG);
+        };
         unsafe {
             let _ = libc::kill(pid as i32, libc::SIGTERM);
         }
         for _ in 0..40 {
+            reap(pid);
             if !Self::is_alive(pid) {
+                reap(pid);
                 return;
             }
             sleep(Duration::from_millis(50));
@@ -95,6 +102,14 @@ impl XrayBackend {
         unsafe {
             let _ = libc::kill(pid as i32, libc::SIGKILL);
         }
+        for _ in 0..10 {
+            reap(pid);
+            if !Self::is_alive(pid) {
+                break;
+            }
+            sleep(Duration::from_millis(20));
+        }
+        reap(pid);
     }
 
     /// Spawns a detached child process with setsid so it doesn't get signal crosstalk

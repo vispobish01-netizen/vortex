@@ -8,16 +8,7 @@ use std::{
 };
 
 pub fn default_history_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("VORTEX_DATA_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir).join("history.json");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".local/share/vortex/history.json")
-    } else {
-        PathBuf::from("/tmp/vortex-history.json")
-    }
+    crate::crypto::user_data_dir().join("history.json")
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -39,6 +30,8 @@ pub struct TrafficHistory {
     pub daily: Vec<TrafficRecord>,
     pub total_rx: u64,
     pub total_tx: u64,
+    #[serde(default)]
+    pub per_node: std::collections::HashMap<String, (u64, u64)>,
 }
 
 impl TrafficHistory {
@@ -61,6 +54,7 @@ impl TrafficHistory {
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
+            crate::crypto::fix_file_ownership(parent);
         }
         let json =
             serde_json::to_string_pretty(self).context("Failed to serialize traffic history")?;
@@ -69,9 +63,11 @@ impl TrafficHistory {
         fs::write(&tmp, json)
             .with_context(|| format!("Failed to write temporary history file at {tmp:?}"))?;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        crate::crypto::fix_file_ownership(&tmp);
 
         fs::rename(&tmp, path)
             .with_context(|| format!("Failed to atomically rename {tmp:?} to {path:?}"))?;
+        crate::crypto::fix_file_ownership(path);
         Ok(())
     }
 
@@ -95,6 +91,11 @@ impl TrafficHistory {
 
         self.total_rx = self.total_rx.saturating_add(rx);
         self.total_tx = self.total_tx.saturating_add(tx);
+        if let Some(key) = node_name.or(node_id).filter(|s| !s.is_empty()) {
+            let entry = self.per_node.entry(key.to_string()).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(rx);
+            entry.1 = entry.1.saturating_add(tx);
+        }
 
         let hour_ts = (now / 3600) * 3600;
         let day_ts = (now / 86400) * 86400;
@@ -194,6 +195,17 @@ impl TrafficHistory {
             ));
         }
         out
+    }
+
+    /// Returns nodes sorted descending by total bytes transferred `(label, rx, tx)`.
+    pub fn node_totals(&self) -> Vec<(String, u64, u64)> {
+        let mut v: Vec<(String, u64, u64)> = self
+            .per_node
+            .iter()
+            .map(|(k, &(r, t))| (k.clone(), r, t))
+            .collect();
+        v.sort_by_key(|a| std::cmp::Reverse(a.1 + a.2));
+        v
     }
 }
 
