@@ -296,6 +296,7 @@ pub fn format_status_error_json(err: &str) -> serde_json::Value {
 
 struct StatusView {
     connected: bool,
+    active_id: String,
     name: String,
     kind_tag: String,
     server: String,
@@ -304,6 +305,13 @@ struct StatusView {
     mode: OperationalMode,
     is_daemon: bool,
     cached_exit_ip: Option<String>,
+    iface: Option<String>,
+    backend: Option<String>,
+    singbox_version: Option<String>,
+    xray_version: Option<String>,
+    selection_mode: String,
+    rx_bytes: u64,
+    tx_bytes: u64,
 }
 
 fn collect_status_view() -> StatusView {
@@ -314,15 +322,24 @@ fn collect_status_view() -> StatusView {
         });
 
     if let Some(st) = daemon_status {
-        let (name, kind_tag) = if let Some(p) = &st.active_profile {
-            (p.name.clone(), p.kind.tag().to_string())
+        let (active_id, name, kind_tag) = if let Some(p) = &st.active_profile {
+            (p.id.clone(), p.name.clone(), p.kind.tag().to_string())
         } else if let Some(s) = tunnel::load_session() {
-            (s.name, s.kind.tag().to_string())
+            (s.id, s.name, s.kind.tag().to_string())
         } else {
-            ("Connected".to_string(), String::new())
+            (String::new(), "Connected".to_string(), String::new())
+        };
+        let (rx_bytes, tx_bytes) = if st.connected {
+            st.iface
+                .as_deref()
+                .and_then(tunnel::bytes)
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
         };
         StatusView {
             connected: st.connected,
+            active_id,
             name,
             kind_tag,
             server: st.server_endpoint.unwrap_or_default(),
@@ -331,25 +348,44 @@ fn collect_status_view() -> StatusView {
             mode: st.mode,
             is_daemon: true,
             cached_exit_ip: st.exit_ip,
+            iface: st.iface,
+            backend: st.backend,
+            singbox_version: st.singbox_version,
+            xray_version: st.xray_version,
+            selection_mode: format!("{:?}", st.selection_mode),
+            rx_bytes,
+            tx_bytes,
         }
     } else {
         let sess = tunnel::load_session();
         let armed = shield::is_armed();
         let mode = storage::get_mode_preference();
         match sess {
-            Some(s) => StatusView {
-                connected: true,
-                name: s.name,
-                kind_tag: s.kind.tag().to_string(),
-                server: s.server,
-                uptime_secs: tunnel::now().saturating_sub(s.since),
-                armed,
-                mode,
-                is_daemon: false,
-                cached_exit_ip: None,
-            },
+            Some(s) => {
+                let (rx_bytes, tx_bytes) = tunnel::bytes(&s.iface).unwrap_or((0, 0));
+                StatusView {
+                    connected: true,
+                    active_id: s.id,
+                    name: s.name,
+                    kind_tag: s.kind.tag().to_string(),
+                    server: s.server,
+                    uptime_secs: tunnel::now().saturating_sub(s.since),
+                    armed,
+                    mode,
+                    is_daemon: false,
+                    cached_exit_ip: None,
+                    iface: Some(s.iface),
+                    backend: s.backend,
+                    singbox_version: None,
+                    xray_version: None,
+                    selection_mode: "Manual".to_string(),
+                    rx_bytes,
+                    tx_bytes,
+                }
+            }
             None => StatusView {
                 connected: false,
+                active_id: String::new(),
                 name: String::new(),
                 kind_tag: String::new(),
                 server: String::new(),
@@ -358,6 +394,13 @@ fn collect_status_view() -> StatusView {
                 mode,
                 is_daemon: false,
                 cached_exit_ip: None,
+                iface: None,
+                backend: None,
+                singbox_version: None,
+                xray_version: None,
+                selection_mode: "Manual".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
             },
         }
     }
@@ -371,7 +414,7 @@ pub fn handle_status(args: &[String]) -> Result<()> {
     let view = collect_status_view();
 
     if json_mode {
-        let json = format_status_json(
+        let mut json = format_status_json(
             view.connected,
             &view.name,
             &view.kind_tag,
@@ -380,6 +423,33 @@ pub fn handle_status(args: &[String]) -> Result<()> {
             view.armed,
             view.mode,
         );
+        if let Some(obj) = json.as_object_mut() {
+            obj.insert("daemon_online".into(), serde_json::json!(view.is_daemon));
+            obj.insert(
+                "selection_mode".into(),
+                serde_json::json!(view.selection_mode),
+            );
+            obj.insert("rx_bytes".into(), serde_json::json!(view.rx_bytes));
+            obj.insert("tx_bytes".into(), serde_json::json!(view.tx_bytes));
+            if !view.active_id.is_empty() {
+                obj.insert("active_id".into(), serde_json::json!(view.active_id));
+            }
+            if let Some(ref ip) = view.cached_exit_ip {
+                obj.insert("exit_ip".into(), serde_json::json!(ip));
+            }
+            if let Some(ref iface) = view.iface {
+                obj.insert("iface".into(), serde_json::json!(iface));
+            }
+            if let Some(ref backend) = view.backend {
+                obj.insert("backend".into(), serde_json::json!(backend));
+            }
+            if let Some(ref v) = view.singbox_version {
+                obj.insert("singbox_version".into(), serde_json::json!(v));
+            }
+            if let Some(ref v) = view.xray_version {
+                obj.insert("xray_version".into(), serde_json::json!(v));
+            }
+        }
         match serde_json::to_string(&json) {
             Ok(s) => println!("{s}"),
             Err(e) => {

@@ -13,6 +13,7 @@
 [![Rust](https://img.shields.io/badge/core-Rust-f97316.svg)](crates/)
 [![Qt 6](https://img.shields.io/badge/GUI-C%2B%2B17%20%2F%20Qt%206-38bdf8.svg)](gui/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Omarchy%20%7C%20Wayland-a78bfa.svg)](docs/DESKTOP.md)
+[![Omarchy Plugin](https://img.shields.io/badge/Omarchy%20Plugin-vispobish.vortex-22d3ee.svg)](https://github.com/vispobish01-netizen/omarchy-vortex)
 
 [Quick Install](#-quick-install) •
 [Why Vortex?](#-why-vortex) •
@@ -220,9 +221,16 @@ vortex completion <shell>            # Generate shell completions (bash, zsh, fi
 
 ---
 
-## 🖥️ Hyprland & Waybar Integration
+## 🖥️ Omarchy Shell Plugin, Hyprland & Waybar
 
 Vortex is a first-class Linux / Omarchy desktop citizen. See [docs/DESKTOP.md](docs/DESKTOP.md) for full recipes.
+
+### Native Omarchy Shell Bar Plugin ([`vispobish.vortex`](https://github.com/vispobish01-netizen/omarchy-vortex))
+Add Vortex directly to your Omarchy top bar with a keyboard-driven control panel, live Bezier throughput sparkline, 7 split-tunneling presets, inline leak audit, and 10 live languages (including Persian & Arabic RTL):
+
+```bash
+omarchy plugin add https://github.com/vispobish01-netizen/omarchy-vortex --enable
+```
 
 ### Waybar Module (`~/.config/waybar/config.jsonc`)
 ```jsonc
