@@ -277,6 +277,14 @@ pub struct DaemonStatus {
     pub baseline_ip: Option<String>,
     #[serde(default)]
     pub selection_mode: SelectionMode,
+    #[serde(default)]
+    pub rx_bytes_sec: u64,
+    #[serde(default)]
+    pub tx_bytes_sec: u64,
+    #[serde(default)]
+    pub rx_bytes: u64,
+    #[serde(default)]
+    pub tx_bytes: u64,
 }
 
 // ───────────────────────── Async Frame I/O ─────────────────────────

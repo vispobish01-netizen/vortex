@@ -668,6 +668,88 @@ pub fn run_quick_command(bin: &str, args: &[&str], timeout: Duration) {
     }
 }
 
+/// Returns the first real non-loopback upstream DNS IP from systemd-resolved or /etc/resolv.conf,
+/// skipping loopback (`127.0.0.0/8`, `::1`) and TUN subnets (`172.19.*`, `172.27.*`, `198.18.*`)
+/// so sing-box's direct DNS server never loops back into `vx0`.
+pub fn non_loopback_upstream_dns() -> String {
+    for path in ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"] {
+        if let Ok(text) = fs::read_to_string(path) {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                let Some(rest) = trimmed.strip_prefix("nameserver") else {
+                    continue;
+                };
+                let ip_s = rest.trim();
+                let Ok(ip) = ip_s.parse::<std::net::IpAddr>() else {
+                    continue;
+                };
+                if ip.is_loopback() || ip.is_unspecified() {
+                    continue;
+                }
+                if let std::net::IpAddr::V4(v4) = ip {
+                    let o = v4.octets();
+                    if (o[0] == 172 && (o[1] == 19 || o[1] == 27))
+                        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                    {
+                        continue;
+                    }
+                }
+                return ip.to_string();
+            }
+        }
+    }
+    "1.1.1.1".to_string()
+}
+
+/// Detects an active third-party proxy TUN interface (e.g. Throne/Nekoray/Hiddify) that
+/// installs high-priority policy routing rules and conflicts with Vortex's `vx0` TUN.
+pub fn detect_conflicting_tun() -> Option<String> {
+    const KNOWN_CONFLICTING: &[&str] = &[
+        "throne-tun",
+        "nekoray-tun",
+        "hiddify-tun",
+        "singbox_tun",
+        "mihomo",
+    ];
+    for name in KNOWN_CONFLICTING {
+        if iface_exists(name) {
+            let flags = fs::read_to_string(format!("/sys/class/net/{name}/flags"))
+                .ok()
+                .and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0);
+            // IFF_UP == 0x1
+            if (flags & 0x1) != 0 {
+                return Some((*name).to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Points systemd-resolved at the TUN interface's hijack DNS IP so local stub queries
+/// (`127.0.0.53`) flow through `vx0` into sing-box instead of leaking to the LAN router.
+pub fn configure_tun_dns(iface: &str, dns_ip: &str) {
+    if !have("resolvectl") {
+        return;
+    }
+    run_quick_command(
+        "resolvectl",
+        &["dns", iface, dns_ip],
+        Duration::from_millis(700),
+    );
+    run_quick_command(
+        "resolvectl",
+        &["domain", iface, "~."],
+        Duration::from_millis(700),
+    );
+    run_quick_command(
+        "resolvectl",
+        &["default-route", iface, "true"],
+        Duration::from_millis(700),
+    );
+    run_quick_command("resolvectl", &["flush-caches"], Duration::from_millis(700));
+}
+
 /// Reverts DNS state for `iface` (if provided) and flushes resolver caches with a bounded timeout.
 pub fn flush_dns_caches(iface: Option<&str>) {
     if !have("resolvectl") {

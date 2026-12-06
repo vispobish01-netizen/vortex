@@ -294,6 +294,10 @@ impl DaemonState {
                 mode: snap.mode,
                 baseline_ip: baseline.clone(),
                 selection_mode: sel_mode,
+                rx_bytes_sec: 0,
+                tx_bytes_sec: 0,
+                rx_bytes: 0,
+                tx_bytes: 0,
             },
             subscribers: tx,
             selection_mode: sel_mode,
@@ -346,6 +350,10 @@ impl DaemonState {
             self.status.active_profile = None;
             self.status.uptime_secs = 0;
             self.status.exit_ip = None;
+            self.status.rx_bytes_sec = 0;
+            self.status.tx_bytes_sec = 0;
+            self.status.rx_bytes = 0;
+            self.status.tx_bytes = 0;
         }
     }
 
@@ -677,16 +685,22 @@ async fn main() -> Result<()> {
                         last_bytes = Some((rx, tx));
 
                         let need_save = tick_counter.is_multiple_of(60);
-                        if delta_rx > 0 || delta_tx > 0 {
+                        {
                             let mut st = bg_state.lock().await;
-                            let active_profile = st.status.active_profile.clone();
-                            st.history.record_sample(
-                                delta_rx,
-                                delta_tx,
-                                active_profile.as_ref().map(|p| p.id.as_str()),
-                                active_profile.as_ref().map(|p| p.name.as_str()),
-                                active_profile.as_ref().map(|p| p.kind.tag()),
-                            );
+                            st.status.rx_bytes_sec = rx_sec;
+                            st.status.tx_bytes_sec = tx_sec;
+                            st.status.rx_bytes = rx;
+                            st.status.tx_bytes = tx;
+                            if delta_rx > 0 || delta_tx > 0 {
+                                let active_profile = st.status.active_profile.clone();
+                                st.history.record_sample(
+                                    delta_rx,
+                                    delta_tx,
+                                    active_profile.as_ref().map(|p| p.id.as_str()),
+                                    active_profile.as_ref().map(|p| p.name.as_str()),
+                                    active_profile.as_ref().map(|p| p.kind.tag()),
+                                );
+                            }
                         }
                         if need_save {
                             save_history_async(&bg_state).await;
@@ -845,6 +859,13 @@ async fn main() -> Result<()> {
                     }
                 }
             } else {
+                if last_bytes.is_some() {
+                    let mut st = bg_state.lock().await;
+                    st.status.rx_bytes_sec = 0;
+                    st.status.tx_bytes_sec = 0;
+                    st.status.rx_bytes = 0;
+                    st.status.tx_bytes = 0;
+                }
                 last_bytes = None;
             }
         }

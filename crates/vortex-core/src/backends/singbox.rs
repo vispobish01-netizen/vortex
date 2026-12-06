@@ -24,6 +24,9 @@ use std::thread::sleep;
 use std::time::Duration;
 
 pub const SINGBOX_TUN_IFACE: &str = "vx0";
+pub const SINGBOX_TUN_CIDR_V4: &str = "172.27.0.1/30";
+pub const SINGBOX_TUN_DNS_V4: &str = "172.27.0.2";
+pub const SINGBOX_TUN_CIDR_V6: &str = "fdfe:dcba:9877::1/126";
 pub const SINGBOX_MIXED_PORT: u16 = 1080;
 
 static SB_CHECK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -87,7 +90,6 @@ impl SingBoxBackend {
         exclude_cidrs: &[String],
         tun_mtu: u16,
         enable_ipv6: bool,
-        shield_active: bool,
     ) -> Vec<Value> {
         let mtu = tun_mtu.clamp(1280, 9000);
         if is_proxy_only {
@@ -99,9 +101,9 @@ impl SingBoxBackend {
             })]
         } else {
             let addrs = if enable_ipv6 && ipv6_supported() {
-                json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"])
+                json!([SINGBOX_TUN_CIDR_V4, SINGBOX_TUN_CIDR_V6])
             } else {
-                json!(["172.19.0.1/30"])
+                json!([SINGBOX_TUN_CIDR_V4])
             };
             let mut tun = json!({
                 "type": "tun",
@@ -110,8 +112,9 @@ impl SingBoxBackend {
                 "address": addrs,
                 "mtu": mtu,
                 "auto_route": true,
-                // Avoid nftables table conflict when Vortex kill-switch is armed
-                "auto_redirect": !shield_active,
+                // Keep auto_redirect off: Linux non-root CAP_NET_ADMIN TUN works cleanly via
+                // auto_route policy routing and keeps all TCP+UDP traffic visible on vx0 stats.
+                "auto_redirect": false,
                 "strict_route": true,
                 "stack": "mixed",
                 "endpoint_independent_nat": true
@@ -320,7 +323,20 @@ impl SingBoxBackend {
         crate::tunnel::sanitize_singbox_rules(&mut rules, &rule_sets);
         crate::tunnel::sanitize_singbox_rules(&mut dns_rules, &rule_sets);
 
-        let direct_dns = Self::build_dns_server(&rules_cfg.presets.dns_direct, "local-dns", None);
+        let direct_dns_spec = if !is_proxy_only
+            && (rules_cfg.presets.dns_direct.trim().is_empty()
+                || rules_cfg
+                    .presets
+                    .dns_direct
+                    .trim()
+                    .eq_ignore_ascii_case("local"))
+        {
+            // Avoid DNS loop when systemd-resolved (127.0.0.53) routes queries into vx0.
+            crate::tunnel::non_loopback_upstream_dns()
+        } else {
+            rules_cfg.presets.dns_direct.clone()
+        };
+        let direct_dns = Self::build_dns_server(&direct_dns_spec, "local-dns", None);
         let remote_dns =
             Self::build_dns_server(&rules_cfg.presets.dns_remote, "remote", Some("proxy"));
 
@@ -358,8 +374,6 @@ impl SingBoxBackend {
             "direct"
         };
 
-        let shield_active = crate::shield::is_enabled_preference() || crate::shield::is_armed();
-
         json!({
             "log": {
                 "level": "warn",
@@ -378,7 +392,6 @@ impl SingBoxBackend {
                 exclude_cidrs,
                 rules_cfg.presets.tun_mtu,
                 rules_cfg.presets.ipv6,
-                shield_active,
             ),
             "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
             "route": {
@@ -463,7 +476,6 @@ impl SingBoxBackend {
         }
 
         let rules_cfg = RulesConfig::load();
-        let shield_active = crate::shield::is_enabled_preference() || crate::shield::is_armed();
         let obj = cfg
             .as_object_mut()
             .context("Custom sing-box config must be a JSON object")?;
@@ -485,7 +497,6 @@ impl SingBoxBackend {
                 &exclude_cidrs,
                 rules_cfg.presets.tun_mtu,
                 rules_cfg.presets.ipv6,
-                shield_active,
             )),
         );
 
@@ -569,6 +580,13 @@ impl SingBoxBackend {
         let mut cmd = if is_proxy_only {
             Command::new(&singbox_bin)
         } else {
+            if let Some(other_tun) = crate::tunnel::detect_conflicting_tun() {
+                let _ = fs::remove_file(&conf_path);
+                let _ = fs::remove_file(&secret_path);
+                bail!(
+                    "Conflicting TUN interface '{other_tun}' is active. Disconnect that VPN first so Vortex can route TUN traffic, or switch Vortex to Proxy mode."
+                );
+            }
             let preflight = run_preflight_check();
             if !preflight.tun_device_exists {
                 let _ = fs::remove_file(&conf_path);
@@ -676,6 +694,7 @@ impl SingBoxBackend {
                     })
                     .unwrap_or(false);
                 if route_ok || count >= 30 {
+                    crate::tunnel::configure_tun_dns(SINGBOX_TUN_IFACE, SINGBOX_TUN_DNS_V4);
                     return Ok(Session {
                         id: profile.id.clone(),
                         name: profile.name.clone(),

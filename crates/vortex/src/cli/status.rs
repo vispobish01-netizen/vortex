@@ -310,6 +310,8 @@ struct StatusView {
     singbox_version: Option<String>,
     xray_version: Option<String>,
     selection_mode: String,
+    rx_bytes_sec: u64,
+    tx_bytes_sec: u64,
     rx_bytes: u64,
     tx_bytes: u64,
 }
@@ -330,10 +332,14 @@ fn collect_status_view() -> StatusView {
             (String::new(), "Connected".to_string(), String::new())
         };
         let (rx_bytes, tx_bytes) = if st.connected {
-            st.iface
-                .as_deref()
-                .and_then(tunnel::bytes)
-                .unwrap_or((0, 0))
+            if st.rx_bytes > 0 || st.tx_bytes > 0 {
+                (st.rx_bytes, st.tx_bytes)
+            } else {
+                st.iface
+                    .as_deref()
+                    .and_then(tunnel::bytes)
+                    .unwrap_or((0, 0))
+            }
         } else {
             (0, 0)
         };
@@ -353,6 +359,8 @@ fn collect_status_view() -> StatusView {
             singbox_version: st.singbox_version,
             xray_version: st.xray_version,
             selection_mode: format!("{:?}", st.selection_mode),
+            rx_bytes_sec: st.rx_bytes_sec,
+            tx_bytes_sec: st.tx_bytes_sec,
             rx_bytes,
             tx_bytes,
         }
@@ -379,6 +387,8 @@ fn collect_status_view() -> StatusView {
                     singbox_version: None,
                     xray_version: None,
                     selection_mode: "Manual".to_string(),
+                    rx_bytes_sec: 0,
+                    tx_bytes_sec: 0,
                     rx_bytes,
                     tx_bytes,
                 }
@@ -399,6 +409,8 @@ fn collect_status_view() -> StatusView {
                 singbox_version: None,
                 xray_version: None,
                 selection_mode: "Manual".to_string(),
+                rx_bytes_sec: 0,
+                tx_bytes_sec: 0,
                 rx_bytes: 0,
                 tx_bytes: 0,
             },
@@ -429,6 +441,8 @@ pub fn handle_status(args: &[String]) -> Result<()> {
                 "selection_mode".into(),
                 serde_json::json!(view.selection_mode),
             );
+            obj.insert("rx_bytes_sec".into(), serde_json::json!(view.rx_bytes_sec));
+            obj.insert("tx_bytes_sec".into(), serde_json::json!(view.tx_bytes_sec));
             obj.insert("rx_bytes".into(), serde_json::json!(view.rx_bytes));
             obj.insert("tx_bytes".into(), serde_json::json!(view.tx_bytes));
             if !view.active_id.is_empty() {
