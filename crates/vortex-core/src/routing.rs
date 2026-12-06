@@ -532,7 +532,15 @@ impl RulesConfig {
     pub fn to_singbox_rules(&self) -> Vec<serde_json::Value> {
         let mut rules = vec![
             serde_json::json!({"action": "sniff"}),
-            serde_json::json!({"protocol": "dns", "action": "hijack-dns"}),
+            serde_json::json!({
+                "type": "logical",
+                "mode": "or",
+                "rules": [
+                    {"protocol": "dns"},
+                    {"port": 53}
+                ],
+                "action": "hijack-dns"
+            }),
         ];
 
         if self.presets.bypass_lan {

@@ -85,6 +85,13 @@ impl SingBoxBackend {
         (raw_ips, cidrs)
     }
 
+    fn preferred_tun_stack() -> &'static str {
+        match resolve_singbox_binary() {
+            Some(bin) if !crate::privilege::singbox_supports_gvisor(&bin) => "mixed",
+            _ => "gvisor",
+        }
+    }
+
     fn build_inbounds(
         is_proxy_only: bool,
         exclude_cidrs: &[String],
@@ -105,6 +112,7 @@ impl SingBoxBackend {
             } else {
                 json!([SINGBOX_TUN_CIDR_V4])
             };
+            let stack = Self::preferred_tun_stack();
             let mut tun = json!({
                 "type": "tun",
                 "tag": "tun-in",
@@ -116,7 +124,10 @@ impl SingBoxBackend {
                 // auto_route policy routing and keeps all TCP+UDP traffic visible on vx0 stats.
                 "auto_redirect": false,
                 "strict_route": true,
-                "stack": "mixed",
+                // Use gVisor userspace TCP/IP stack whenever available: unlike `system`/`mixed`,
+                // gVisor does not re-inject TCP SYNs back into IN=vx0 against default-deny host
+                // firewalls (UFW / firewalld / nftables), preventing `[UFW BLOCK]` drops.
+                "stack": stack,
                 "endpoint_independent_nat": true
             });
             if !exclude_cidrs.is_empty() {
@@ -676,7 +687,8 @@ impl SingBoxBackend {
                     .unwrap_or("sing-box terminated unexpectedly")
                     .trim();
                 if err_log.contains("TUNSETIFF: operation not permitted")
-                    || err_log.contains("permission denied")
+                    || err_log.contains("operation not permitted")
+                    || err_log.contains("CAP_NET_ADMIN")
                 {
                     bail!(
                         "PRIVILEGE ERROR: sing-box lacks CAP_NET_ADMIN for TUN interface. Run `vortex setup` or authenticate via sudo. (Details: {})",
@@ -954,6 +966,40 @@ mod tests {
                     .any(|t| t.as_str().unwrap_or("").starts_with("geoip-")));
             }
         }
+
+        // Verify TUN mode inbound uses gVisor stack (UFW-safe), auto_redirect: false,
+        // non-colliding 172.27.0.1/30 subnet, and logical protocol=dns||port=53 hijack rule.
+        let tun_cfg = SingBoxBackend::build_config_with_outbound(
+            json!({
+                "type": "hysteria2",
+                "tag": "proxy",
+                "server": "1.2.3.4",
+                "server_port": 443,
+                "password": "secret",
+                "tls": { "enabled": true, "server_name": "example.com" }
+            }),
+            &["1.2.3.4".into()],
+            &["1.2.3.4/32".into()],
+            Path::new("/tmp/test_singbox_tun.log"),
+            false,
+            "secret-token",
+        );
+        let tun_in = &tun_cfg["inbounds"][0];
+        assert_eq!(tun_in["type"], "tun");
+        assert_eq!(tun_in["interface_name"], SINGBOX_TUN_IFACE);
+        assert_eq!(tun_in["auto_redirect"], false);
+        assert_eq!(tun_in["address"][0], SINGBOX_TUN_CIDR_V4);
+        assert_eq!(tun_in["stack"], SingBoxBackend::preferred_tun_stack());
+        let tun_rules = tun_cfg["route"]["rules"].as_array().unwrap();
+        let has_sniff = tun_rules.iter().any(|r| r["action"] == "sniff");
+        assert!(
+            has_sniff,
+            "sanitize_singbox_rules must preserve sniff action"
+        );
+        let has_dns_hijack = tun_rules
+            .iter()
+            .any(|r| r["action"] == "hijack-dns" && r["type"] == "logical");
+        assert!(has_dns_hijack);
 
         if let Some(bin) = resolve_singbox_binary() {
             let mut test_cfg = cfg.clone();

@@ -1114,7 +1114,10 @@ async fn execute_connect(state: &SharedState, op_lock: &OpLock, profile_id: Stri
             let _ = tx.send(DaemonEvent::StatusChanged(status.clone()));
             IpcResponse::Status(status)
         }
-        Err(e) => IpcResponse::Error(format!("Connection failed: {e}")),
+        Err(e) => {
+            warn!("Connection failed: {e}");
+            IpcResponse::Error(format!("Connection failed: {e}"))
+        }
     }
 }
 

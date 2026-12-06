@@ -465,6 +465,9 @@ fn clear_iptables_chain(bin: &str) {
 
 /// Cleans up stale kill-switch rules atomically and removes state files only once cleared.
 pub fn cleanup_stale_rules() -> Result<()> {
+    if unsafe { libc::geteuid() != 0 } && !is_armed() {
+        return Ok(());
+    }
     disarm_nftables()?;
 
     if is_iptables_active() || unsafe { libc::geteuid() == 0 } {

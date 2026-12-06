@@ -93,6 +93,17 @@ pub fn get_singbox_version(binary: &Path) -> Option<String> {
         .map(|v| format!("v{}", v.trim_start_matches('v')))
 }
 
+/// Returns true when the given sing-box binary was compiled with the `with_gvisor` tag.
+pub fn singbox_supports_gvisor(binary: &Path) -> bool {
+    let Ok(out) = Command::new(binary).arg("version").output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stdout).contains("with_gvisor")
+}
+
 fn is_root_owned_safe_binary(path: &Path) -> bool {
     let Ok(canon) = path.canonicalize() else {
         return false;
@@ -527,12 +538,16 @@ pub fn build_resolved_polkit_rule(username: &str) -> Result<String> {
         bail!("Invalid Linux username for Polkit rule: '{u}'");
     }
     Ok(format!(
-        "// Managed by `vortex setup` — mirrors /usr/share/polkit-1/rules.d/sing-box.rules\n\
-         // Allows rootless Vortex TUN (`vx0`) to route systemd-resolved DNS through sing-box.\n\
+        "// Managed by `vortex setup` — extends /usr/share/polkit-1/rules.d/sing-box.rules\n\
+         // Allows rootless Vortex TUN (`vx0`) to configure systemd-resolved without Polkit prompts.\n\
          polkit.addRule(function(action, subject) {{\n\
              if ((action.id == \"org.freedesktop.resolve1.set-domains\" ||\n\
                   action.id == \"org.freedesktop.resolve1.set-default-route\" ||\n\
                   action.id == \"org.freedesktop.resolve1.set-dns-servers\" ||\n\
+                  action.id == \"org.freedesktop.resolve1.set-dns-over-tls\" ||\n\
+                  action.id == \"org.freedesktop.resolve1.set-dnssec\" ||\n\
+                  action.id == \"org.freedesktop.resolve1.set-llmnr\" ||\n\
+                  action.id == \"org.freedesktop.resolve1.set-mdns\" ||\n\
                   action.id == \"org.freedesktop.resolve1.revert\" ||\n\
                   action.id == \"org.freedesktop.resolve1.flush-caches\") &&\n\
                  subject.user == \"{u}\") {{\n\
@@ -701,6 +716,7 @@ mod tests {
         let ok = build_resolved_polkit_rule("alice_01").unwrap();
         assert!(ok.contains("subject.user == \"alice_01\""));
         assert!(ok.contains("org.freedesktop.resolve1.set-dns-servers"));
+        assert!(ok.contains("org.freedesktop.resolve1.set-dns-over-tls"));
         assert!(build_resolved_polkit_rule("bad\"; evil(); //").is_err());
         assert!(build_resolved_polkit_rule("").is_err());
     }

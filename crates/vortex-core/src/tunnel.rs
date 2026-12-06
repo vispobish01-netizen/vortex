@@ -747,6 +747,11 @@ pub fn configure_tun_dns(iface: &str, dns_ip: &str) {
         &["default-route", iface, "true"],
         Duration::from_millis(700),
     );
+    run_quick_command(
+        "resolvectl",
+        &["dnsovertls", iface, "no"],
+        Duration::from_millis(700),
+    );
     run_quick_command("resolvectl", &["flush-caches"], Duration::from_millis(700));
 }
 
@@ -897,6 +902,14 @@ pub fn sanitize_singbox_rules(rules: &mut Vec<Value>, rule_sets: &[Value]) {
                         obj.remove("rule_set");
                     }
                 }
+            }
+            let is_matcherless_action = obj
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(|a| matches!(a, "sniff" | "resolve"))
+                .unwrap_or(false);
+            if is_matcherless_action {
+                return true;
             }
             let has_matchers = obj
                 .keys()
