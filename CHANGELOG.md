@@ -5,6 +5,17 @@ All notable changes to `vortex` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-07
+
+### Fixed — Rootless Linux TUN Mode, Live Speed Telemetry & Seamless Mode Switching
+- **UFW / Default-Deny Firewall Compatibility (`stack: "gvisor"`):** Switched sing-box TUN inbound default stack from `mixed` to `gvisor` (whenever the installed `sing-box` binary includes `with_gvisor`), preventing default-deny firewalls such as UFW on Omarchy/Ubuntu/Arch from dropping re-injected local TCP SYNs on `IN=vx0`.
+- **TUN DNS Hijacking (`sniff` Preservation & Port 53 Logical Rule):** Fixed `sanitize_singbox_rules()` stripping the matcher-less `{"action": "sniff"}` rule before sing-box startup, and upgraded DNS hijacking to `protocol: "dns" || port: 53` so every UDP/EDNS0/TCP DNS query sent to `172.27.0.2:53` resolves cleanly through the tunnel.
+- **Rootless `systemd-resolved` Polkit Rule & Non-Colliding Subnet:** Moved `vx0` from `172.19.0.1/30` to `172.27.0.1/30` (`fdfe:dcba:9877::1/126`), disabled `auto_redirect`, added active third-party TUN conflict detection (`throne-tun`, `nekoray-tun`, `hiddify-tun`, `singbox_tun`, `mihomo`), and taught `vortex setup` to install `/etc/polkit-1/rules.d/50-vortex-resolved.rules` covering all `org.freedesktop.resolve1.*` link-DNS actions without Polkit password prompts.
+- **User Namespace Capability Fix (`vortexd.service`):** Removed `ReadWritePaths=` from `packaging/vortexd.service` so `systemd --user` no longer launches `vortexd` in an unprivileged user namespace (`CLONE_NEWUSER`) that stripped `CAP_NET_ADMIN` on `vx0`.
+- **Live `PROXY ⇄ TUN` Mode Switching:** `IpcRequest::SetMode` (and `vortex mode`) now atomically reconnects an active session into the requested mode (`vx0` or `127.0.0.1:1080`) with automatic rollback on failure, and status reporting derives the live mode from the active interface so UI/bar clients never display a stale mode.
+- **Real-Time Bar & IPC Throughput Stats:** Added `rx_bytes_sec`, `tx_bytes_sec`, `rx_bytes`, and `tx_bytes` to `DaemonStatus` and `vortex status --json`, eliminating `0 B/s` readings in the Omarchy Shell plugin and Waybar.
+- **Cleaner Daemon Logs:** Eliminated idle/startup `sudo -n true` auth-log spam when kill-switch shield is unarmed and added explicit `warn!` logging on daemon connection failures.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added — Native Desktop GUI (`vortex-gui`), `btop`-Grade TUI & Universal Installer
