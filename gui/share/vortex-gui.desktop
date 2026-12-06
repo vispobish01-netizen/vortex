@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Vortex
+Name[fa]=ورتکس
+Comment=High-performance sing-box & Xray-core VPN and proxy control deck
+Comment[fa]=داشبورد مهندسی و مدیریت VPN و پروکسی بر پایه sing-box و Xray-core
+Exec=vortex-gui %f
+Icon=vortex-gui
+Terminal=false
+Categories=Network;Utility;
+StartupWMClass=vortex-gui

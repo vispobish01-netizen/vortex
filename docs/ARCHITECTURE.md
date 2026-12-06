@@ -1,52 +1,50 @@
 # Vortex Architecture & System Design
 
-Vortex is a terminal VPN and proxy manager engineered for Linux systems (specifically Arch / Omarchy), written in asynchronous Rust (`tokio`, `ratatui`).
+Vortex is a lightweight VPN and proxy manager engineered for Linux systems (Arch Linux / Omarchy), written in Rust (`tokio`, `ratatui`) and built exclusively on **sing-box** and **Xray-core (v2ray)**.
 
 ---
 
 ## 1. High-Level Workspace Architecture
 
-The system is organized as a Cargo workspace with three crates:
+The repository is organized as a Cargo workspace with three crates:
 
 ```mermaid
 graph TD
-    User([User / Shell]) --> Client[vortex CLI & TUI (clap / ratatui)]
-    
+    User([User / Shell / Waybar]) --> Client["vortex CLI & TUI (ratatui)"]
+
     subgraph "Unprivileged Client Domain"
         Client
     end
-    
-    subgraph "Inter-Process Communication"
-        UDS["$XDG_RUNTIME_DIR/vortex.sock or /run/vortex/vortex.sock<br/>JSON-RPC Frame Protocol"]
-    end
-    
-    Client <-->|UDS Requests / Events| UDS
-    
-    subgraph "Daemon (vortexd)"
-        UDS <--> IPC[IPC Server & Dispatcher]
-        IPC --> CoreMgr[Backend Resolver & Core Orchestrator]
-        IPC --> NetMgr[Network & Routing Engine]
-        IPC --> ShieldMgr[nftables Kill-Switch Engine]
-        IPC --> ProbeMgr[Health Probe & Failover Engine]
+
+    subgraph "Authenticated IPC"
+        UDS["$XDG_RUNTIME_DIR/vortex.sock or /run/vortex/vortex.sock<br/>Length-Prefixed JSON + SO_PEERCRED Auth"]
     end
 
-    subgraph "Protocol Backends & Network Stack"
-        CoreMgr --> Bridge["ThroneBridgeBackend (SingBox Master Router -> Xray SOCKS5 Bridge)"]
-        CoreMgr --> SingBox["SingBoxBackend (Hysteria2 / TUIC / Custom Sing-Box)"]
-        CoreMgr --> Xray["XrayBackend (Standalone TUN Fallback / XHTTP / XDrive / PQ / CustomConfig)"]
-        CoreMgr --> WG["WireGuardBackend (wg-quick)"]
-        CoreMgr --> AWG["AmneziaBackend (awg-quick)"]
-        CoreMgr --> OVPN["OpenVpnBackend (openvpn subprocess)"]
-        
-        Bridge --> TUN["TUN Device (vx0) + Clash API (:9090)"]
+    Client <-->|UDS Requests / Event Stream| UDS
+
+    subgraph "Daemon (vortexd · Type=notify)"
+        UDS <--> IPC["IPC Server & Bounded Dispatcher"]
+        IPC --> CoreMgr["Backend Resolver & Core Lifecycle"]
+        IPC --> NetMgr["Routing & Split-Horizon DNS"]
+        IPC --> ShieldMgr["nftables Kill-Switch Engine"]
+        IPC --> ProbeMgr["Parallel Health Probe & Failover"]
+    end
+
+    subgraph "Dual-Core Proxy Stack"
+        CoreMgr --> Bridge["ThroneBridgeBackend (sing-box Master -> Xray SOCKS5 Bridge)"]
+        CoreMgr --> SingBox["SingBoxBackend (Hysteria2 / TUIC / AnyTLS / Native Proxy)"]
+        CoreMgr --> Xray["XrayBackend (Standalone TUN Fallback / XHTTP / XDrive / PQ / Raw JSON)"]
+
+        Bridge --> TUN["TUN Device (vx0) + Clash API (:9090) + Mixed Proxy (:1080)"]
         SingBox --> TUN
+        Xray --> TUN
         ShieldMgr --> NFT["nftables (table inet vortex)"]
     end
 
     subgraph "Shared Library (vortex-core)"
-        CoreTypes["Data Models (CoreEngine / ProfilePayloadKind / RulesConfig)"]
-        Parsers["Unified Lossless Parsers (parser.rs)"]
-        CryptoStorage["Encrypted Storage (age / Argon2id)"]
+        CoreTypes["Data Models (Profile w/ ZeroizeOnDrop, CoreEngine, RulesConfig)"]
+        Parsers["Unified Parsers (Share URIs, Xray/sing-box JSON, Clash YAML)"]
+        CryptoStorage["Encrypted Storage (age X25519 + legacy scrypt migration)"]
     end
 
     Client -.-> CoreTypes
@@ -58,29 +56,30 @@ graph TD
 ## 2. Workspace Crates
 
 ### `vortex-core`
-- **Purpose**: Shared library providing core domain models, protocol abstractions, lossless parsers, encryption, and IPC frames.
-- **Components**:
-  - `model`: Shared types (`Profile`, `CoreEngine`, `ProfilePayloadKind`, `Kind`, `Transport`, `Security`, `Auth` with `Zeroize`, `ActiveFlow`).
-  - `error`: Strongly typed error hierarchy using `thiserror::Error`.
-  - `ipc`: Length-prefixed JSON protocol (`IpcRequest`, `IpcResponse`, `DaemonEvent`).
-  - `backend`: Unified `Backend` trait + `resolve_backend` / `resolve_backend_for_session`.
-  - `backends`: Modular backends (`SingBoxBackend`, `ThroneBridgeBackend`, `WireGuardBackend`, `AmneziaBackend`, `OpenVpnBackend`, `Hysteria2Backend`).
-  - `xray`: `XrayBackend` (SOCKS5 bridge sidecar & standalone TUN fallback), Xray JSON config builder (with lossless `CustomConfig`), binary installer & SHA-256 verifier.
-  - `parser` & `routing`: Single-source-of-truth config parsers (`Standard`, `CustomOutbound`, `CustomConfig`) and `RulesConfig` (`rules.toml`).
-  - `tunnel`: Session lifecycle orchestrator, interface telemetry, Clash API / sysfs / Xray stats integration, and teardown.
-  - `shield`: `nftables` atomic kill-switch (`table inet vortex`) with idempotent rollback and runtime state in `active_run_dir()`.
-  - `crypto` & `storage` & `store`: `age` encrypted persistence under `user_config_dir()`, subscription management, and compatibility facade (`store.rs`).
+- **Purpose**: Shared library containing domain models, protocol parsers, encryption, `sing-box` + `Xray-core` backends, routing, leak detection, probing, and IPC framing.
+- **Optional Feature (`qr`)**: QR code encoding/decoding (`qrcode`, `image`, `rqrr`) is opt-in and enabled only by `vortex`, keeping `vortexd` lean.
+- **Key Modules**:
+  - `model`: Strongly-typed `Profile` (with `ZeroizeOnDrop`), `Kind` (`Vless`, `Vmess`, `Trojan`, `Ss`, `Hy2`, `Tuic`, `AnyTls`, `Xray`), `CoreEngine` (`Auto`, `SingBox`, `Xray`), `OperationalMode` (`Tunnel`, `Proxy`), `Transport`, `Security`, and secret redaction.
+  - `error`: Typed `VortexError` hierarchy via `thiserror`.
+  - `ipc`: Length-prefixed JSON protocol (`IpcRequest`, `IpcResponse`, `DaemonEvent`) with strict frame limits.
+  - `backend` & `backends/singbox.rs`: `Backend` trait, `SingBoxBackend`, and `ThroneBridgeBackend` generating sing-box 1.14 compliant TUN, split-horizon DNS, FakeIP, Clash API, and route-exclusion configs.
+  - `xray/`: `XrayBackend` (local SOCKS5 bridge sidecar & standalone TUN fallback), lossless Xray JSON generator, and SHA-256/512 `.dgst`-verified GitHub release installer (`vortex xray`).
+  - `core_mgr`: Managed `sing-box` binary downloads and `.srs` geo-ruleset caching.
+  - `parser` & `routing`: Lossless parsers for share links, raw Xray/sing-box JSON, and Clash/Mihomo YAML; `RulesConfig` (`rules.toml`) with domain/CIDR/GeoIP/process rules and route explanation.
+  - `tunnel`: Orchestration, Clash API & `ss` flow inspection, sysfs telemetry, and zombie-free process teardown.
+  - `shield`: Atomic `nftables` kill-switch (`table inet vortex`) applied via stdin (`nft -f -`).
+  - `crypto` & `storage` & `store`: `age` X25519 identity encryption (`0600`, exclusive file locks, atomic writes) with legacy scrypt auto-decryption.
 
 ### `vortexd`
-- **Purpose**: Background daemon (`vortexd.service`) executing tunnel & firewall operations asynchronously (`spawn_blocking` workers), health monitoring, and traffic history accounting.
-- **IPC Socket**: Listens on `$XDG_RUNTIME_DIR/vortex.sock` (or `/run/vortex/vortex.sock` when run as root).
+- **Purpose**: `Type=notify` background daemon managing tunnel lifecycles, firewall rules, serialized mutations (`op_lock`), parallel health probing, auto-failover, and traffic history.
+- **Security**: Atomic socket binding with `UmaskGuard`, hijack refusal on live sockets, `SO_PEERCRED` UID/group verification, bounded concurrent client & probe semaphores, redacted `DaemonStatus` broadcasts, and zero daemon-side local file reads on `AddProfile`.
 
 ### `vortex` (CLI & Interactive TUI)
-- **Purpose**: Combined CLI (`vortex up/down/add/sub/route/shield/recon/flows/...`) and interactive `ratatui` TUI communicating with `vortexd` over IPC (no `sudo` required when `vortexd` is running or file capabilities / Proxy mode allow).
+- **Purpose**: Unified CLI and `ratatui` TUI cockpit with live Omarchy theme palette syncing, RAII terminal restoration, `SIGWINCH` resize handling, off-thread IPC/clipboard workers, and auto-reconnecting daemon event stream.
 
 ---
 
-## 3. Tunneling, Routing & Teardown Lifecycle
+## 3. Tunneling & Bridge Lifecycle
 
 ```mermaid
 sequenceDiagram
@@ -97,16 +96,16 @@ sequenceDiagram
     Daemon->>Xray: start_bridge(profile, sockopt.interface)
     Xray-->>Daemon: 127.0.0.1:<socks_port> ready
     Daemon->>SingBox: start_bridged(profile, socks_port, exclude_cidrs)
-    SingBox->>Kernel: Create vx0 TUN + route rules + Clash API :9090
-    Daemon->>Kernel: Arm nftables kill-switch if enabled
-    Daemon-->>CLI: IpcResponse::Status(Connected)
+    SingBox->>Kernel: Create vx0 TUN + split-horizon DNS + Clash API :9090
+    Daemon->>Kernel: Atomic nftables table inet vortex (if shield armed)
+    Daemon-->>CLI: IpcResponse::Status(Connected [redacted])
 
-    Note over User,Kernel: Traffic hits vx0 -> Sing-Box Rules -> Xray Bridge -> Remote Endpoint
+    Note over User,Kernel: Traffic -> vx0 -> sing-box Rules -> Xray Bridge -> Remote Server
 
     User->>CLI: vortex down
     CLI->>Daemon: IpcRequest::Disconnect
-    Daemon->>SingBox: stop(session) [stops Sing-Box + Xray sidecar PIDs]
-    Daemon->>Kernel: Disarm kill-switch (if temporary) & delete vx0
+    Daemon->>SingBox: stop(session) [terminates & reaps sing-box + xray PIDs]
+    Daemon->>Kernel: Disarm kill-switch, revert resolvectl vx0, delete vx0
     Daemon-->>CLI: IpcResponse::Status(Disconnected)
 ```
 
@@ -114,7 +113,6 @@ sequenceDiagram
 
 ## 4. Teardown Safety & Crash Recovery
 
-To ensure the host network is never left broken or inaccessible:
-1. **Idempotent Cleanup**: On startup, `vortexd` scans for stale network devices (`tun0`, `vortex0`) and orphaned `nftables` tables (`table inet vortex`), safely flushing them.
-2. **Signal Trapping**: `tokio::signal::unix` handlers catch `SIGINT`, `SIGTERM`, and `SIGHUP`. The cleanup procedure runs before process termination.
-3. **Panic Hook**: Custom panic hooks ensure that route teardown and firewall disarmament execute even in unforeseen panic conditions.
+1. **Idempotent Startup Cleanup**: `vortexd` clears orphaned `table inet vortex` rules and stale TUN devices on startup and graceful shutdown.
+2. **Graceful Signals**: `SIGINT` and `SIGTERM` trigger coordinated `watch::channel` shutdown (`STOPPING=1`), tearing down active sessions and removing the socket cleanly; `SIGHUP` reloads `rules.toml` and reconnects the active session with updated routing.
+3. **Panic Safety**: Custom panic hooks in `vortexd` and `vortex` disarm temporary firewall rules and restore terminal state before unwinding.

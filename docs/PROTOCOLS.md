@@ -1,6 +1,6 @@
-# Vortex Protocol Specification & Backend Architecture
+# Vortex Protocol Specification & Dual-Core Architecture
 
-Vortex provides a unified interface across modern censorship-resistant and standard VPN protocols.
+Vortex focuses exclusively on modern proxy and anti-censorship protocols powered by **sing-box** and **Xray-core (v2ray)**.
 
 ---
 
@@ -8,39 +8,34 @@ Vortex provides a unified interface across modern censorship-resistant and stand
 
 | Protocol | Backend Driver | Transports & Features | Binary / Core Management | Traffic Accounting |
 |---|---|---|---|---|
-| **VLESS** | `ThroneBridgeBackend` (or `XrayBackend` TUN fallback) | TCP, Reality (`mldsa65`), XTLS-Vision, WS, HTTPUpgrade, gRPC, XHTTP, XDrive, PQ (`mlkem768x25519plus`), ECH, `fragment`, `dialerProxy` | `sing-box` (TUN master) + managed `xray` under `~/.local/share/vortex/xray` | Clash API (`:9090`), sysfs `vx0`, & Xray Stats API |
-| **VMess / Trojan / Shadowsocks** | `ThroneBridgeBackend` / `SingBoxBackend` | TCP, WS, HTTPUpgrade, gRPC, H2, AEAD / SIP002 / SIP008 / 2022 | `sing-box` + managed `xray` bridge | Clash API / sysfs / Xray Stats API |
-| **Custom Xray / sing-box JSON** | `ThroneBridgeBackend` (`CustomConfig`/`CustomOutbound`) or `SingBoxBackend` | Lossless preservation of full `outbounds`, `routing`, `fragment`, `dialerProxy`, `balancers`, `observatory`, `selector` | Bridged behind `sing-box` (`vortex-bridge-in` + `route_exclude_address`) or direct `SingBoxBackend` | Clash API / Xray Stats API |
-| **Hysteria 2** | `Hysteria2Backend` -> `SingBoxBackend` / `hysteria` | QUIC, Salamander Obfuscation, Port Hopping | `sing-box` (URIs/JSON) or native `hysteria` (YAML) | Clash API / sysfs |
-| **TUIC (v5)** | `SingBoxBackend` | QUIC, congestion control, ALPN | `sing-box` | Clash API / sysfs |
-| **WireGuard** | `WireGuardBackend` | Kernel WireGuard interface (`vxwg0`) + `resolvectl` DNS | `wg-quick` / `wg` | `wg show` / sysfs |
-| **AmneziaWG** | `AmneziaBackend` | Junk packets (`Jc`/`Jmin`/`Jmax`), Magic headers (`S1`/`S2`, `H1`-`H4`) | `awg-quick` / `awg` | `awg show` / sysfs |
-| **OpenVPN** | `OpenVpnBackend` | TCP, UDP, inline TLS-Auth/TLS-Crypt, User/Pass | Managed `openvpn` subprocess with credential stripping | sysfs `tun*` |
+| **VLESS** | `ThroneBridgeBackend` (or `XrayBackend` standalone TUN) | TCP, REALITY (`mldsa65`), XTLS-Vision, WS, HTTPUpgrade, gRPC, XHTTP, XDrive, PQ (`mlkem768x25519plus`), ECH, TLS `fragment`, `dialerProxy` | `sing-box` (TUN master) + managed `xray` (`~/.local/share/vortex/xray`) | Clash API (`:9090`) & sysfs `vx0` |
+| **VMess** | `SingBoxBackend` / `ThroneBridgeBackend` | TCP, WS, HTTPUpgrade, gRPC, H2, AEAD, TLS, TLS `fragment` | `sing-box` + optional `xray` bridge | Clash API / sysfs |
+| **Trojan** | `SingBoxBackend` / `ThroneBridgeBackend` | TCP, WS, HTTPUpgrade, gRPC, TLS, REALITY, TLS `fragment` | `sing-box` + optional `xray` bridge | Clash API / sysfs |
+| **Shadowsocks** | `SingBoxBackend` / `ThroneBridgeBackend` | AEAD, SIP002 (percent-encoded credentials), Shadowsocks 2022, UDP relay | `sing-box` + optional `xray` bridge | Clash API / sysfs |
+| **Hysteria 2** | `SingBoxBackend` | QUIC, Salamander obfuscation, port hopping (`mport`) | `sing-box` native | Clash API / sysfs |
+| **TUIC (v5)** | `SingBoxBackend` | QUIC, congestion control (`bbr`/`cubic`/`new_reno`), ALPN, UDP relay mode | `sing-box` native | Clash API / sysfs |
+| **AnyTLS** | `SingBoxBackend` | TLS padding & multiplexing | `sing-box` native | Clash API / sysfs |
+| **Custom Xray / sing-box JSON** | `ThroneBridgeBackend` / `SingBoxBackend` | Lossless preservation of `outbounds`, `routing`, `fragment`, `dialerProxy`, `balancers`, `observatory` | Bridged behind `sing-box` (`vortex-bridge-in` + `route_exclude_address`) or direct `sing-box` | Clash API / sysfs |
 
 ---
 
 ## 2. Share Link & Config Ingestion
 
-Vortex (`parser.rs`) parses multiple link and config formats into strongly-typed `Profile` entries tagged with `CoreEngine` and `ProfilePayloadKind` (`Standard`, `CustomOutbound`, `CustomConfig`):
+`vortex-core::parser` parses share links, raw JSON, Clash/Mihomo YAML, and subscription bundles into typed `Profile` entries tagged with `CoreEngine` (`Auto`, `SingBox`, `Xray`) and `ProfilePayloadKind` (`Standard`, `CustomOutbound`, `CustomConfig`):
 
-### VLESS (`vless://`)
-- **Format**: `vless://<uuid>@<host>:<port>?type=<transport>&security=<sec>&sni=<sni>&pbk=<public-key>&sid=<short-id>&fp=<fingerprint>&flow=<flow>&encryption=<pq-enc>#<tag>`
-- **Transports**: TCP, WebSocket, HTTPUpgrade, gRPC, H2, XHTTP (`path`, `host`, `mode`, `extra`), XDrive (`type=xdrive`).
-- **Post-Quantum & Reality**: Extracts `encryption=mlkem768x25519plus.*`, `pqv` (`mldsa65Verify`), `ech`, and `pbk`/`password`.
-
-### Custom JSON Outbounds & Full Configs (Throne / Xray / sing-box)
-- Lossless detection of full JSON documents (with `inbounds`, `routing`/`route`, `balancers`, `fragment`, `dialerProxy`, `observatory`) and partial outbound arrays/objects.
-
-### VMess (`vmess://`), Trojan (`trojan://`), Shadowsocks (`ss://`), Hysteria 2 (`hy2://`), TUIC (`tuic://`)
-- Full URI parsing including Salamander obfuscation (`obfs=salamander`), SIP002 & legacy base64 SS forms, and TUIC v5 fields.
-
-### WireGuard / AmneziaWG (`.conf`, `awg://`, `vpn://`) & OpenVPN (`.ovpn`)
-- Full INI `[Interface]`/`[Peer]` parsing with IPv6 sanitization and Amnezia obfuscation parameters.
-- `.ovpn` ingestion with external `<ca>`/`<cert>`/`<key>`/`<tls-auth>`/`<tls-crypt>` file inlining and auth detection.
+- **VLESS (`vless://`)**: Full REALITY (`pbk`, `sid`, `sni`, `fp`, `spx`, `pqv`), `flow=xtls-rprx-vision`, `type=xhttp|xdrive|ws|grpc|httpupgrade|h2|tcp`, post-quantum `encryption=mlkem768x25519plus.*`, `ech`, `fragment`, and IPv6 bracketed hosts.
+- **VMess (`vmess://`)**: Base64 JSON payloads (`add`, `port`, `id`, `aid`, `net`, `tls`, `sni`, `host`, `path`, `fp`, `alpn`).
+- **Trojan (`trojan://`)**: Password (including embedded colons), TLS/REALITY, WS/gRPC/HTTPUpgrade.
+- **Shadowsocks (`ss://`)**: SIP002 & legacy Base64 forms with percent-decoded userinfo and plugin options.
+- **Hysteria 2 (`hy2://`, `hysteria2://`)**: Password, `sni`, `obfs=salamander`, `obfs-password`, `insecure`, `mport` port-hopping ranges.
+- **TUIC (`tuic://`)**: UUID, password, `congestion_control`, `alpn`, `sni`, `udp_relay_mode`.
+- **AnyTLS (`anytls://`)**: Password, `sni`, `insecure`, `fp`, `alpn`.
+- **Clash / Mihomo YAML**: Zero-dependency parser for `proxies:` blocks (VLESS, VMess, Trojan, SS, Hysteria2, TUIC) including quoted numeric secrets.
+- **Raw Xray & sing-box JSON**: Full documents and outbound snippets preserved losslessly.
 
 ---
 
-## 3. Subscription Endpoints & Multi-Format Ingestion
+## 3. Subscriptions & QR Codes
 
-- Ingestion of HTTP/HTTPS subscriptions, Base64 link lists, JSON arrays, QR code images (`rqrr` / `zbarimg`), and local files.
-- Deduplication, tagging, auth preservation across refreshes, and multi-layer latency probing.
+- Remote HTTP/HTTPS subscription sync with `Subscription-Userinfo` quota tracking, duplicate-name indexing, and atomic refresh.
+- Optional `qr` feature in `vortex` supports terminal QR rendering (`vortex qr`) and client-side QR image decoding (`rqrr` / clipboard scan).

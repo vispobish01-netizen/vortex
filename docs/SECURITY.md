@@ -1,52 +1,52 @@
 # Vortex Security & Threat Model
 
-Vortex is designed to operate safely in adversarial environments characterized by deep packet inspection (DPI), active probing, and local network eavesdropping.
+Vortex is designed to operate safely in adversarial environments characterized by deep packet inspection (DPI), active probing, DNS poisoning, and hostile local networks.
 
 ---
 
 ## 1. Threat Model
 
-### Adversary Capabilities
 1. **Network Adversary (ISP / State Firewall)**:
-   - Deep packet inspection (DPI) looking for known VPN handshakes (WireGuard, OpenVPN, standard TLS).
-   - Active probing of detected endpoints.
-   - DNS hijacking, spoofing, and SNI filtering.
-   - IPv6 leakage exploitation when dual-stack tunnels are misconfigured.
-2. **Local Adversary (Public Wi-Fi / Malicious LAN)**:
-   - ARP spoofing, DHCP manipulation, gateway eavesdropping.
-3. **Local Machine Eavesdropper (Unprivileged User / Stalkerware)**:
-   - Reading stored configurations containing private keys and passwords.
-   - Sniffing IPC domain sockets or inspecting process arguments.
+   - DPI targeting TLS handshakes, SNI, and traffic fingerprinting.
+   - Active probing of proxy endpoints.
+   - UDP/53 DNS hijacking, spoofing, and IPv6 leaks.
+2. **Local Network Adversary (Public Wi-Fi / Untrusted LAN)**:
+   - Gateway eavesdropping, DHCP/DNS manipulation, clear-net fallback on tunnel drop.
+3. **Local Host Adversary (Other Local Users / Malicious Processes)**:
+   - Reading stored VPN profiles containing UUIDs, passwords, or private keys.
+   - Connecting to the daemon IPC socket or tricking the daemon into reading arbitrary local files.
 
 ---
 
 ## 2. Security Countermeasures
 
 ### 2.1 Encryption at Rest
-- Server credentials, private keys, and subscription details are stored encrypted using `age` (XChaCha20-Poly1305 + scrypt/Argon2id).
-- Passphrases can be derived interactively or securely cached via the OS Keyring (`secret-service` / `kwallet`).
-- Plaintext configs are never written to unencrypted temporary files on disk.
+- Profile payloads are encrypted on disk with `age::x25519` using a per-user X25519 identity key (`~/.config/vortex/.identity`, mode `0600`) created atomically under an exclusive file lock (`fs::File::lock_exclusive`).
+- Legacy `age::scrypt` profiles remain transparently readable for backward compatibility.
+- Profile IDs and subscription IDs are strictly validated against path traversal (`validate_safe_id`) before constructing file paths.
+- Runtime configs (`singbox.json`, `xray.json`) are written atomically with `0600` permissions inside `active_run_dir()` (`$XDG_RUNTIME_DIR/vortex` or `/run/vortex`) and deleted on teardown.
 
-### 2.2 In-Memory Secret Zeroization
-- Sensitive data structures, such as `Auth`, zeroize their contents on drop using the `zeroize` crate (`Zeroize` and `ZeroizeOnDrop`).
-- Private keys and passwords are wiped immediately after handshake initialization.
+### 2.2 In-Memory Secret Zeroization & Redaction
+- `Profile` implements `Drop` to zeroize `data` in memory via `zeroize::Zeroize`.
+- `DaemonStatus` IPC broadcasts, `vortex list --json`, and log output redact secrets via `Profile::redacted()` and UTF-8-safe `redact_link()`.
 
-### 2.3 Privilege Separation & Capability Bounding
-- The unprivileged client (`vortex`) interacts with `vortexd` strictly via a Unix domain socket (`$XDG_RUNTIME_DIR/vortex.sock` for user systemd service, or `/run/vortex/vortex.sock` when run system-wide).
-- Ephemeral runtime configs (`singbox.json`, `xray.json`, `ovpn.conf`, `ovpn.auth`) are written with strict `0600` permissions inside `active_run_dir()` (`$XDG_RUNTIME_DIR/vortex` or `/run/vortex`).
-- File capabilities (`vortex setup`) grant `cap_net_admin,cap_net_bind_service,cap_net_raw+ep` to managed `sing-box` and `xray` binaries so TUN creation and `SO_BINDTODEVICE` egress binding avoid running interactive UI sessions under `sudo`.
+### 2.3 Authenticated IPC & Privilege Separation
+- `vortexd` binds its Unix domain socket atomically inside a `UmaskGuard` (`0o177` for user mode, `0o117` for group-shared root mode) and refuses to unlink a live socket owned by another running daemon.
+- Every incoming IPC client connection is verified via `SO_PEERCRED`: only the daemon's own UID, `root`, or members of the `vortex` group (when running in system mode) are authorized.
+- `vortexd` uses `store::import_str` for `AddProfile` and **never reads arbitrary local filesystem paths** requested by IPC clients; CLI/TUI resolve local files and QR images client-side.
+- `vortex setup` grants minimal Linux capabilities (`cap_net_admin,cap_net_raw,cap_net_bind_service+ep`) directly to `sing-box` and `xray`, allowing passwordless TUN creation without running interactive TUI sessions as `root`.
 
-### 2.4 Strict Leak Protection (nftables Kill-Switch)
-- Atomic `table inet vortex` firewall table.
-- Default policy on `output`: `drop`.
-- Allowed paths:
-  1. Loopback interface (`oifname "lo" accept`).
-  2. Active tunnel interface (`oifname "vx0" accept`, `vxwg0`, `vxawg0`, or `tun*`).
-  3. DHCP traffic (`udp sport 68 udp dport 67 accept`).
-  4. Explicit IP and port of the active VPN remote server endpoint.
-  5. Optional RFC1918 LAN allow (`192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`) when LAN bypass is enabled.
-- Preference (`shield_enabled`) stored under `user_config_dir()` and state (`shield.json`) under `active_run_dir()`, with automatic disarming and idempotent rollback on crash recovery.
+### 2.4 Atomic `nftables` Kill-Switch (`table inet vortex`)
+- Firewall rules are loaded atomically from stdin via `nft -f -` (no temp files or command-line argument races).
+- Default `output` policy is `drop`, allowing only:
+  1. Loopback (`oifname "lo"`),
+  2. Active tunnel interface (`oifname "vx0"`),
+  3. DHCP client traffic (`udp sport 68 udp dport 67`),
+  4. Explicit IPv4 and/or IPv6 remote proxy endpoint address and port,
+  5. Optional RFC1918 LAN subnets (`192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`) when `bypass_lan` is enabled.
+- `input` chain blocks unsolicited external ingress while permitting `established,related`, loopback, tunnel traffic, and DHCP replies.
 
-### 2.5 Logging and Telemetry Rules
-- Secrets, private keys, UUIDs, passwords, and raw share links are **never logged**.
-- Any display or logging of profile endpoints uses `vortex_core::model::redact_link()` or `redact_secret()`.
+### 2.5 Anti-Leak Verification & Supply-Chain Integrity
+- `vortex leaks` audits exit IP vs ISP baseline, system DNS resolvers (RFC1918-accurate check), IPv6 routing isolation, and STUN/WebRTC reflexive addresses (verifying STUN magic cookie and transaction ID).
+- All `curl` invocations enforce `--proto =http,https --proto-redir =http,https` and bypass proxies for loopback addresses.
+- `vortex xray install` / `update` verifies `.dgst` SHA-256/SHA-512 checksums before extracting, and refuses to install unverified binaries.

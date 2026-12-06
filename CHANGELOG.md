@@ -5,76 +5,68 @@ All notable changes to `vortex` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-06
+
+### Added — Native Desktop GUI (`vortex-gui`), `btop`-Grade TUI & Universal Installer
+- **Native Desktop App (`vortex-gui`, C++17 & Qt Quick 6 — 582 KB)**:
+  - Six-page engineering dashboard (`Dashboard`, `Nodes`, `Flows`, `Routing`, `Subscriptions`, `Diagnostics`) wired live to `vortexd` over framed Unix domain socket IPC (`SubscribeEvents` streaming + auto-reconnect).
+  - Smooth anti-aliased Bezier throughput & RTT jitter charts (`TrafficChart.qml`), live Omarchy dark/light theme & Hyprland corner-radius tracking, and full English (`en`), Persian RTL (`fa`), and Danish (`da`) localization.
+  - 15 automated Qt Test checks covering real `QLocalServer` framed IPC roundtrips, i18n parity, theme sync, and offscreen QML keyboard interaction.
+- **Complete TUI Visual Redesign (`ratatui`)**:
+  - High-resolution **Braille Canvas** dual-series throughput & RTT jitter charts, proportional TCP/UDP split bars, visual quota & speed gauges, signal quality bars (`▂▄▆█`), and live `~/.local/state/omarchy/current/theme/colors.toml` theme discovery with automatic accent luminance contrast.
+- **Universal Self-Bootstrapping Installer (`install.sh`)**:
+  - Supports **Arch / Omarchy** (`pacman`), **Debian / Ubuntu** (`apt`), and **Fedora** (`dnf`), plus single-line `bash <(curl ...)` execution, automatic SHA256-verified `sing-box` & `Xray-core` bootstrap, `vortex setup` (`CAP_NET_ADMIN`), systemd user service enablement, and `--no-gui` / `--no-xray` / `--no-setup` / `--uninstall` flags.
+
+### Changed — Focused `sing-box` + `Xray-core` (v2ray) Platform
+- **Removed Legacy Non-V2Ray/Sing-Box Backends**: Dropped `wireguard`, `amnezia`, `openvpn`, standalone `hysteria`, and OpenVPN auth/credential vaults (`vortex auth`, `ManageAuth`, `Credentials`) to dramatically slim attack surface, dependencies, and binary weight.
+- **Slimmed Dependency Graph**:
+  - Dropped unused `keyring`, `flate2`, and duplicate `qrcode` crates; narrowed `tokio` to only required features.
+  - Gated QR code encoding/decoding (`qrcode`, `image`, `rqrr`) behind an optional `qr` feature on `vortex-core` (enabled for `vortex`, excluded from `vortexd`).
+- **Streamlined Architecture**: Standardized on `sing-box` (native TUN, DNS, routing, Hysteria2, TUIC, AnyTLS, Clash API) + `Xray-core` (VLESS Reality/Vision/XHTTP/XDrive/PQ/TLS Fragment/raw JSON bridge & standalone TUN fallback).
+
+### Security
+- **Cryptographic Storage Hardening**:
+  - Migrated profile encryption at rest to `age::x25519` identity keys (`0600`, atomic write, `fs::File::lock_exclusive`) with transparent backward-compatible decryption of legacy `age::scrypt` profiles and automatic `ZeroizeOnDrop` on `Profile`.
+  - Fixed UTF-8 panics in `redact_link` and `parse_hex_color`; added path traversal protection (`validate_safe_id`) across storage and subscriptions.
+  - Redacted all secrets from `vortex list --json`, `DaemonStatus` IPC broadcasts, and logs.
+- **Daemon (`vortexd`) Hardening**:
+  - Atomic Unix socket creation with `UmaskGuard` (`0o177`/`0o117`) and live-socket hijack refusal before unlink.
+  - Enforced `SO_PEERCRED` peer authorization (same UID, root, or `vortex` group membership).
+  - Refused daemon-side local filesystem reads on `AddProfile` (`store::import_str` only; CLI/TUI resolve local files & QR images client-side).
+  - Replaced `exit(0)` and `waitpid(-1)` with clean `watch::channel` graceful shutdown and `Type=notify` `sd_notify` readiness signaling.
+- **Kill-Switch (`nftables`) & Installer Hardening**:
+  - Fixed `nftables` `table inet vortex` IPv4/IPv6 endpoint allowlisting, added `input` chain protection, and applied rules atomically via stdin (`nft -f -`).
+  - Hardened `install.sh` to refuse running as `root`, removed world-readable `/etc/vortex/profiles`, and removed duplicate `~/.local/bin` installs.
+- **Leak & DNS Safety**:
+  - Fixed RFC1918 private-LAN resolver matching (`172.16.0.0/12`), validated STUN transaction IDs & magic cookie, enforced `curl --proto =http,https` and `--noproxy` on local API/bootstrap calls, and bound `vortex exec` cleanup on `SIGINT`/`SIGTERM`.
+
+### Fixed
+- **Sing-Box 1.14 & Xray Config Generation**:
+  - Fixed sing-box 1.14 DNS schema (preserving DoH paths/ports, omitting unused/dead servers, properly wiring `direct_domestic` & `fake_dns`), Clash YAML TUIC/quoted secret parsing, IPv6 bracket handling, Hysteria2 port ranges, and SIP002 percent-encoded passwords.
+  - Fixed Xray `freedom` dialerProxy for TLS fragmentation and routing fallback tag (`direct`).
+- **TUI & Keymap**:
+  - Added RAII `TerminalGuard`, `SIGWINCH` wakeup handling, buffered crossterm event draining, and auto-reconnecting daemon event stream with exponential backoff (no double-counted traffic or false kernel-drop alerts).
+  - Moved blocking IPC, clipboard, and core operations off the UI thread with bounded workers; fixed cursor jump on background probes, `SortMode::Name` sorting, confirmation modals for subscription & rule deletion, `Ctrl+W` delete-word, Unicode display-width truncation/alignment (`unicode-width`), pixel-exact mouse hit-testing, modal clipping (`QuitWhileConnected`, Command Palette, Telemetry card), and `:core` command palette support.
+- **CLI**:
+  - Fixed `vortex status` country-flag false positives via word-boundary matching, read-only default `vortex shield` status when invoked without arguments, `VORTEX_DIRECT=1` loop prevention on `reexec_sudo`, Bash profile completion, and non-zero exit codes on leak/preflight failures.
+
 ## [0.3.1] - 2026-11-19
 
 ### Added
-- **Anti-Censorship & Anti-Poisoning Split-Horizon DNS**:
-  - Overhauled sing-box DNS engine: domestic queries (`.ir`, `.cn`, `local`, `lan`) route through `local-dns` over `direct`, completely shielding domestic services from DNS poisoning.
-  - Remote queries route over encrypted DoH (`1.1.1.1`, `8.8.8.8`) through proxy tunnel with `local-dns` bootstrap, preventing UDP 53 poisoning.
-  - Integrated `systemd-resolved` route revert (`resolvectl revert vx0`) and cache flush on tunnel teardown.
-- **TLS ClientHello Fragmentation (Anti-DPI)**:
-  - Added Xray-core `sockopt.fragment` generation (`packets`, `length`, `interval`) for VLESS, VMess, and Trojan to bypass DPI SNI throttling and filtering.
-  - Profile link support (`fragment=100-200,10-20,tlshello` or `fragment=1`), stored metadata, and global CLI presets (`vortex route preset fragment on/off`).
-- **Clash & Mihomo YAML Subscription Ingestion**:
-  - Zero-dependency parser for Clash and Mihomo YAML proxy definitions supporting VLESS (Reality, WS, gRPC), VMess, Trojan, Shadowsocks, Hysteria 2, TUIC, and WireGuard.
-  - Integrated into `parse_any` for local `.yaml`/`.yml` files, raw text, and base64 subscription feeds.
-- **High-Performance Parallel Probing Engine**:
-  - Replaced sequential node probing in `vortexd` with `tokio::task::JoinSet`, dropping probe latency for 10+ nodes from ~22s down to <1.5s.
-  - Wired `vortex ping` and `vortex best` to display genuine end-to-end multi-layer HTTP delay.
-- **Route Preset CLI Controls**:
-  - Added `vortex route preset <lan|ads|domestic|fragment|proxy_all> <on|off>` for direct toggling without manual TOML editing.
+- Split-horizon DNS, TLS ClientHello fragmentation, Clash/Mihomo YAML parser, parallel probing (`JoinSet`), and `vortex route preset` CLI controls.
 
 ### Fixed
-- **Privilege & File Ownership Safety**:
-  - Fixed permission lockout when alternating between `sudo vortex` and user daemon: implemented `fix_file_ownership` inspecting `SUDO_UID`/`SUDO_GID` on all config and state writes (`.key`, `last`, `mode`, `rules.toml`).
-  - Added real user runtime socket detection for `sudo vortex` (`/run/user/<SUDO_UID>/vortex.sock`).
-- **Sing-Box 1.14 Schema Compliance**:
-  - Removed deprecated `gso` option from tun inbound.
-  - Guarded `geoip-ir` / `geoip-cn` rule-set references in DNS rules when direct domestic mode is toggled.
-- **Subscription Node Disambiguation**:
-  - Subscriptions with identical node names auto-index (`node 2`, `node 3`), and CLI `vortex connect` presents an exact disambiguation table instead of arbitrarily picking the first match.
-- **TUI Signal Safety**:
-  - Replaced unsafe C signal handler with atomic shutdown flag preventing terminal lockups on Ctrl+C.
+- `SUDO_UID`/`SUDO_GID` file ownership restoration, sing-box 1.14 `gso` removal, duplicate node disambiguation, and atomic signal handling.
 
 ## [0.3.0] - 2026-10-08
 
 ### Added
-- **First-Class Xray-Core Backend**:
-  - `XrayBackend` implementation supporting system TUN inbound (`vx0`), gRPC stats query over internal local IPC, supervised child process lifecycle, and auto-restart with backoff.
-  - Automatic detection of system `xray` binary (e.g. from Arch Linux package) or self-managed binaries in `~/.local/share/vortex/xray/current/`.
-- **Dynamic Xray Lifecycle Management (`vortex xray`)**:
-  - `vortex xray install`: Dynamically discovers the newest release from GitHub releases API (including pre-release tags, e.g. `v26.9.30`), verifies SHA256/SHA512 checksums from `.dgst` file, and installs atomically with a `current` symlink. Downloads run unprivileged (never as root).
-  - `vortex xray update`: Checks and upgrades to newer releases, and updates `geoip.dat` and `geosite.dat`.
-  - `vortex xray version`: Displays the detected or active Xray version, managed/system status, and executable path.
-  - `vortex xray doctor`: Runs comprehensive diagnostics verifying binary integrity, execution permissions, Linux kernel TUN module (`/dev/net/tun`), and network connectivity.
-  - `vortex xray rollback`: Instantly switches back to the previously installed version without downtime.
-  - `vortex xray test <config.json>`: Syntax-checks raw Xray configuration files via `xray run -test -config`.
-- **Advanced Protocol & Transport Ingestion**:
-  - Full link parsing and Xray JSON generation for VLESS, VMess, Trojan, Shadowsocks, and Hysteria 2.
-  - Support for VLESS `xtls-rprx-vision` flow and REALITY transport (`publicKey`, `shortId`, `serverName`, `fingerprint`, `spiderX`).
-  - Support for XHTTP, WebSocket, gRPC, TCP, and TLS with Encrypted Client Hello (ECH) and certificate pinning.
-  - Support for post-quantum key exchange (`mlkem768x25519plus`).
-  - Raw Xray JSON import and validation.
-- **Routing & Leak Protection**:
-  - Remote proxy server IP exclusion from tunnel routes to prevent routing loops.
-  - Atomic nftables kill-switch shield integration (`vortex_shield`).
-  - DoH and tunnel-directed DNS protection preventing DNS/IPv6 leakage.
-  - Multi-layer active probing and latency measurement through isolated ephemeral Xray instances.
-- **TUI & CLI Integration**:
-  - Protocol badge, Xray version, and live throughput indicators in TUI cockpit and status headers.
-  - Full headless CLI support for all Xray operations.
-- **Comprehensive Test Suite**:
-  - Unit tests for link parsing, malformed inputs, URL encodings, snapshot testing of Xray config generation, and `.dgst` checksum verification.
-  - Integration tests with mock GitHub release server and mock Xray binary execution.
+- First-class Xray-core backend, dynamic `vortex xray install/update/version/doctor/rollback/test` lifecycle manager, VLESS REALITY/Vision/XHTTP/PQ/ECH support, and integration test suite.
 
 ## [0.2.0] - 2026-10-01
 
 ### Added
-- Multi-protocol support (sing-box, WireGuard, AmneziaWG, OpenVPN).
-- Tactical Ratatui TUI cockpit with packet traffic sniffer and live flows.
-- Ambient desktop integration (Waybar module, Hyprland hotkeys, Rofi/Fuzzel node picker).
-- Age-encrypted profile storage with 0600 permissions.
-- Atomic nftables kill-switch and active failover probing.
+- Tactical Ratatui TUI cockpit, Waybar/Hyprland desktop integration, age-encrypted storage, nftables kill-switch, and active failover probing.
 
 ## [0.1.0] - 2026-09-28
 

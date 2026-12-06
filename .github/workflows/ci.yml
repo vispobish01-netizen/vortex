@@ -86,5 +86,27 @@ jobs:
       - uses: taiki-e/install-action@cargo-audit
       - name: Run cargo audit
         # RUSTSEC-2026-0387 (crypto-bigint 0.5.5) is transitive via age -> p256;
-        # vortex-core only uses age::scrypt passphrase encryption.
+        # vortex-core uses age::x25519 identity encryption and legacy age::scrypt decryption, not p256.
         run: cargo audit --ignore RUSTSEC-2026-0387
+
+  gui-test:
+    name: Native Desktop GUI (Qt 6 / CTest)
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install git for checkout
+        run: pacman -Syu --noconfirm --needed git
+      - uses: actions/checkout@v4
+      - name: Install Qt 6 and build dependencies
+        run: pacman -S --noconfirm --needed base-devel cmake dbus qt6-base qt6-declarative qt6-svg ttf-dejavu
+      - name: Configure non-root test user and UTF-8 locale
+        run: |
+          useradd -m tester
+          chown -R tester .
+          sed -i 's/^#en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
+          locale-gen
+      - name: Build and run Qt 6 / IPC / QML test suite
+        run: su tester -c 'LANG=en_US.UTF-8 dbus-run-session -- ./gui/bin/test -V'

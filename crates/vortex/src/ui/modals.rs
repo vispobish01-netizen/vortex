@@ -6,41 +6,57 @@ use vortex_core::recon::ReconReport;
 use vortex_core::store::{self, Profile};
 
 pub(crate) fn popup(f: &mut Frame, area: Rect, title: &str, hint: &str, input: &str) {
-    let w = area.width.min(78);
-    let h = 5.min(area.height);
+    let p = pal();
+    let w = area.width.min(82);
+    let h = 6.min(area.height);
     let r = Rect {
-        x: area.x + (area.width - w) / 2,
+        x: area.x + (area.width.saturating_sub(w)) / 2,
         y: area.y + area.height.saturating_sub(h) / 2,
         width: w,
         height: h,
     };
     f.render_widget(Clear, r);
-    let blk = block(title, true);
-    let inner = blk.inner(r);
+    let blk = modal_block(title, p.accent);
+    let inner = blk.inner(r).inner(Margin::new(1, 0));
     f.render_widget(blk, r);
-    let max = (inner.width as usize).saturating_sub(26);
-    let n = input.chars().count();
-    let shown: String = input.chars().skip(n.saturating_sub(max)).collect();
+
+    let max = (inner.width as usize).saturating_sub(6).max(4);
+    let chars: Vec<char> = input.chars().collect();
+    let shown: String = chars.iter().skip(chars.len().saturating_sub(max)).collect();
     let lines = vec![
-        Line::from(vec![
-            Span::styled(" ⌁ VECTOR PROTOCOL: ", Style::new().fg(CYAN).bold()),
-            Span::styled(hint, Style::new().fg(FG_DIM)),
-        ]),
+        Line::from(Span::styled(
+            trunc(hint, inner.width as usize).into_owned(),
+            Style::new().fg(p.fg_dim),
+        )),
         Line::from(""),
         Line::from(vec![
-            Span::styled(" root@vortex:payload# ", Style::new().fg(GREEN).bold()),
-            Span::styled(shown, Style::new().fg(FG).bold()),
-            Span::styled("█", Style::new().fg(CYAN)),
+            Span::styled(" › ", Style::new().fg(p.accent).bold()),
+            Span::styled(shown, Style::new().fg(p.fg_bright).bold()),
+            Span::styled("█", Style::new().fg(p.accent)),
+        ]),
+        Line::from(vec![
+            Span::styled("Enter", Style::new().fg(p.fg_dim).bold()),
+            Span::styled(" submit  ·  ", Style::new().fg(p.dim)),
+            Span::styled("Ctrl+W", Style::new().fg(p.fg_dim).bold()),
+            Span::styled(" del word  ·  ", Style::new().fg(p.dim)),
+            Span::styled("Esc", Style::new().fg(p.fg_dim).bold()),
+            Span::styled(" cancel", Style::new().fg(p.dim)),
         ]),
     ];
     f.render_widget(Paragraph::new(lines), inner);
 }
 
 pub(crate) fn confirm_popup(f: &mut Frame, area: Rect, app: &App, kind: ConfirmKind) {
+    let p = pal();
     let w = 64.min(area.width);
-    let h = 8.min(area.height);
+    let h = match kind {
+        ConfirmKind::QuitWhileConnected => 10.min(area.height),
+        ConfirmKind::DeleteNode | ConfirmKind::DeleteSub | ConfirmKind::DeleteRule => {
+            8.min(area.height)
+        }
+    };
     let r = Rect {
-        x: area.x + (area.width - w) / 2,
+        x: area.x + (area.width.saturating_sub(w)) / 2,
         y: area.y + area.height.saturating_sub(h) / 2,
         width: w,
         height: h,
@@ -49,39 +65,92 @@ pub(crate) fn confirm_popup(f: &mut Frame, area: Rect, app: &App, kind: ConfirmK
 
     match kind {
         ConfirmKind::DeleteNode => {
-            let Some(p) = app.cur() else { return };
-            let blk = Block::bordered()
-                .border_type(BorderType::Plain)
-                .border_style(Style::new().fg(RED))
-                .title(Line::from(vec![
-                    Span::styled(" ◈ [ ", Style::new().fg(RED)),
-                    Span::styled(
-                        "0xDEL // TARGET PURGE CONFIRMATION",
-                        Style::new().fg(RED).bold(),
-                    ),
-                    Span::styled(" ] ", Style::new().fg(RED)),
-                ]));
+            let Some(prof) = app.cur() else { return };
+            let blk = modal_block("Delete Profile", p.red);
             let inner = blk.inner(r).inner(Margin::new(2, 1));
             f.render_widget(blk, r);
             let lines = vec![
+                Line::from(Span::styled(
+                    "Permanently delete this profile?",
+                    Style::new().fg(p.fg_bright).bold(),
+                )),
                 Line::from(vec![
-                    Span::styled("[!] CRITICAL: ", Style::new().fg(RED).bold()),
-                    Span::styled("PERMANENT NODE VECTOR PURGE", Style::new().fg(FG).bold()),
-                ]),
-                Line::from(vec![
-                    Span::styled("TARGET: ", Style::new().fg(FG_DIM)),
+                    Span::styled("Profile: ", Style::new().fg(p.fg_dim)),
                     Span::styled(
-                        trunc(&p.name, (inner.width as usize).saturating_sub(10)),
-                        Style::new().fg(YELLOW).bold(),
+                        trunc(&prof.name, (inner.width as usize).saturating_sub(10)).into_owned(),
+                        Style::new().fg(p.yellow).bold(),
                     ),
                 ]),
                 Line::from(""),
                 Line::from(vec![
-                    Span::styled("PRESS [", Style::new().fg(FG_DIM)),
-                    Span::styled("Y", Style::new().fg(GREEN).bold()),
-                    Span::styled("] TO CONFIRM PURGE  ·  [", Style::new().fg(FG_DIM)),
-                    Span::styled("ESC / N", Style::new().fg(RED).bold()),
-                    Span::styled("] TO ABORT", Style::new().fg(FG_DIM)),
+                    Span::styled(" y ", Style::new().fg(p.accent_fg).bg(p.red).bold()),
+                    Span::styled(" Delete   ", Style::new().fg(p.fg)),
+                    Span::styled(" n / Esc ", Style::new().fg(p.fg).bg(p.surface).bold()),
+                    Span::styled(" Cancel", Style::new().fg(p.fg_dim)),
+                ]),
+            ];
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+        ConfirmKind::DeleteSub => {
+            let sub_name = app
+                .subs_list
+                .selected()
+                .and_then(|i| app.subs.get(i))
+                .map(|s| s.name.as_str())
+                .unwrap_or("Subscription");
+            let blk = modal_block("Delete Subscription", p.red);
+            let inner = blk.inner(r).inner(Margin::new(2, 1));
+            f.render_widget(blk, r);
+            let lines = vec![
+                Line::from(Span::styled(
+                    "Remove subscription and all its synced nodes?",
+                    Style::new().fg(p.fg_bright).bold(),
+                )),
+                Line::from(vec![
+                    Span::styled("Source: ", Style::new().fg(p.fg_dim)),
+                    Span::styled(
+                        trunc(sub_name, (inner.width as usize).saturating_sub(10)).into_owned(),
+                        Style::new().fg(p.yellow).bold(),
+                    ),
+                ]),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled(" y ", Style::new().fg(p.accent_fg).bg(p.red).bold()),
+                    Span::styled(" Delete   ", Style::new().fg(p.fg)),
+                    Span::styled(" n / Esc ", Style::new().fg(p.fg).bg(p.surface).bold()),
+                    Span::styled(" Cancel", Style::new().fg(p.fg_dim)),
+                ]),
+            ];
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+        ConfirmKind::DeleteRule => {
+            let rule_id = app
+                .rules_list
+                .selected()
+                .and_then(|i| app.rules_cfg.custom_rules.get(i))
+                .map(|r| r.id.as_str())
+                .unwrap_or("Rule");
+            let blk = modal_block("Remove Routing Rule", p.red);
+            let inner = blk.inner(r).inner(Margin::new(2, 1));
+            f.render_widget(blk, r);
+            let lines = vec![
+                Line::from(Span::styled(
+                    "Remove this custom routing rule?",
+                    Style::new().fg(p.fg_bright).bold(),
+                )),
+                Line::from(vec![
+                    Span::styled("Rule: ", Style::new().fg(p.fg_dim)),
+                    Span::styled(
+                        trunc(rule_id, (inner.width as usize).saturating_sub(8)).into_owned(),
+                        Style::new().fg(p.yellow).bold(),
+                    ),
+                ]),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled(" y ", Style::new().fg(p.accent_fg).bg(p.red).bold()),
+                    Span::styled(" Remove   ", Style::new().fg(p.fg)),
+                    Span::styled(" n / Esc ", Style::new().fg(p.fg).bg(p.surface).bold()),
+                    Span::styled(" Cancel", Style::new().fg(p.fg_dim)),
                 ]),
             ];
             f.render_widget(Paragraph::new(lines), inner);
@@ -91,47 +160,37 @@ pub(crate) fn confirm_popup(f: &mut Frame, area: Rect, app: &App, kind: ConfirmK
                 .session
                 .as_ref()
                 .map(|s| s.name.as_str())
-                .unwrap_or("ACTIVE TUNNEL");
-            let blk = Block::bordered()
-                .border_type(BorderType::Plain)
-                .border_style(Style::new().fg(YELLOW))
-                .title(Line::from(vec![
-                    Span::styled(" ◈ [ ", Style::new().fg(YELLOW)),
-                    Span::styled(
-                        "0xQUIT // TUNNEL RUNNING CONFIRMATION",
-                        Style::new().fg(YELLOW).bold(),
-                    ),
-                    Span::styled(" ] ", Style::new().fg(YELLOW)),
-                ]));
+                .unwrap_or("Active Tunnel");
+            let blk = modal_block("Active Tunnel Running", p.yellow);
             let inner = blk.inner(r).inner(Margin::new(2, 1));
             f.render_widget(blk, r);
             let lines = vec![
                 Line::from(vec![
-                    Span::styled("[!] ACTIVE LINK: ", Style::new().fg(YELLOW).bold()),
+                    Span::styled("Connected to ", Style::new().fg(p.fg_dim)),
                     Span::styled(
-                        trunc(s_name, (inner.width as usize).saturating_sub(18)),
-                        Style::new().fg(FG).bold(),
+                        trunc(s_name, (inner.width as usize).saturating_sub(14)).into_owned(),
+                        Style::new().fg(p.fg_bright).bold(),
                     ),
                 ]),
                 Line::from(Span::styled(
-                    "Choose termination policy before console detach:",
-                    Style::new().fg(FG_DIM),
+                    "Choose what to do when closing Vortex:",
+                    Style::new().fg(p.fg_dim),
                 )),
                 Line::from(""),
                 Line::from(vec![
-                    Span::styled("  [", Style::new().fg(FG_DIM)),
-                    Span::styled("Y", Style::new().fg(GREEN).bold()),
-                    Span::styled("] DISCONNECT TUNNEL & QUIT", Style::new().fg(FG)),
+                    Span::styled(" y ", Style::new().fg(p.accent_fg).bg(p.green).bold()),
+                    Span::styled(" Disconnect tunnel & quit", Style::new().fg(p.fg_bright)),
                 ]),
                 Line::from(vec![
-                    Span::styled("  [", Style::new().fg(FG_DIM)),
-                    Span::styled("B", Style::new().fg(PURPLE).bold()),
-                    Span::styled("] QUIT & KEEP RUNNING IN BACKGROUND", Style::new().fg(FG)),
+                    Span::styled(" b ", Style::new().fg(p.accent_fg).bg(p.purple).bold()),
+                    Span::styled(
+                        " Quit & keep running in background",
+                        Style::new().fg(p.fg_bright),
+                    ),
                 ]),
                 Line::from(vec![
-                    Span::styled("  [", Style::new().fg(FG_DIM)),
-                    Span::styled("N / ESC", Style::new().fg(RED).bold()),
-                    Span::styled("] CANCEL & RETURN TO VORTEX", Style::new().fg(FG_DIM)),
+                    Span::styled(" n / Esc ", Style::new().fg(p.fg).bg(p.surface).bold()),
+                    Span::styled(" Cancel & stay in Vortex", Style::new().fg(p.fg_dim)),
                 ]),
             ];
             f.render_widget(Paragraph::new(lines), inner);
@@ -158,10 +217,11 @@ pub(crate) fn time_ago(ts: Option<u64>) -> String {
 pub(crate) fn qr_popup(
     f: &mut Frame,
     area: Rect,
-    p: &Profile,
+    prof: &Profile,
     qr: &Result<String, String>,
     exported: Option<&str>,
 ) {
+    let p = pal();
     let w = (area.width.saturating_sub(2)).min(94);
     let h = (area.height.saturating_sub(2)).min(32);
     let r = Rect {
@@ -171,7 +231,7 @@ pub(crate) fn qr_popup(
         height: h,
     };
     f.render_widget(Clear, r);
-    let blk = block("0xQR // CONFIGURATION & QR EXPORT MATRIX", true);
+    let blk = modal_block("Share & QR Export", p.accent);
     let inner = blk.inner(r);
     f.render_widget(blk, r);
 
@@ -186,14 +246,7 @@ pub(crate) fn qr_popup(
         Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).split(inner)
     };
 
-    let qr_blk = Block::bordered()
-        .border_type(BorderType::Plain)
-        .border_style(Style::new().fg(BORDER))
-        .title(Line::from(vec![
-            Span::styled(" ◈ [ ", Style::new().fg(BORDER)),
-            Span::styled("TERMINAL QR CODE", Style::new().fg(CYAN).bold()),
-            Span::styled(" ] ", Style::new().fg(BORDER)),
-        ]));
+    let qr_blk = panel("QR Code", "Scan on mobile", false);
     let qr_inner = qr_blk.inner(chunks[0]);
     f.render_widget(qr_blk, chunks[0]);
 
@@ -201,7 +254,7 @@ pub(crate) fn qr_popup(
         Ok(code) => {
             let lines: Vec<Line> = code
                 .lines()
-                .map(|l| Line::from(Span::styled(l, Style::new().fg(FG).bold())))
+                .map(|l| Line::from(Span::styled(l, Style::new().fg(p.fg_bright).bold())))
                 .collect();
             f.render_widget(Paragraph::new(lines), qr_inner);
         }
@@ -209,101 +262,79 @@ pub(crate) fn qr_popup(
             let warn = vec![
                 Line::from(""),
                 Line::from(Span::styled(
-                    "[!] QR CODE PAYLOAD LIMIT EXCEEDED",
-                    Style::new().fg(YELLOW).bold(),
+                    "Payload exceeds QR size limit",
+                    Style::new().fg(p.yellow).bold(),
                 )),
                 Line::from(""),
-                Line::from(Span::styled(e.clone(), Style::new().fg(FG_DIM))),
+                Line::from(Span::styled(e.clone(), Style::new().fg(p.fg_dim))),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "Use [C] to copy raw config to clipboard,",
-                    Style::new().fg(FG),
-                )),
-                Line::from(Span::styled(
-                    "or [S] to export directly to disk.",
-                    Style::new().fg(FG),
+                    "Press [c] to copy raw config or [s] to export to disk.",
+                    Style::new().fg(p.fg),
                 )),
             ];
             f.render_widget(Paragraph::new(warn), qr_inner);
         }
     }
 
-    let det_blk = Block::bordered()
-        .border_type(BorderType::Plain)
-        .border_style(Style::new().fg(BORDER))
-        .title(Line::from(vec![
-            Span::styled(" ◈ [ ", Style::new().fg(BORDER)),
-            Span::styled("NODE TELEMETRY & CREDENTIALS", Style::new().fg(CYAN).bold()),
-            Span::styled(" ] ", Style::new().fg(BORDER)),
-        ]));
+    let det_blk = panel("Profile Details", prof.kind.tag(), false);
     let det_inner = det_blk.inner(chunks[1]);
     f.render_widget(det_blk, chunks[1]);
 
+    let max_v = (det_inner.width as usize).saturating_sub(14).max(8);
     let mut lines = vec![
-        Line::from(vec![
-            Span::styled(" IDENTIFIER : ", Style::new().fg(CYAN).bold()),
-            Span::styled(
-                trunc(&p.name, (det_inner.width as usize).saturating_sub(15)),
-                Style::new().fg(FG).bold(),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(" PROTOCOL   : ", Style::new().fg(CYAN).bold()),
-            Span::styled(
-                format!("{} ", p.kind.tag()),
-                Style::new().fg(kind_color(p.kind)).bold(),
-            ),
-            Span::styled(format!("({})", p.id), Style::new().fg(FG_DIM)),
-        ]),
-        Line::from(vec![
-            Span::styled(" ENDPOINT   : ", Style::new().fg(CYAN).bold()),
-            Span::styled(&p.server, Style::new().fg(FG).bold()),
-        ]),
+        kv_row(
+            "Name",
+            trunc(&prof.name, max_v).into_owned(),
+            p.fg_bright,
+            10,
+        ),
+        kv_row(
+            "Protocol",
+            format!("{} ({})", prof.kind.tag(), prof.id),
+            kind_color(prof.kind),
+            10,
+        ),
+        kv_row(
+            "Endpoint",
+            trunc(&prof.server, max_v).into_owned(),
+            p.fg,
+            10,
+        ),
     ];
 
-    for (k, v) in store::details(p) {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!(" {:<11}: ", k.to_uppercase()),
-                Style::new().fg(FG_DIM),
-            ),
-            Span::styled(v, Style::new().fg(FG)),
-        ]));
+    for (k, v) in store::details(prof) {
+        lines.push(kv_row(k, trunc(&v, max_v).into_owned(), p.fg, 10));
     }
 
     lines.push(Line::from(""));
-    let exp_status = if let Some(path) = exported {
-        Line::from(vec![
-            Span::styled(" EXPORT FILE: ", Style::new().fg(GREEN).bold()),
-            Span::styled(
-                trunc(path, (det_inner.width as usize).saturating_sub(15)),
-                Style::new().fg(GREEN),
-            ),
-        ])
+    if let Some(path) = exported {
+        lines.push(kv_row(
+            "Exported",
+            trunc(path, max_v).into_owned(),
+            p.green,
+            10,
+        ));
     } else {
-        Line::from(vec![
-            Span::styled(" EXPORT FILE: ", Style::new().fg(BORDER)),
-            Span::styled("NOT SAVED TO DISK", Style::new().fg(FG_DIM)),
-        ])
-    };
-    lines.push(exp_status);
+        lines.push(kv_row("Exported", "Not saved to disk", p.fg_dim, 10));
+    }
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        " ── ACTION CONTROLS ─────────────────",
-        Style::new().fg(BORDER),
+        hrule(det_inner.width as usize),
+        Style::new().fg(p.border),
     )));
     lines.push(Line::from(vec![
-        Span::styled(" [C] ", Style::new().fg(CYAN).bold()),
-        Span::styled("COPY FULL PAYLOAD TO CLIPBOARD", Style::new().fg(FG)),
+        Span::styled(" c ", Style::new().fg(p.accent).bg(p.surface).bold()),
+        Span::styled(" Copy to clipboard", Style::new().fg(p.fg)),
     ]));
     lines.push(Line::from(vec![
-        Span::styled(" [S] ", Style::new().fg(GREEN).bold()),
-        Span::styled("EXPORT CONFIG FILE (~/vortex-*.conf)", Style::new().fg(FG)),
+        Span::styled(" s ", Style::new().fg(p.green).bg(p.surface).bold()),
+        Span::styled(" Export file (~/vortex-*.conf)", Style::new().fg(p.fg)),
     ]));
     lines.push(Line::from(vec![
-        Span::styled(" [ESC] ", Style::new().fg(RED).bold()),
-        Span::styled("DISMISS MATRIX", Style::new().fg(FG_DIM)),
+        Span::styled(" Esc ", Style::new().fg(p.fg_dim).bg(p.surface).bold()),
+        Span::styled(" Close", Style::new().fg(p.fg_dim)),
     ]));
 
     f.render_widget(Paragraph::new(lines), det_inner);
@@ -315,8 +346,9 @@ pub(crate) fn subs_popup(
     list: &mut ListState,
     subs: &[store::Subscription],
 ) {
-    let w = (area.width.saturating_sub(4)).min(88);
-    let h = (area.height.saturating_sub(4)).min(20);
+    let p = pal();
+    let w = (area.width.saturating_sub(4)).min(92);
+    let h = (area.height.saturating_sub(4)).min(22);
     let r = Rect {
         x: area.x + (area.width.saturating_sub(w)) / 2,
         y: area.y + (area.height.saturating_sub(h)) / 2,
@@ -324,27 +356,27 @@ pub(crate) fn subs_popup(
         height: h,
     };
     f.render_widget(Clear, r);
-    let blk = block("0xSUB // SUBSCRIPTION REGISTRY & SYNC MANAGER", true);
-    let inner = blk.inner(r);
+    let blk = modal_block("Subscriptions", p.accent);
+    let inner = blk.inner(r).inner(Margin::new(1, 0));
     f.render_widget(blk, r);
 
     let rows = Layout::vertical([
-        Constraint::Length(2), // Table header
-        Constraint::Min(3),    // List of subs
-        Constraint::Length(2), // Bottom hints
+        Constraint::Length(2),
+        Constraint::Min(3),
+        Constraint::Length(2),
     ])
     .split(inner);
 
     let header_line = Line::from(vec![
-        Span::styled("  #  ", Style::new().fg(CYAN).bold()),
-        Span::styled("ALIAS / NAME            ", Style::new().fg(CYAN).bold()),
-        Span::styled("NODES   ", Style::new().fg(CYAN).bold()),
-        Span::styled("LAST SYNC     ", Style::new().fg(CYAN).bold()),
-        Span::styled("ENDPOINT URL", Style::new().fg(CYAN).bold()),
+        Span::styled("  #  ", Style::new().fg(p.fg_dim).bold()),
+        Span::styled("NAME                    ", Style::new().fg(p.fg_dim).bold()),
+        Span::styled("NODES   ", Style::new().fg(p.fg_dim).bold()),
+        Span::styled("UPDATED      ", Style::new().fg(p.fg_dim).bold()),
+        Span::styled("QUOTA / STATUS", Style::new().fg(p.fg_dim).bold()),
     ]);
     let sep = Line::from(Span::styled(
-        " ─────────────────────────────────────────────────────────────────────────────",
-        Style::new().fg(BORDER),
+        hrule(inner.width as usize),
+        Style::new().fg(p.border),
     ));
     f.render_widget(Paragraph::new(vec![header_line, sep]), rows[0]);
 
@@ -352,67 +384,83 @@ pub(crate) fn subs_popup(
         let empty_msg = vec![
             Line::from(""),
             Line::from(Span::styled(
-                "  [!] NO REMOTE SUBSCRIPTIONS REGISTERED",
-                Style::new().fg(YELLOW).bold(),
+                "No subscriptions configured",
+                Style::new().fg(p.fg_bright).bold(),
             )),
             Line::from(Span::styled(
-                "  PRESS [A] TO INJECT A SUBSCRIPTION URL (e.g. https://...)",
-                Style::new().fg(FG_DIM),
+                "Press [a] to add a subscription URL (https://...)",
+                Style::new().fg(p.fg_dim),
             )),
         ];
-        f.render_widget(Paragraph::new(empty_msg), rows[1]);
+        f.render_widget(
+            Paragraph::new(empty_msg).alignment(Alignment::Center),
+            rows[1],
+        );
     } else {
         let items: Vec<ListItem> = subs
             .iter()
             .enumerate()
             .map(|(i, s)| {
                 let up = time_ago(s.updated);
-                let quota_str = match (s.upload_bytes, s.download_bytes, s.total_bytes) {
-                    (u, d, Some(tot)) if tot > 0 => {
-                        let used = u.unwrap_or(0).saturating_add(d.unwrap_or(0));
-                        format!(" [{}/{}]", fmt_bytes(used), fmt_bytes(tot))
-                    }
-                    _ => String::new(),
-                };
-                let url_display = if let Some(ref err) = s.error {
-                    format!("ERR: {}", trunc(err, 22))
+                let mut spans = vec![
+                    Span::styled(format!(" {:>2}  ", i + 1), Style::new().fg(p.dim)),
+                    Span::styled(
+                        format!("{} ", pad_right(&s.name, 23)),
+                        Style::new().fg(p.fg_bright).bold(),
+                    ),
+                    Span::styled(format!("{:>4} nodes ", s.count), Style::new().fg(p.green)),
+                    Span::styled(format!("{:<12} ", up), Style::new().fg(p.fg_dim)),
+                ];
+                if let Some(ref err) = s.error {
+                    spans.push(Span::styled(
+                        format!("ERR: {}", trunc(err, 26)),
+                        Style::new().fg(p.red),
+                    ));
+                } else if let Some(tot) = s.total_bytes.filter(|&t| t > 0) {
+                    let used = s
+                        .upload_bytes
+                        .unwrap_or(0)
+                        .saturating_add(s.download_bytes.unwrap_or(0));
+                    let ratio = (used as f64 / tot as f64).clamp(0.0, 1.0);
+                    let bar_col = if ratio > 0.9 {
+                        p.red
+                    } else if ratio > 0.7 {
+                        p.yellow
+                    } else {
+                        p.cyan
+                    };
+                    spans.extend(meter_bar(ratio, 8, bar_col, p.border));
+                    spans.push(Span::styled(
+                        format!(" {}/{}", fmt_bytes(used), fmt_bytes(tot)),
+                        Style::new().fg(p.fg),
+                    ));
                 } else {
-                    format!("{}{}", trunc(&s.url, 18), quota_str)
-                };
-                let line = Line::from(vec![
-                    Span::styled(format!(" {:>2}  ", i + 1), Style::new().fg(BORDER)),
-                    Span::styled(
-                        format!("{:<24} ", trunc(&s.name, 23)),
-                        Style::new().fg(FG).bold(),
-                    ),
-                    Span::styled(format!("{:>4} nodes  ", s.count), Style::new().fg(GREEN)),
-                    Span::styled(format!("{:<13} ", up), Style::new().fg(FG_DIM)),
-                    Span::styled(
-                        url_display,
-                        Style::new().fg(if s.error.is_some() { RED } else { BLUE }),
-                    ),
-                ]);
-                ListItem::new(line)
+                    spans.push(Span::styled(
+                        trunc(&s.url, 28).into_owned(),
+                        Style::new().fg(p.blue),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect();
 
         let list_widget = List::new(items)
-            .highlight_style(Style::new().bg(SEL_BG).fg(SEL_FG).bold())
-            .highlight_symbol("▶ ");
+            .highlight_style(Style::new().bg(p.selection).fg(p.fg_bright).bold())
+            .highlight_symbol("▎ ");
         f.render_stateful_widget(list_widget, rows[1], list);
     }
 
     let controls = Line::from(vec![
-        Span::styled(" [RET/U] ", Style::new().fg(GREEN).bold()),
-        Span::styled("SYNC SELECTED  ", Style::new().fg(FG_DIM)),
-        Span::styled("[S] ", Style::new().fg(CYAN).bold()),
-        Span::styled("SYNC ALL  ", Style::new().fg(FG_DIM)),
-        Span::styled("[A] ", Style::new().fg(YELLOW).bold()),
-        Span::styled("ADD SUB  ", Style::new().fg(FG_DIM)),
-        Span::styled("[D] ", Style::new().fg(RED).bold()),
-        Span::styled("PURGE  ", Style::new().fg(FG_DIM)),
-        Span::styled("[ESC] ", Style::new().fg(FG_DIM).bold()),
-        Span::styled("CLOSE", Style::new().fg(FG_DIM)),
+        Span::styled(" Enter/u ", Style::new().fg(p.green).bg(p.surface).bold()),
+        Span::styled(" Sync   ", Style::new().fg(p.fg_dim)),
+        Span::styled(" s ", Style::new().fg(p.cyan).bg(p.surface).bold()),
+        Span::styled(" Sync All   ", Style::new().fg(p.fg_dim)),
+        Span::styled(" a ", Style::new().fg(p.yellow).bg(p.surface).bold()),
+        Span::styled(" Add   ", Style::new().fg(p.fg_dim)),
+        Span::styled(" d ", Style::new().fg(p.red).bg(p.surface).bold()),
+        Span::styled(" Delete   ", Style::new().fg(p.fg_dim)),
+        Span::styled(" Esc ", Style::new().fg(p.fg_dim).bg(p.surface).bold()),
+        Span::styled(" Close", Style::new().fg(p.fg_dim)),
     ]);
     f.render_widget(Paragraph::new(vec![Line::from(""), controls]), rows[2]);
 }
@@ -423,6 +471,7 @@ pub(crate) fn rules_popup(
     cfg: &vortex_core::routing::RulesConfig,
     state: &mut ListState,
 ) {
+    let p = pal();
     let w = (area.width.saturating_sub(4)).min(94);
     let h = (area.height.saturating_sub(4)).min(24);
     let r = Rect {
@@ -432,184 +481,172 @@ pub(crate) fn rules_popup(
         height: h,
     };
     f.render_widget(Clear, r);
-    let blk = block("0xRT // SPLIT TUNNELING & POLICY ROUTING RULES", true);
-    let inner = blk.inner(r);
+    let blk = modal_block("Routing & Split Tunneling", p.accent);
+    let inner = blk.inner(r).inner(Margin::new(1, 0));
     f.render_widget(blk, r);
 
     let rows = Layout::vertical([
-        Constraint::Length(3), // Presets line
-        Constraint::Length(2), // Table column header
-        Constraint::Min(4),    // Custom rules list
-        Constraint::Length(2), // Bottom hints
+        Constraint::Length(3),
+        Constraint::Length(2),
+        Constraint::Min(4),
+        Constraint::Length(2),
     ])
     .split(inner);
 
-    // 1. Presets status (interactive 1..7)
-    let badge = |on: bool, label: &str| {
+    let chip = |on: bool, label: &str, col: Color| {
         if on {
-            format!("[●] {label}")
+            Span::styled(
+                format!(" ● {label} "),
+                Style::new().fg(p.accent_fg).bg(col).bold(),
+            )
         } else {
-            format!("[○] {label}")
+            Span::styled(
+                format!(" ○ {label} "),
+                Style::new().fg(p.fg_dim).bg(p.surface),
+            )
         }
     };
     let preset_line = Line::from(vec![
-        Span::styled(" PRESETS: ", Style::new().fg(BORDER).bold()),
-        Span::styled(
-            format!("{} ", badge(cfg.presets.bypass_lan, "1:LAN")),
-            Style::new()
-                .fg(if cfg.presets.bypass_lan {
-                    GREEN
-                } else {
-                    FG_DIM
-                })
-                .bold(),
-        ),
-        Span::styled(
-            format!("{} ", badge(cfg.presets.block_ads, "2:ADS")),
-            Style::new()
-                .fg(if cfg.presets.block_ads { RED } else { FG_DIM })
-                .bold(),
-        ),
-        Span::styled(
-            format!("{} ", badge(cfg.presets.direct_domestic, "3:GEO")),
-            Style::new()
-                .fg(if cfg.presets.direct_domestic {
-                    CYAN
-                } else {
-                    FG_DIM
-                })
-                .bold(),
-        ),
-        Span::styled(
-            format!("{} ", badge(cfg.presets.proxy_all, "4:GLOB")),
-            Style::new()
-                .fg(if cfg.presets.proxy_all {
-                    PURPLE
-                } else {
-                    FG_DIM
-                })
-                .bold(),
-        ),
-        Span::styled(
-            format!("{} ", badge(cfg.presets.tls_fragment, "5:FRAG")),
-            Style::new()
-                .fg(if cfg.presets.tls_fragment {
-                    YELLOW
-                } else {
-                    FG_DIM
-                })
-                .bold(),
-        ),
-        Span::styled(
-            format!("{} ", badge(cfg.presets.ipv6, "6:V6")),
-            Style::new()
-                .fg(if cfg.presets.ipv6 { BLUE } else { FG_DIM })
-                .bold(),
-        ),
-        Span::styled(
-            badge(cfg.presets.fake_dns, "7:FAKEIP"),
-            Style::new()
-                .fg(if cfg.presets.fake_dns { CYAN } else { FG_DIM })
-                .bold(),
-        ),
+        Span::styled(" Presets ", Style::new().fg(p.fg_dim)),
+        chip(cfg.presets.bypass_lan, "1 LAN", p.green),
+        Span::raw(" "),
+        chip(cfg.presets.block_ads, "2 Ads", p.red),
+        Span::raw(" "),
+        chip(cfg.presets.direct_domestic, "3 Geo", p.cyan),
+        Span::raw(" "),
+        chip(cfg.presets.proxy_all, "4 Global", p.purple),
+        Span::raw(" "),
+        chip(cfg.presets.tls_fragment, "5 Frag", p.yellow),
+        Span::raw(" "),
+        chip(cfg.presets.ipv6, "6 IPv6", p.blue),
+        Span::raw(" "),
+        chip(cfg.presets.fake_dns, "7 FakeIP", p.cyan),
     ]);
     let preset_sep = Line::from(Span::styled(
-        " ─────────────────────────────────────────────────────────────────────────────",
-        Style::new().fg(BORDER),
+        hrule(inner.width as usize),
+        Style::new().fg(p.border),
     ));
     f.render_widget(Paragraph::new(vec![preset_line, preset_sep]), rows[0]);
 
-    // 2. Table header
     let header_line = Line::from(vec![
-        Span::styled("  ST  #  ", Style::new().fg(CYAN).bold()),
-        Span::styled("RULE IDENTIFIER     ", Style::new().fg(CYAN).bold()),
-        Span::styled("ACTION     ", Style::new().fg(CYAN).bold()),
-        Span::styled("POLICY CRITERIA & TARGET", Style::new().fg(CYAN).bold()),
+        Span::styled("  ON  #  ", Style::new().fg(p.fg_dim).bold()),
+        Span::styled("RULE ID             ", Style::new().fg(p.fg_dim).bold()),
+        Span::styled("ACTION     ", Style::new().fg(p.fg_dim).bold()),
+        Span::styled("DESCRIPTION / MATCHERS", Style::new().fg(p.fg_dim).bold()),
     ]);
     let col_sep = Line::from(Span::styled(
-        " ─────────────────────────────────────────────────────────────────────────────",
-        Style::new().fg(BORDER),
+        hrule(inner.width as usize),
+        Style::new().fg(p.border),
     ));
     f.render_widget(Paragraph::new(vec![header_line, col_sep]), rows[1]);
 
-    // 3. Custom rules list
     if cfg.custom_rules.is_empty() {
         let empty_msg = vec![
             Line::from(""),
             Line::from(Span::styled(
-                "  [!] NO CUSTOM POLICY RULES CONFIGURED",
-                Style::new().fg(YELLOW).bold(),
+                "No custom routing rules configured",
+                Style::new().fg(p.fg_bright).bold(),
             )),
             Line::from(Span::styled(
-                "  EDIT ~/.config/vortex/rules.toml TO INJECT PROCESS / DOMAIN / CIDR RULES",
-                Style::new().fg(FG_DIM),
+                "Press [a] to add a rule or edit ~/.config/vortex/rules.toml",
+                Style::new().fg(p.fg_dim),
             )),
         ];
-        f.render_widget(Paragraph::new(empty_msg), rows[2]);
+        f.render_widget(
+            Paragraph::new(empty_msg).alignment(Alignment::Center),
+            rows[2],
+        );
     } else {
         let items: Vec<ListItem> = cfg
             .custom_rules
             .iter()
             .enumerate()
             .map(|(i, r)| {
-                let st_marker = if r.enabled { "[●]" } else { "[○]" };
-                let st_col = if r.enabled { GREEN } else { FG_DIM };
+                let st_marker = if r.enabled { "●" } else { "○" };
+                let st_col = if r.enabled { p.green } else { p.dim };
                 let num = format!("{:02} ", i + 1);
 
                 let (act_name, act_col) = match r.action {
-                    vortex_core::routing::RuleAction::Proxy => ("PROXY ", CYAN),
-                    vortex_core::routing::RuleAction::Direct => ("DIRECT", GREEN),
-                    vortex_core::routing::RuleAction::Block => ("BLOCK ", RED),
-                    vortex_core::routing::RuleAction::ProxyGroup => ("GROUP ", PURPLE),
+                    vortex_core::routing::RuleAction::Proxy => ("PROXY ", p.cyan),
+                    vortex_core::routing::RuleAction::Direct => ("DIRECT", p.green),
+                    vortex_core::routing::RuleAction::Block => ("BLOCK ", p.red),
+                    vortex_core::routing::RuleAction::ProxyGroup => ("GROUP ", p.purple),
                 };
 
                 let desc = r
                     .description
                     .as_deref()
                     .unwrap_or(if !r.domains.is_empty() {
-                        "Domain matching policy"
+                        "Domain matcher"
                     } else if !r.ip_cidrs.is_empty() {
-                        "IP/CIDR matching policy"
+                        "IP/CIDR matcher"
+                    } else if !r.process_names.is_empty() {
+                        "Process matcher"
                     } else {
-                        "Traffic criteria policy"
+                        "Custom policy"
                     });
 
                 let line = Line::from(vec![
-                    Span::styled(format!(" {st_marker} "), Style::new().fg(st_col).bold()),
-                    Span::styled(num, Style::new().fg(FG_DIM)),
+                    Span::styled(format!("  {st_marker}  "), Style::new().fg(st_col).bold()),
+                    Span::styled(num, Style::new().fg(p.fg_dim)),
                     Span::styled(
-                        format!("{:<19} ", trunc(&r.id, 19)),
-                        Style::new().fg(FG).bold(),
+                        format!("{} ", pad_right(&r.id, 19)),
+                        Style::new().fg(p.fg_bright).bold(),
                     ),
-                    Span::styled(format!("[{act_name}]   "), Style::new().fg(act_col).bold()),
-                    Span::styled(desc.to_string(), Style::new().fg(FG_DIM)),
+                    Span::styled(
+                        format!(" {act_name} "),
+                        Style::new().fg(act_col).bg(p.surface).bold(),
+                    ),
+                    Span::raw("  "),
+                    Span::styled(desc.to_string(), Style::new().fg(p.fg_dim)),
                 ]);
                 ListItem::new(line)
             })
             .collect();
 
         let list_widget = List::new(items)
-            .highlight_style(Style::new().bg(Color::Rgb(0x18, 0x28, 0x38)).bold())
-            .highlight_symbol("▶ ");
+            .highlight_style(Style::new().bg(p.selection).fg(p.fg_bright).bold())
+            .highlight_symbol("▎ ");
         f.render_stateful_widget(list_widget, rows[2], state);
     }
 
-    // 4. Footer hints
     let hints = Line::from(vec![
-        Span::styled(" [1-7] ", Style::new().fg(YELLOW).bold()),
-        Span::styled("PRESET  ", Style::new().fg(FG_DIM)),
-        Span::styled("[SPACE] ", Style::new().fg(CYAN).bold()),
-        Span::styled("TOGGLE  ", Style::new().fg(FG_DIM)),
-        Span::styled("[A] ", Style::new().fg(GREEN).bold()),
-        Span::styled("ADD  ", Style::new().fg(FG_DIM)),
-        Span::styled("[D] ", Style::new().fg(RED).bold()),
-        Span::styled("DEL  ", Style::new().fg(FG_DIM)),
-        Span::styled("[E] ", Style::new().fg(PURPLE).bold()),
-        Span::styled("EXPLAIN  ", Style::new().fg(FG_DIM)),
-        Span::styled("[ESC/Q] ", Style::new().fg(RED).bold()),
-        Span::styled("CLOSE", Style::new().fg(FG_DIM)),
+        Span::styled(" 1-7 ", Style::new().fg(p.yellow).bg(p.surface).bold()),
+        Span::styled(" Preset  ", Style::new().fg(p.fg_dim)),
+        Span::styled(" Space ", Style::new().fg(p.cyan).bg(p.surface).bold()),
+        Span::styled(" Toggle  ", Style::new().fg(p.fg_dim)),
+        Span::styled(" a ", Style::new().fg(p.green).bg(p.surface).bold()),
+        Span::styled(" Add  ", Style::new().fg(p.fg_dim)),
+        Span::styled(" d ", Style::new().fg(p.red).bg(p.surface).bold()),
+        Span::styled(" Delete  ", Style::new().fg(p.fg_dim)),
+        Span::styled(" e ", Style::new().fg(p.purple).bg(p.surface).bold()),
+        Span::styled(" Explain  ", Style::new().fg(p.fg_dim)),
+        Span::styled(" Esc ", Style::new().fg(p.fg_dim).bg(p.surface).bold()),
+        Span::styled(" Close", Style::new().fg(p.fg_dim)),
     ]);
-    f.render_widget(Paragraph::new(vec![hints]), rows[3]);
+    f.render_widget(Paragraph::new(vec![Line::from(""), hints]), rows[3]);
+}
+
+/// Shared layout geometry for ModeSelect popup so rendering and mouse hit-testing stay pixel-exact.
+pub(crate) fn mode_select_layout(area: Rect) -> (Rect, Rect, Rect) {
+    let w = (area.width.saturating_sub(4)).min(78);
+    let h = (area.height.saturating_sub(4)).min(18);
+    let popup_rect = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+    let inner = popup_rect.inner(Margin::new(1, 1));
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(5),
+        Constraint::Length(5),
+        Constraint::Min(1),
+        Constraint::Length(2),
+    ])
+    .split(inner);
+    (popup_rect, rows[1], rows[2])
 }
 
 pub(crate) fn mode_select_popup(
@@ -617,146 +654,126 @@ pub(crate) fn mode_select_popup(
     area: Rect,
     cur_mode: vortex_core::model::OperationalMode,
 ) {
-    let w = (area.width.saturating_sub(4)).min(78);
-    let h = (area.height.saturating_sub(4)).min(18);
-    let r = Rect {
-        x: area.x + (area.width.saturating_sub(w)) / 2,
-        y: area.y + (area.height.saturating_sub(h)) / 2,
-        width: w,
-        height: h,
-    };
+    let p = pal();
+    let (r, tun_rect, proxy_rect) = mode_select_layout(area);
     f.render_widget(Clear, r);
-    let blk = block("0xMODE // SELECT & ACTIVATE OPERATIONAL MODE", true);
+    let blk = modal_block("Operational Mode", p.accent);
     let inner = blk.inner(r);
     f.render_widget(blk, r);
 
     let rows = Layout::vertical([
-        Constraint::Length(1), // Subtitle
-        Constraint::Length(5), // Tunnel mode card
-        Constraint::Length(5), // Proxy mode card
-        Constraint::Min(1),    // Spacer
-        Constraint::Length(2), // Controls
+        Constraint::Length(1),
+        Constraint::Length(5),
+        Constraint::Length(5),
+        Constraint::Min(1),
+        Constraint::Length(2),
     ])
     .split(inner);
 
     let sub = Line::from(vec![
-        Span::styled(" Direct Mode Switcher: ", Style::new().fg(FG_DIM)),
-        Span::styled("[1/t]", Style::new().fg(CYAN).bold()),
-        Span::styled(" Activate Tunnel  ", Style::new().fg(FG)),
-        Span::styled("[2/p]", Style::new().fg(YELLOW).bold()),
-        Span::styled(" Activate Proxy  ", Style::new().fg(FG)),
-        Span::styled("[m]", Style::new().fg(GREEN).bold()),
-        Span::styled(" Toggle", Style::new().fg(FG)),
+        Span::styled(" Choose routing mode: ", Style::new().fg(p.fg_dim)),
+        Span::styled("[1/t]", Style::new().fg(p.cyan).bold()),
+        Span::styled(" Tunnel   ", Style::new().fg(p.fg)),
+        Span::styled("[2/p]", Style::new().fg(p.yellow).bold()),
+        Span::styled(" Proxy   ", Style::new().fg(p.fg)),
+        Span::styled("[m]", Style::new().fg(p.green).bold()),
+        Span::styled(" Toggle", Style::new().fg(p.fg)),
     ]);
     f.render_widget(Paragraph::new(sub), rows[0]);
 
-    // 1. Tunnel Card
     let is_tun = cur_mode.is_tunnel();
     let tun_title = if is_tun {
         Line::from(vec![
-            Span::styled(" [ACTIVE] ", Style::new().fg(BLACK).bg(CYAN).bold()),
+            Span::styled(" ACTIVE ", Style::new().fg(p.accent_fg).bg(p.cyan).bold()),
             Span::styled(
-                " [1] ◈ TUNNEL MODE (Full System VPN) ",
-                Style::new().fg(CYAN).bold(),
+                "  [1] Tunnel Mode (Full-System VPN)",
+                Style::new().fg(p.cyan).bold(),
             ),
-            Span::styled("• Currently running", Style::new().fg(FG_DIM)),
         ])
     } else {
         Line::from(vec![
-            Span::styled(" [INACTIVE] ", Style::new().fg(FG_DIM).bg(BG_DARK)),
+            Span::styled(" INACTIVE ", Style::new().fg(p.fg_dim).bg(p.surface)),
             Span::styled(
-                " [1] ◈ TUNNEL MODE (Full System VPN) ",
-                Style::new().fg(FG).bold(),
+                "  [1] Tunnel Mode (Full-System VPN)",
+                Style::new().fg(p.fg_bright).bold(),
             ),
-            Span::styled("• Press 1 or t to activate", Style::new().fg(CYAN).bold()),
         ])
     };
     let tun_desc = vec![
         tun_title,
         Line::from(Span::styled(
-            "     • Whole-system kernel routing via virtual interface (vx0)",
-            Style::new().fg(if is_tun { FG } else { FG_DIM }),
+            "   • Whole-system kernel routing via virtual interface (vx0)",
+            Style::new().fg(if is_tun { p.fg } else { p.fg_dim }),
         )),
         Line::from(Span::styled(
-            "     • Stealth Kill-Switch, IPv6 protection & DNS leak shield",
-            Style::new().fg(if is_tun { FG } else { FG_DIM }),
+            "   • Atomic nftables kill-switch, IPv6 isolation & split-horizon DNS",
+            Style::new().fg(if is_tun { p.fg } else { p.fg_dim }),
         )),
         Line::from(Span::styled(
-            "     • Requires CAP_NET_ADMIN / sudo (or run `vortex setup`)",
-            Style::new().fg(FG_DIM),
+            "   • Uses CAP_NET_ADMIN (`vortex setup`) or sudo",
+            Style::new().fg(p.fg_dim),
         )),
     ];
     let tun_blk = Block::bordered()
-        .border_style(Style::new().fg(if is_tun { CYAN } else { BORDER }))
-        .border_type(if is_tun {
-            BorderType::Double
-        } else {
-            BorderType::Plain
-        });
-    f.render_widget(Paragraph::new(tun_desc).block(tun_blk), rows[1]);
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(if is_tun { p.cyan } else { p.border }));
+    f.render_widget(Paragraph::new(tun_desc).block(tun_blk), tun_rect);
 
-    // 2. Proxy Card
     let is_proxy = cur_mode.is_proxy();
     let proxy_title = if is_proxy {
         Line::from(vec![
-            Span::styled(" [ACTIVE] ", Style::new().fg(BLACK).bg(YELLOW).bold()),
+            Span::styled(" ACTIVE ", Style::new().fg(p.accent_fg).bg(p.yellow).bold()),
             Span::styled(
-                " [2] ◈ PROXY MODE (Local SOCKS5 / HTTP Bridge) ",
-                Style::new().fg(YELLOW).bold(),
+                "  [2] Proxy Mode (Local SOCKS5 / HTTP)",
+                Style::new().fg(p.yellow).bold(),
             ),
-            Span::styled("• Currently running", Style::new().fg(FG_DIM)),
         ])
     } else {
         Line::from(vec![
-            Span::styled(" [INACTIVE] ", Style::new().fg(FG_DIM).bg(BG_DARK)),
+            Span::styled(" INACTIVE ", Style::new().fg(p.fg_dim).bg(p.surface)),
             Span::styled(
-                " [2] ◈ PROXY MODE (Local SOCKS5 / HTTP Bridge) ",
-                Style::new().fg(FG).bold(),
+                "  [2] Proxy Mode (Local SOCKS5 / HTTP)",
+                Style::new().fg(p.fg_bright).bold(),
             ),
-            Span::styled("• Press 2 or p to activate", Style::new().fg(YELLOW).bold()),
         ])
     };
     let proxy_desc = vec![
         proxy_title,
         Line::from(Span::styled(
-            "     • Mixed SOCKS5 & HTTP listener at 127.0.0.1:1080",
-            Style::new().fg(if is_proxy { FG } else { FG_DIM }),
+            "   • Mixed SOCKS5 & HTTP listener on 127.0.0.1:1080",
+            Style::new().fg(if is_proxy { p.fg } else { p.fg_dim }),
         )),
         Line::from(Span::styled(
-            "     • Zero root privileges needed — completely unprivileged & safe",
-            Style::new().fg(if is_proxy { FG } else { FG_DIM }),
+            "   • Zero root privileges required — fully unprivileged",
+            Style::new().fg(if is_proxy { p.fg } else { p.fg_dim }),
         )),
         Line::from(Span::styled(
-            "     • Use with browser extensions or terminal: eval $(vortex proxy env)",
-            Style::new().fg(FG_DIM),
+            "   • Use with apps, browser extensions, or `eval $(vortex proxy env)`",
+            Style::new().fg(p.fg_dim),
         )),
     ];
     let proxy_blk = Block::bordered()
-        .border_style(Style::new().fg(if is_proxy { YELLOW } else { BORDER }))
-        .border_type(if is_proxy {
-            BorderType::Double
-        } else {
-            BorderType::Plain
-        });
-    f.render_widget(Paragraph::new(proxy_desc).block(proxy_blk), rows[2]);
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(if is_proxy { p.yellow } else { p.border }));
+    f.render_widget(Paragraph::new(proxy_desc).block(proxy_blk), proxy_rect);
 
-    // 3. Footer controls
     let controls = Line::from(vec![
-        Span::styled(" [1/t] ", Style::new().fg(CYAN).bold()),
-        Span::styled("ACTIVATE TUNNEL   ", Style::new().fg(FG)),
-        Span::styled("[2/p] ", Style::new().fg(YELLOW).bold()),
-        Span::styled("ACTIVATE PROXY   ", Style::new().fg(FG)),
-        Span::styled("[m/Space] ", Style::new().fg(GREEN).bold()),
-        Span::styled("TOGGLE   ", Style::new().fg(FG)),
-        Span::styled("[Esc/q] ", Style::new().fg(RED).bold()),
-        Span::styled("CLOSE", Style::new().fg(FG_DIM)),
+        Span::styled(" 1/t ", Style::new().fg(p.cyan).bg(p.surface).bold()),
+        Span::styled(" Tunnel   ", Style::new().fg(p.fg)),
+        Span::styled(" 2/p ", Style::new().fg(p.yellow).bg(p.surface).bold()),
+        Span::styled(" Proxy   ", Style::new().fg(p.fg)),
+        Span::styled(" m/Space ", Style::new().fg(p.green).bg(p.surface).bold()),
+        Span::styled(" Toggle   ", Style::new().fg(p.fg)),
+        Span::styled(" Esc ", Style::new().fg(p.fg_dim).bg(p.surface).bold()),
+        Span::styled(" Close", Style::new().fg(p.fg_dim)),
     ]);
     f.render_widget(Paragraph::new(vec![Line::from(""), controls]), rows[4]);
 }
 
 pub(crate) fn recon_popup(f: &mut Frame, area: Rect, report_res: &Result<ReconReport, String>) {
-    let w = (area.width.saturating_sub(2)).min(94);
-    let h = (area.height.saturating_sub(2)).min(36);
+    let p = pal();
+    let w = (area.width.saturating_sub(2)).min(92);
+    let h = (area.height.saturating_sub(2)).min(30);
     let r = Rect {
         x: area.x + (area.width.saturating_sub(w)) / 2,
         y: area.y + (area.height.saturating_sub(h)) / 2,
@@ -764,10 +781,7 @@ pub(crate) fn recon_popup(f: &mut Frame, area: Rect, report_res: &Result<ReconRe
         height: h,
     };
     f.render_widget(Clear, r);
-    let blk = block(
-        "0xRC // DEEP NODE RECONNAISSANCE & TLS FINGERPRINT REPORT",
-        true,
-    );
+    let blk = modal_block("Deep Node Reconnaissance", p.accent);
     let inner = blk.inner(r).inner(Margin::new(1, 0));
     f.render_widget(blk, r);
 
@@ -776,176 +790,148 @@ pub(crate) fn recon_popup(f: &mut Frame, area: Rect, report_res: &Result<ReconRe
             let lines = vec![
                 Line::from(""),
                 Line::from(Span::styled(
-                    "[✕] DEEP RECON VECTOR FAILED",
-                    Style::new().fg(RED).bold(),
+                    "Reconnaissance probe failed",
+                    Style::new().fg(p.red).bold(),
                 )),
                 Line::from(""),
-                Line::from(Span::styled(format!("ERROR: {e}"), Style::new().fg(FG_DIM))),
+                Line::from(Span::styled(
+                    format!("Error: {e}"),
+                    Style::new().fg(p.fg_dim),
+                )),
                 Line::from(""),
                 Line::from(vec![
-                    Span::styled("PRESS [", Style::new().fg(FG_DIM)),
-                    Span::styled("R", Style::new().fg(CYAN).bold()),
-                    Span::styled("] TO RETRY PROBE  ·  [", Style::new().fg(FG_DIM)),
-                    Span::styled("ESC", Style::new().fg(RED).bold()),
-                    Span::styled("] TO DISMISS", Style::new().fg(FG_DIM)),
+                    Span::styled(" r ", Style::new().fg(p.cyan).bg(p.surface).bold()),
+                    Span::styled(" Retry   ", Style::new().fg(p.fg_dim)),
+                    Span::styled(" Esc ", Style::new().fg(p.fg_dim).bg(p.surface).bold()),
+                    Span::styled(" Close", Style::new().fg(p.fg_dim)),
                 ]),
             ];
             f.render_widget(Paragraph::new(lines), inner);
         }
         Ok(rep) => {
-            let nw = (inner.width as usize).saturating_sub(20);
+            let nw = (inner.width as usize).saturating_sub(22).max(10);
+            let sep = hrule(inner.width as usize);
             let lines = vec![
                 Line::from(vec![
-                    Span::styled(" TARGET NODE   : ", Style::new().fg(CYAN).bold()),
-                    Span::styled(trunc(&rep.node_name, nw), Style::new().fg(FG).bold()),
-                    Span::styled(format!("  [{}]", rep.kind), Style::new().fg(YELLOW).bold()),
+                    Span::styled(" Node      ", Style::new().fg(p.fg_dim)),
+                    Span::styled(
+                        trunc(&rep.node_name, nw).into_owned(),
+                        Style::new().fg(p.fg_bright).bold(),
+                    ),
+                    Span::styled(
+                        format!("  [{}]", rep.kind),
+                        Style::new().fg(p.yellow).bold(),
+                    ),
                 ]),
                 Line::from(vec![
-                    Span::styled(" REMOTE TARGET : ", Style::new().fg(CYAN).bold()),
+                    Span::styled(" Endpoint  ", Style::new().fg(p.fg_dim)),
                     Span::styled(
                         format!("{}:{}", rep.host, rep.port),
-                        Style::new().fg(FG).bold(),
+                        Style::new().fg(p.fg_bright),
                     ),
                     Span::styled(
-                        format!("  (ENDPOINT: {})", rep.target_endpoint),
-                        Style::new().fg(FG_DIM),
+                        format!("  ({})", rep.target_endpoint),
+                        Style::new().fg(p.fg_dim),
                     ),
                 ]),
-                Line::from(""),
-                Line::from(Span::styled(
-                    " ┌─[ DNS RESOLUTION & REVERSE PTR ]─────────────────────────────────┐",
-                    Style::new().fg(BORDER),
-                )),
-                Line::from(vec![
-                    Span::styled(" │ RESOLVED IP(S): ", Style::new().fg(BORDER)),
-                    Span::styled(
-                        if rep.resolved_ips.is_empty() {
-                            "NONE".into()
-                        } else {
-                            rep.resolved_ips.join(", ")
-                        },
-                        Style::new().fg(GREEN).bold(),
+                Line::from(Span::styled(sep.clone(), Style::new().fg(p.border))),
+                kv_row(
+                    "Resolved IP",
+                    if rep.resolved_ips.is_empty() {
+                        "none".into()
+                    } else {
+                        rep.resolved_ips.join(", ")
+                    },
+                    p.green,
+                    12,
+                ),
+                kv_row(
+                    "Reverse PTR",
+                    rep.reverse_dns.as_deref().unwrap_or("none"),
+                    p.fg,
+                    12,
+                ),
+                Line::from(Span::styled(sep.clone(), Style::new().fg(p.border))),
+                kv_row(
+                    "ASN / Org",
+                    format!(
+                        "{} — {}",
+                        rep.asn.as_deref().unwrap_or("N/A"),
+                        rep.org.as_deref().unwrap_or("Unknown")
                     ),
-                ]),
-                Line::from(vec![
-                    Span::styled(" │ REVERSE PTR   : ", Style::new().fg(BORDER)),
-                    Span::styled(
-                        rep.reverse_dns.as_deref().unwrap_or("NO_PTR_RECORD"),
-                        Style::new().fg(FG),
+                    p.purple,
+                    12,
+                ),
+                kv_row(
+                    "Location",
+                    format!(
+                        "{}, {} ({})",
+                        rep.city.as_deref().unwrap_or("?"),
+                        rep.country.as_deref().unwrap_or("?"),
+                        rep.loc.as_deref().unwrap_or("?")
                     ),
-                ]),
-                Line::from(Span::styled(
-                    " ├─[ AUTONOMOUS SYSTEM (ASN) & GEOIP VECTOR ]────────────────────────┤",
-                    Style::new().fg(BORDER),
-                )),
+                    p.cyan,
+                    12,
+                ),
+                Line::from(Span::styled(sep.clone(), Style::new().fg(p.border))),
                 Line::from(vec![
-                    Span::styled(" │ ASN & ORG     : ", Style::new().fg(BORDER)),
+                    Span::styled(" Latency      ", Style::new().fg(p.fg_dim)),
                     Span::styled(
                         format!(
-                            "{} - {}",
-                            rep.asn.as_deref().unwrap_or("N/A"),
-                            rep.org.as_deref().unwrap_or("UNKNOWN")
-                        ),
-                        Style::new().fg(PURPLE).bold(),
-                    ),
-                ]),
-                Line::from(vec![
-                    Span::styled(" │ GEOLOCATION   : ", Style::new().fg(BORDER)),
-                    Span::styled(
-                        format!(
-                            "{}, {} ({})",
-                            rep.city.as_deref().unwrap_or("?"),
-                            rep.country.as_deref().unwrap_or("?"),
-                            rep.loc.as_deref().unwrap_or("?")
-                        ),
-                        Style::new().fg(CYAN),
-                    ),
-                ]),
-                Line::from(Span::styled(
-                    " ├─[ MULTI-PROBE TCP JITTER SPECTRUM ]───────────────────────────────┤",
-                    Style::new().fg(BORDER),
-                )),
-                Line::from(vec![
-                    Span::styled(" │ LATENCY METRIC: ", Style::new().fg(BORDER)),
-                    Span::styled(
-                        format!(
-                            "MIN {}ms  ·  AVG {}ms  ·  MAX {}ms",
+                            "min {}ms · avg {}ms · max {}ms",
                             rep.rtt_min, rep.rtt_avg, rep.rtt_max
                         ),
                         Style::new().fg(ms_color(rep.rtt_avg)).bold(),
                     ),
                     Span::styled(
-                        format!("   JITTER DELTA: ±{}ms", rep.jitter),
-                        Style::new().fg(YELLOW).bold(),
+                        format!("   jitter ±{}ms", rep.jitter),
+                        Style::new().fg(p.yellow).bold(),
                     ),
                 ]),
-                Line::from(Span::styled(
-                    " ├─[ CRYPTOGRAPHIC TLS HANDSHAKE FINGERPRINT ]──────────────────────┤",
-                    Style::new().fg(BORDER),
-                )),
+                Line::from(Span::styled(sep.clone(), Style::new().fg(p.border))),
                 Line::from(vec![
-                    Span::styled(" │ TLS PROTOCOL  : ", Style::new().fg(BORDER)),
+                    Span::styled(" TLS          ", Style::new().fg(p.fg_dim)),
                     Span::styled(
-                        rep.tls_version.as_deref().unwrap_or("NO_TLS_EXCHANGE"),
-                        Style::new().fg(GREEN).bold(),
+                        rep.tls_version.as_deref().unwrap_or("none"),
+                        Style::new().fg(p.green).bold(),
                     ),
-                    Span::styled("  CIPHER: ", Style::new().fg(BORDER)),
+                    Span::styled("  cipher ", Style::new().fg(p.fg_dim)),
                     Span::styled(
                         rep.tls_cipher.as_deref().unwrap_or("N/A"),
-                        Style::new().fg(CYAN).bold(),
+                        Style::new().fg(p.cyan).bold(),
                     ),
                 ]),
+                kv_row(
+                    "Cert Subject",
+                    trunc(rep.tls_cert_subject.as_deref().unwrap_or("none"), nw).into_owned(),
+                    p.fg,
+                    12,
+                ),
+                kv_row(
+                    "Cert Issuer",
+                    trunc(rep.tls_cert_issuer.as_deref().unwrap_or("none"), nw).into_owned(),
+                    p.fg_dim,
+                    12,
+                ),
+                Line::from(Span::styled(sep.clone(), Style::new().fg(p.border))),
                 Line::from(vec![
-                    Span::styled(" │ CERT SUBJECT  : ", Style::new().fg(BORDER)),
+                    Span::styled(" Exit IP      ", Style::new().fg(p.fg_dim)),
                     Span::styled(
-                        trunc(rep.tls_cert_subject.as_deref().unwrap_or("NONE"), nw),
-                        Style::new().fg(FG),
+                        rep.exit_ip.as_deref().unwrap_or("unavailable"),
+                        Style::new().fg(p.green).bold(),
                     ),
-                ]),
-                Line::from(vec![
-                    Span::styled(" │ CERT ISSUER   : ", Style::new().fg(BORDER)),
-                    Span::styled(
-                        trunc(rep.tls_cert_issuer.as_deref().unwrap_or("NONE"), nw),
-                        Style::new().fg(FG_DIM),
-                    ),
-                ]),
-                Line::from(Span::styled(
-                    " ├─[ EXIT TRAFFIC ROUTE VERIFICATION ]──────────────────────────────┤",
-                    Style::new().fg(BORDER),
-                )),
-                Line::from(vec![
-                    Span::styled(" │ CURRENT EXIT  : ", Style::new().fg(BORDER)),
-                    Span::styled(
-                        rep.exit_ip.as_deref().unwrap_or("UNAVAILABLE"),
-                        Style::new().fg(GREEN).bold(),
-                    ),
-                    Span::styled("  CF TRANSIT COLO: ", Style::new().fg(BORDER)),
+                    Span::styled("   CF Colo ", Style::new().fg(p.fg_dim)),
                     Span::styled(
                         rep.exit_colo.as_deref().unwrap_or("N/A"),
-                        Style::new().fg(PURPLE).bold(),
+                        Style::new().fg(p.purple).bold(),
                     ),
                 ]),
-                Line::from(Span::styled(
-                    " ├─[ LEAK AUDIT SUMMARY ]───────────────────────────────────────────┤",
-                    Style::new().fg(BORDER),
-                )),
+                Line::from(Span::styled(sep, Style::new().fg(p.border))),
                 Line::from(vec![
-                    Span::styled(" │ SECURITY AUDIT: ", Style::new().fg(BORDER)),
-                    Span::styled(
-                        "PRESS [L] FROM DASHBOARD FOR LIVE DNS/IPv6/WEBRTC AUDIT",
-                        Style::new().fg(YELLOW).bold(),
-                    ),
-                ]),
-                Line::from(Span::styled(
-                    " └──────────────────────────────────────────────────────────────────┘",
-                    Style::new().fg(BORDER),
-                )),
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled(" [R] ", Style::new().fg(CYAN).bold()),
-                    Span::styled("RE-EXECUTE PROBE  ", Style::new().fg(FG_DIM)),
-                    Span::styled("[ESC / Q] ", Style::new().fg(RED).bold()),
-                    Span::styled("DISMISS RECON REPORT", Style::new().fg(FG_DIM)),
+                    Span::styled(" r ", Style::new().fg(p.cyan).bg(p.surface).bold()),
+                    Span::styled(" Re-probe   ", Style::new().fg(p.fg_dim)),
+                    Span::styled(" Esc / q ", Style::new().fg(p.fg_dim).bg(p.surface).bold()),
+                    Span::styled(" Close", Style::new().fg(p.fg_dim)),
                 ]),
             ];
             f.render_widget(Paragraph::new(lines), inner);
@@ -954,7 +940,8 @@ pub(crate) fn recon_popup(f: &mut Frame, area: Rect, report_res: &Result<ReconRe
 }
 
 pub(crate) fn speed_popup(f: &mut Frame, area: Rect, result: Option<&SpeedResult>, running: bool) {
-    let w = (area.width.saturating_sub(2)).min(82);
+    let p = pal();
+    let w = (area.width.saturating_sub(2)).min(80);
     let h = (area.height.saturating_sub(2)).min(18);
     let r = Rect {
         x: area.x + (area.width.saturating_sub(w)) / 2,
@@ -963,33 +950,21 @@ pub(crate) fn speed_popup(f: &mut Frame, area: Rect, result: Option<&SpeedResult
         height: h,
     };
     f.render_widget(Clear, r);
-    let blk = block(
-        "0xSPD // LIVE BANDWIDTH THROUGHPUT & NETWORK BENCHMARK",
-        true,
-    );
+    let blk = modal_block("Bandwidth Benchmark", p.accent);
     let inner = blk.inner(r).inner(Margin::new(1, 0));
     f.render_widget(blk, r);
 
     if running {
         let lines = vec![
             Line::from(""),
-            Line::from(vec![Span::styled(
-                " ⌁ RUNNING MULTI-STREAM SATURATION BENCHMARK...",
-                Style::new().fg(YELLOW).bold(),
-            )]),
-            Line::from(""),
             Line::from(Span::styled(
-                "  Generating throughput load across edge CDN servers...",
-                Style::new().fg(FG),
-            )),
-            Line::from(Span::styled(
-                "  Measuring real-world bandwidth, transfer rate, and socket performance.",
-                Style::new().fg(FG_DIM),
+                "Running multi-stream throughput benchmark…",
+                Style::new().fg(p.yellow).bold(),
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "  [!] Please standby while payload saturation completes (2-5s)...",
-                Style::new().fg(CYAN),
+                "Measuring download, upload, and loaded latency across edge servers (2–5s).",
+                Style::new().fg(p.fg_dim),
             )),
         ];
         f.render_widget(Paragraph::new(lines), inner);
@@ -1001,100 +976,100 @@ pub(crate) fn speed_popup(f: &mut Frame, area: Rect, result: Option<&SpeedResult
             let lines = vec![
                 Line::from(""),
                 Line::from(Span::styled(
-                    "[!] NO BENCHMARK DATA AVAILABLE",
-                    Style::new().fg(RED).bold(),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Benchmark failed or timed out reaching edge servers.",
-                    Style::new().fg(FG_DIM),
+                    "Benchmark failed or timed out",
+                    Style::new().fg(p.red).bold(),
                 )),
                 Line::from(""),
                 Line::from(vec![
-                    Span::styled("PRESS [", Style::new().fg(FG_DIM)),
-                    Span::styled("R", Style::new().fg(CYAN).bold()),
-                    Span::styled("] TO START BENCHMARK  ·  [", Style::new().fg(FG_DIM)),
-                    Span::styled("ESC", Style::new().fg(RED).bold()),
-                    Span::styled("] TO DISMISS", Style::new().fg(FG_DIM)),
+                    Span::styled(" r ", Style::new().fg(p.cyan).bg(p.surface).bold()),
+                    Span::styled(" Retry   ", Style::new().fg(p.fg_dim)),
+                    Span::styled(" Esc ", Style::new().fg(p.fg_dim).bg(p.surface).bold()),
+                    Span::styled(" Close", Style::new().fg(p.fg_dim)),
                 ]),
             ];
             f.render_widget(Paragraph::new(lines), inner);
         }
         Some(res) => {
             let (tier, tier_col) = if res.mbps >= 100.0 {
-                ("ULTRA-TIER / GIGABIT READY", GREEN)
+                ("Gigabit / Ultra-Fast", p.green)
             } else if res.mbps >= 50.0 {
-                ("HIGH SPEED STREAMING", CYAN)
+                ("High Speed", p.cyan)
             } else if res.mbps >= 15.0 {
-                ("STANDARD BROADBAND", YELLOW)
+                ("Standard Broadband", p.yellow)
             } else {
-                ("CONGESTED / HIGH JITTER", RED)
+                ("Congested / Slow", p.red)
             };
 
-            let mut lines = vec![
+            let bar_w = (inner.width as usize).saturating_sub(42).clamp(10, 24);
+            let mut dl_spans = vec![Span::styled("  Download   ", Style::new().fg(p.fg_dim))];
+            dl_spans.extend(meter_bar(res.mbps / 200.0, bar_w, p.green, p.border));
+            dl_spans.push(Span::styled(
+                format!("  {:.2} Mbps", res.mbps),
+                Style::new().fg(p.green).bold(),
+            ));
+            dl_spans.push(Span::styled(
+                format!(" ({:.2} MB/s)", res.mbs),
+                Style::new().fg(p.fg_dim),
+            ));
+
+            let mut ul_spans = vec![Span::styled("  Upload     ", Style::new().fg(p.fg_dim))];
+            match (res.upload_mbps, res.upload_mbs) {
+                (Some(u_mbps), Some(u_mbs)) => {
+                    ul_spans.extend(meter_bar(u_mbps / 100.0, bar_w, p.purple, p.border));
+                    ul_spans.push(Span::styled(
+                        format!("  {u_mbps:.2} Mbps"),
+                        Style::new().fg(p.purple).bold(),
+                    ));
+                    ul_spans.push(Span::styled(
+                        format!(" ({u_mbs:.2} MB/s)"),
+                        Style::new().fg(p.fg_dim),
+                    ));
+                }
+                _ => {
+                    ul_spans.push(Span::styled("—", Style::new().fg(p.fg_dim)));
+                }
+            }
+
+            let lines = vec![
                 Line::from(""),
-                Line::from(vec![
-                    Span::styled("  DOWNLOAD THROUGHPUT : ", Style::new().fg(CYAN).bold()),
-                    Span::styled(
-                        format!("{:.2} Mbps", res.mbps),
-                        Style::new().fg(GREEN).bold(),
-                    ),
-                    Span::styled(
-                        format!("  ({:.2} MB/s)", res.mbs),
-                        Style::new().fg(FG).bold(),
-                    ),
-                ]),
-                Line::from(vec![
-                    Span::styled("  UPLOAD THROUGHPUT   : ", Style::new().fg(CYAN).bold()),
-                    match (res.upload_mbps, res.upload_mbs) {
-                        (Some(u_mbps), Some(u_mbs)) => Span::styled(
-                            format!("{u_mbps:.2} Mbps ({u_mbs:.2} MB/s)"),
-                            Style::new().fg(PURPLE).bold(),
-                        ),
-                        _ => Span::styled("--", Style::new().fg(FG_DIM)),
-                    },
-                ]),
-                Line::from(vec![
-                    Span::styled("  LOADED LATENCY      : ", Style::new().fg(CYAN).bold()),
+                Line::from(dl_spans),
+                Line::from(ul_spans),
+                Line::from(""),
+                kv_row(
+                    "Loaded RTT",
                     match res.loaded_latency_ms {
-                        Some(ms) => Span::styled(
-                            format!("{ms} ms (under load)"),
-                            Style::new().fg(ms_color(ms)).bold(),
-                        ),
-                        None => Span::styled("--", Style::new().fg(FG_DIM)),
+                        Some(ms) => format!("{ms} ms (under load)"),
+                        None => "—".to_string(),
                     },
-                ]),
-                Line::from(vec![
-                    Span::styled("  DATA TRANSFERRED    : ", Style::new().fg(CYAN).bold()),
-                    Span::styled(fmt_bytes(res.bytes), Style::new().fg(FG).bold()),
-                    Span::styled(
-                        format!(" in {:.2}s window", res.duration_secs),
-                        Style::new().fg(FG_DIM),
-                    ),
-                ]),
-                Line::from(vec![
-                    Span::styled("  LINK EVALUATION     : ", Style::new().fg(CYAN).bold()),
-                    Span::styled(format!("[ {tier} ]"), Style::new().fg(tier_col).bold()),
-                ]),
+                    res.loaded_latency_ms.map(ms_color).unwrap_or(p.fg_dim),
+                    12,
+                ),
+                kv_row(
+                    "Transferred",
+                    format!("{} in {:.2}s", fmt_bytes(res.bytes), res.duration_secs),
+                    p.fg_bright,
+                    12,
+                ),
+                kv_row("Evaluation", tier, tier_col, 12),
                 Line::from(""),
                 Line::from(Span::styled(
-                    " ────────────────────────────────────────────────────────────────────────",
-                    Style::new().fg(BORDER),
+                    hrule(inner.width as usize),
+                    Style::new().fg(p.border),
                 )),
                 Line::from(vec![
-                    Span::styled(" [R / ENTER] ", Style::new().fg(CYAN).bold()),
-                    Span::styled("RE-RUN BENCHMARK  ", Style::new().fg(FG_DIM)),
-                    Span::styled("[ESC / Q] ", Style::new().fg(RED).bold()),
-                    Span::styled("DISMISS", Style::new().fg(FG_DIM)),
+                    Span::styled(" r / Enter ", Style::new().fg(p.cyan).bg(p.surface).bold()),
+                    Span::styled(" Re-run   ", Style::new().fg(p.fg_dim)),
+                    Span::styled(" Esc / q ", Style::new().fg(p.fg_dim).bg(p.surface).bold()),
+                    Span::styled(" Close", Style::new().fg(p.fg_dim)),
                 ]),
             ];
-            let _ = &mut lines;
             f.render_widget(Paragraph::new(lines), inner);
         }
     }
 }
 
-pub(crate) fn help(f: &mut Frame, area: Rect, scroll: usize) {
+pub(crate) fn help(f: &mut Frame, area: Rect, scroll: &mut usize) {
+    let p = pal();
     let entries = keymap::HELP_ENTRIES;
     let h = ((entries.len() + 12) as u16).min(area.height.saturating_sub(2));
     let w = 78.min(area.width.saturating_sub(4));
@@ -1105,10 +1080,7 @@ pub(crate) fn help(f: &mut Frame, area: Rect, scroll: usize) {
         height: h,
     };
     f.render_widget(Clear, r);
-    let blk = block(
-        "0x?? // COMMAND DIRECTORY & KEYMAP [j/k SCROLL · ESC CLOSE]",
-        true,
-    );
+    let blk = modal_block("Keyboard Shortcuts  (j/k scroll · Esc close)", p.accent);
     let inner = blk.inner(r).inner(Margin::new(1, 1));
     f.render_widget(blk, r);
 
@@ -1120,31 +1092,31 @@ pub(crate) fn help(f: &mut Frame, area: Rect, scroll: usize) {
                 lines.push(Line::from(""));
             }
             lines.push(Line::from(Span::styled(
-                format!(" // {}", entry.category),
-                Style::new().fg(CYAN).bold(),
+                format!(" {}", entry.category),
+                Style::new().fg(p.accent).bold(),
             )));
             last_cat = entry.category;
         }
         let is_primary = entry.key.contains("Enter") || entry.key.contains("Space");
         lines.push(Line::from(vec![
             Span::styled(
-                format!(" [{:<13}] ", entry.key),
+                format!(" {:<14} ", entry.key),
                 Style::new()
-                    .fg(if is_primary { GREEN } else { CYAN })
+                    .fg(if is_primary { p.green } else { p.cyan })
                     .bold(),
             ),
-            Span::styled("► ", Style::new().fg(BORDER_ACTIVE)),
-            Span::styled(entry.description, Style::new().fg(FG)),
+            Span::styled(entry.description, Style::new().fg(p.fg)),
         ]));
     }
     let max_offset = lines.len().saturating_sub(inner.height as usize);
-    let clamped = scroll.min(max_offset);
-    f.render_widget(Paragraph::new(lines).scroll((clamped as u16, 0)), inner);
+    *scroll = (*scroll).min(max_offset);
+    f.render_widget(Paragraph::new(lines).scroll((*scroll as u16, 0)), inner);
 }
 
 pub(crate) fn command_palette_popup(f: &mut Frame, area: Rect, input: &str) {
+    let p = pal();
     let w = area.width.saturating_sub(4).min(84);
-    let h = 11.min(area.height);
+    let h = 15.min(area.height);
     let r = Rect {
         x: area.x + (area.width.saturating_sub(w)) / 2,
         y: area.y + area.height.saturating_sub(h) / 3,
@@ -1152,14 +1124,14 @@ pub(crate) fn command_palette_popup(f: &mut Frame, area: Rect, input: &str) {
         height: h,
     };
     f.render_widget(Clear, r);
-    let blk = block("0xCMD // VORTEX COMMAND PALETTE", true);
+    let blk = modal_block("Command Palette", p.accent);
     let inner = blk.inner(r).inner(Margin::new(1, 1));
     f.render_widget(blk, r);
 
     let cmds = [
         ("connect <node>", "Switch to matching node"),
         ("mode tunnel | proxy", "Switch operational mode"),
-        ("shield on | off", "Arm/disarm leak kill-switch"),
+        ("shield on | off", "Arm or disarm kill-switch"),
         (
             "failover manual|auto|fallback|lb",
             "Set auto-failover strategy",
@@ -1170,28 +1142,32 @@ pub(crate) fn command_palette_popup(f: &mut Frame, area: Rect, input: &str) {
         ),
         ("explain <host>", "Simulate routing decision"),
         (
-            "leaks / analytics / core",
-            "Open audit/stats or update cores",
+            "leaks / analytics / theme",
+            "Leak audit, stats, or reload theme",
+        ),
+        (
+            "core [version|update|doctor]",
+            "Inspect or update Xray/sing-box core",
         ),
         ("quit", "Exit TUI"),
     ];
     let q = input.trim().to_ascii_lowercase();
     let mut lines = vec![
         Line::from(vec![
-            Span::styled(" :", Style::new().fg(CYAN).bold()),
-            Span::styled(input.to_string(), Style::new().fg(FG).bold()),
-            Span::styled("█", Style::new().fg(GREEN)),
+            Span::styled(" :", Style::new().fg(p.accent).bold()),
+            Span::styled(input.to_string(), Style::new().fg(p.fg_bright).bold()),
+            Span::styled("█", Style::new().fg(p.accent)),
         ]),
         Line::from(Span::styled(
-            " ────────────────────────────────────────────────────────────────────────",
-            Style::new().fg(BORDER),
+            hrule(inner.width as usize),
+            Style::new().fg(p.border),
         )),
     ];
     for (cmd, desc) in cmds {
         if q.is_empty() || cmd.contains(&q) || desc.to_ascii_lowercase().contains(&q) {
             lines.push(Line::from(vec![
-                Span::styled(format!("  {:<34}", cmd), Style::new().fg(CYAN).bold()),
-                Span::styled(desc, Style::new().fg(FG_DIM)),
+                Span::styled(format!("  {:<34}", cmd), Style::new().fg(p.cyan).bold()),
+                Span::styled(desc, Style::new().fg(p.fg_dim)),
             ]));
         }
     }
@@ -1204,6 +1180,7 @@ pub(crate) fn leaks_popup(
     report: Option<&vortex_core::model::LeakReport>,
     running: bool,
 ) {
+    let p = pal();
     let w = area.width.saturating_sub(2).min(90);
     let h = area.height.saturating_sub(2).min(24);
     let r = Rect {
@@ -1213,10 +1190,7 @@ pub(crate) fn leaks_popup(
         height: h,
     };
     f.render_widget(Clear, r);
-    let blk = block(
-        "0xSEC // LIVE DNS / IPv6 / WEBRTC / EXIT IP LEAK AUDIT",
-        true,
-    );
+    let blk = modal_block("Leak Audit (IP · DNS · IPv6 · WebRTC)", p.accent);
     let inner = blk.inner(r).inner(Margin::new(1, 1));
     f.render_widget(blk, r);
 
@@ -1224,12 +1198,8 @@ pub(crate) fn leaks_popup(
         let lines = vec![
             Line::from(""),
             Line::from(Span::styled(
-                " ⌁ EXECUTING MULTI-VECTOR LEAK PERIMETER AUDIT...",
-                Style::new().fg(YELLOW).bold(),
-            )),
-            Line::from(Span::styled(
-                "   Checking public exit IP, ISP baseline, DNS resolvers, IPv6 routes & STUN...",
-                Style::new().fg(FG_DIM),
+                "Running DNS, IPv6, STUN/WebRTC & exit IP audit…",
+                Style::new().fg(p.yellow).bold(),
             )),
         ];
         f.render_widget(Paragraph::new(lines), inner);
@@ -1240,54 +1210,55 @@ pub(crate) fn leaks_popup(
         let lines = vec![
             Line::from(""),
             Line::from(Span::styled(
-                " [!] Press [R] to execute leak audit or [B] to refresh ISP baseline IP.",
-                Style::new().fg(FG_DIM),
+                "Press [r] to run leak audit or [b] to capture ISP baseline IP.",
+                Style::new().fg(p.fg_dim),
             )),
         ];
         f.render_widget(Paragraph::new(lines), inner);
         return;
     };
 
-    let status_col = if rep.is_secure { GREEN } else { YELLOW };
+    let status_col = if rep.is_secure { p.green } else { p.yellow };
     let mut lines = vec![
+        kv_row("Summary", &rep.details, status_col, 10),
         Line::from(vec![
-            Span::styled(" STATUS   : ", Style::new().fg(CYAN).bold()),
-            Span::styled(&rep.details, Style::new().fg(status_col).bold()),
-        ]),
-        Line::from(vec![
-            Span::styled(" ISP BASE : ", Style::new().fg(CYAN).bold()),
-            Span::styled(&rep.real_ip, Style::new().fg(FG)),
-            Span::styled("   EXIT IP : ", Style::new().fg(CYAN).bold()),
-            Span::styled(&rep.exit_ip, Style::new().fg(GREEN).bold()),
+            Span::styled(" ISP Base  ", Style::new().fg(p.fg_dim)),
+            Span::styled(&rep.real_ip, Style::new().fg(p.fg)),
+            Span::styled("    Exit IP  ", Style::new().fg(p.fg_dim)),
+            Span::styled(&rep.exit_ip, Style::new().fg(p.green).bold()),
         ]),
         Line::from(Span::styled(
-            " ────────────────────────────────────────────────────────────────────────",
-            Style::new().fg(BORDER),
+            hrule(inner.width as usize),
+            Style::new().fg(p.border),
         )),
     ];
     for c in &rep.checks {
         let (mark, col) = if c.passed {
-            ("PASS", GREEN)
+            (" PASS ", p.green)
         } else {
-            ("FAIL", RED)
+            (" FAIL ", p.red)
         };
         lines.push(Line::from(vec![
-            Span::styled(format!(" [{mark}] "), Style::new().fg(col).bold()),
-            Span::styled(format!("{:<24} ", c.name), Style::new().fg(FG).bold()),
+            Span::styled(mark, Style::new().fg(p.accent_fg).bg(col).bold()),
+            Span::raw(" "),
             Span::styled(
-                trunc(&c.details, (inner.width as usize).saturating_sub(34)),
-                Style::new().fg(FG_DIM),
+                format!("{} ", pad_right(&c.name, 22)),
+                Style::new().fg(p.fg_bright).bold(),
+            ),
+            Span::styled(
+                trunc(&c.details, (inner.width as usize).saturating_sub(34)).into_owned(),
+                Style::new().fg(p.fg_dim),
             ),
         ]));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
-        Span::styled(" [R] ", Style::new().fg(CYAN).bold()),
-        Span::styled("RE-RUN AUDIT  ", Style::new().fg(FG_DIM)),
-        Span::styled("[B] ", Style::new().fg(YELLOW).bold()),
-        Span::styled("REFRESH BASELINE IP  ", Style::new().fg(FG_DIM)),
-        Span::styled("[ESC/Q] ", Style::new().fg(RED).bold()),
-        Span::styled("CLOSE", Style::new().fg(FG_DIM)),
+        Span::styled(" r ", Style::new().fg(p.cyan).bg(p.surface).bold()),
+        Span::styled(" Re-run   ", Style::new().fg(p.fg_dim)),
+        Span::styled(" b ", Style::new().fg(p.yellow).bg(p.surface).bold()),
+        Span::styled(" Refresh Baseline   ", Style::new().fg(p.fg_dim)),
+        Span::styled(" Esc / q ", Style::new().fg(p.fg_dim).bg(p.surface).bold()),
+        Span::styled(" Close", Style::new().fg(p.fg_dim)),
     ]));
     f.render_widget(Paragraph::new(lines), inner);
 }
@@ -1299,6 +1270,7 @@ pub(crate) fn analytics_popup(
     subs: &[store::Subscription],
     selection_mode: vortex_core::probe::SelectionMode,
 ) {
+    let p = pal();
     let w = area.width.saturating_sub(2).min(92);
     let h = area.height.saturating_sub(2).min(26);
     let r = Rect {
@@ -1308,84 +1280,116 @@ pub(crate) fn analytics_popup(
         height: h,
     };
     f.render_widget(Clear, r);
-    let blk = block(
-        "0xHIST // BANDWIDTH ANALYTICS, NODE STATS & SUB QUOTAS",
-        true,
-    );
+    let blk = modal_block("Bandwidth Analytics & Quotas", p.accent);
     let inner = blk.inner(r).inner(Margin::new(1, 1));
     f.render_widget(blk, r);
 
     let mut lines = vec![
         Line::from(vec![
-            Span::styled(" CUMULATIVE TRAFFIC : ", Style::new().fg(CYAN).bold()),
+            Span::styled(" Total Traffic  ", Style::new().fg(p.fg_dim)),
             Span::styled(
                 format!(
                     "↓ {}   ↑ {}",
                     fmt_bytes(history.total_rx),
                     fmt_bytes(history.total_tx)
                 ),
-                Style::new().fg(GREEN).bold(),
+                Style::new().fg(p.green).bold(),
             ),
             Span::styled(
-                format!("   [FAILOVER: {:?}]", selection_mode),
-                Style::new().fg(PURPLE).bold(),
+                format!("   Failover: {:?}", selection_mode),
+                Style::new().fg(p.purple).bold(),
             ),
         ]),
         Line::from(Span::styled(
-            " ── TOP NODES BY TRAFFIC ───────────────────────────────────────────────",
-            Style::new().fg(BORDER),
+            hrule(inner.width as usize),
+            Style::new().fg(p.border),
+        )),
+        Line::from(Span::styled(
+            " Top Nodes by Traffic",
+            Style::new().fg(p.accent).bold(),
         )),
     ];
+
     let top_nodes = history.node_totals();
     if top_nodes.is_empty() {
         lines.push(Line::from(Span::styled(
             "  No per-node traffic recorded yet.",
-            Style::new().fg(FG_DIM),
+            Style::new().fg(p.fg_dim),
         )));
     } else {
+        let max_tot = top_nodes
+            .iter()
+            .map(|(_, rx, tx)| rx.saturating_add(*tx))
+            .max()
+            .unwrap_or(1)
+            .max(1);
         for (name, rx, tx) in top_nodes.iter().take(6) {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("  {:<28} ", trunc(name, 27)),
-                    Style::new().fg(FG).bold(),
-                ),
-                Span::styled(format!("↓ {:<10} ", fmt_bytes(*rx)), Style::new().fg(CYAN)),
-                Span::styled(format!("↑ {:<10}", fmt_bytes(*tx)), Style::new().fg(PURPLE)),
-            ]));
+            let ratio = rx.saturating_add(*tx) as f64 / max_tot as f64;
+            let mut row = vec![Span::styled(
+                format!("  {} ", pad_right(name, 22)),
+                Style::new().fg(p.fg_bright).bold(),
+            )];
+            row.extend(meter_bar(ratio, 12, p.cyan, p.border));
+            row.push(Span::styled(
+                format!("  ↓ {:<9}", fmt_bytes(*rx)),
+                Style::new().fg(p.cyan),
+            ));
+            row.push(Span::styled(
+                format!(" ↑ {:<9}", fmt_bytes(*tx)),
+                Style::new().fg(p.purple),
+            ));
+            lines.push(Line::from(row));
         }
     }
+
     lines.push(Line::from(Span::styled(
-        " ── SUBSCRIPTION QUOTAS ────────────────────────────────────────────────",
-        Style::new().fg(BORDER),
+        hrule(inner.width as usize),
+        Style::new().fg(p.border),
     )));
+    lines.push(Line::from(Span::styled(
+        " Subscription Quotas",
+        Style::new().fg(p.accent).bold(),
+    )));
+
     if subs.is_empty() {
         lines.push(Line::from(Span::styled(
             "  No subscriptions registered.",
-            Style::new().fg(FG_DIM),
+            Style::new().fg(p.fg_dim),
         )));
     } else {
         for s in subs.iter().take(5) {
-            let q = match s.total_bytes {
+            let mut row = vec![Span::styled(
+                format!("  {} ", pad_right(&s.name, 22)),
+                Style::new().fg(p.fg_bright).bold(),
+            )];
+            match s.total_bytes {
                 Some(tot) if tot > 0 => {
-                    let used = s.upload_bytes.unwrap_or(0) + s.download_bytes.unwrap_or(0);
-                    let pct = ((used as f64 / tot as f64) * 100.0).min(100.0);
-                    format!("{} / {} ({pct:.0}%)", fmt_bytes(used), fmt_bytes(tot))
+                    let used = s
+                        .upload_bytes
+                        .unwrap_or(0)
+                        .saturating_add(s.download_bytes.unwrap_or(0));
+                    let ratio = (used as f64 / tot as f64).clamp(0.0, 1.0);
+                    let pct = (ratio * 100.0).round();
+                    row.extend(meter_bar(ratio, 12, p.yellow, p.border));
+                    row.push(Span::styled(
+                        format!("  {} / {} ({pct:.0}%)", fmt_bytes(used), fmt_bytes(tot)),
+                        Style::new().fg(p.yellow),
+                    ));
                 }
-                _ => format!("{} nodes (quota n/a)", s.count),
-            };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("  {:<24} ", trunc(&s.name, 23)),
-                    Style::new().fg(FG).bold(),
-                ),
-                Span::styled(q, Style::new().fg(YELLOW)),
-            ]));
+                _ => {
+                    row.push(Span::styled(
+                        format!("{} nodes (quota n/a)", s.count),
+                        Style::new().fg(p.fg_dim),
+                    ));
+                }
+            }
+            lines.push(Line::from(row));
         }
     }
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
-        Span::styled(" [ESC / Q] ", Style::new().fg(RED).bold()),
-        Span::styled("CLOSE ANALYTICS", Style::new().fg(FG_DIM)),
+        Span::styled(" Esc / q ", Style::new().fg(p.fg_dim).bg(p.surface).bold()),
+        Span::styled(" Close", Style::new().fg(p.fg_dim)),
     ]));
     f.render_widget(Paragraph::new(lines), inner);
 }

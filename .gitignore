@@ -1,6 +1,7 @@
-# Rust build artifacts
+# Rust & Qt/CMake build artifacts
 target/
 /target
+gui/build/
 
 # Archives
 *.zip
