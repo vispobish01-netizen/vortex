@@ -345,7 +345,12 @@ pub fn run_preflight_check() -> PreflightReport {
         (false, vec!["xray not found".into()])
     };
 
-    let can_sudo_passwordless = check_sudo_passwordless();
+    let has_effective_caps = singbox_has_caps || (!singbox_found && xray_has_caps);
+    let can_sudo_passwordless = if is_root || has_effective_caps {
+        false
+    } else {
+        check_sudo_passwordless()
+    };
     let has_pkexec = check_pkexec();
 
     let mut issues = Vec::new();
@@ -361,7 +366,6 @@ pub fn run_preflight_check() -> PreflightReport {
         issues.push("/dev/net/tun cannot be opened with read/write permissions".into());
     }
 
-    let has_effective_caps = singbox_has_caps || (!singbox_found && xray_has_caps);
     let strategy = if is_root {
         PrivilegeStrategy::DirectRoot
     } else if has_effective_caps {

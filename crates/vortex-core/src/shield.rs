@@ -67,22 +67,24 @@ pub fn set_enabled_preference(enabled: bool) {
     }
 }
 
-/// Checks whether the nftables table `table inet vortex` is currently loaded in the kernel.
-pub fn is_nftables_active() -> bool {
+fn is_nftables_active_inner(allow_sudo: bool) -> bool {
     if !have("nft") {
         return false;
     }
-    if Command::new("nft")
+    if let Ok(out) = Command::new("nft")
         .args(["list", "table", "inet", NFT_TABLE_NAME])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .output()
     {
-        return true;
+        if out.status.success() {
+            return true;
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.contains("Operation not permitted") && !stderr.contains("Permission denied") {
+            return false;
+        }
     }
-    if unsafe { libc::geteuid() != 0 } && crate::privilege::check_sudo_passwordless() {
+    if allow_sudo && unsafe { libc::geteuid() != 0 } && crate::privilege::check_sudo_passwordless()
+    {
         return Command::new("sudo")
             .args(["-n", "nft", "list", "table", "inet", NFT_TABLE_NAME])
             .stdout(Stdio::null())
@@ -94,22 +96,29 @@ pub fn is_nftables_active() -> bool {
     false
 }
 
-/// Checks whether legacy iptables `VORTEX_SHIELD` chain is currently active in OUTPUT.
-pub fn is_iptables_active() -> bool {
+/// Checks whether the `inet vortex` nftables table is currently present in kernel.
+pub fn is_nftables_active() -> bool {
+    is_nftables_active_inner(true)
+}
+
+fn is_iptables_active_inner(allow_sudo: bool) -> bool {
     if !have("iptables") {
         return false;
     }
-    if Command::new("iptables")
+    if let Ok(out) = Command::new("iptables")
         .args(["-C", "OUTPUT", "-j", "VORTEX_SHIELD"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .output()
     {
-        return true;
+        if out.status.success() {
+            return true;
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.contains("Permission denied") && !stderr.contains("Operation not permitted") {
+            return false;
+        }
     }
-    if unsafe { libc::geteuid() != 0 } && crate::privilege::check_sudo_passwordless() {
+    if allow_sudo && unsafe { libc::geteuid() != 0 } && crate::privilege::check_sudo_passwordless()
+    {
         return Command::new("sudo")
             .args(["-n", "iptables", "-C", "OUTPUT", "-j", "VORTEX_SHIELD"])
             .stdout(Stdio::null())
@@ -121,9 +130,20 @@ pub fn is_iptables_active() -> bool {
     false
 }
 
+/// Checks whether legacy iptables `VORTEX_SHIELD` chain is currently active in OUTPUT.
+pub fn is_iptables_active() -> bool {
+    is_iptables_active_inner(true)
+}
+
 /// Verifies live kernel firewall state rather than blindly trusting stale state files.
 pub fn is_armed() -> bool {
-    is_nftables_active() || is_iptables_active()
+    // Only fall back to non-interactive sudo polling if the saved state file says the shield
+    // may be armed; otherwise avoid spamming auth/journal logs with `sudo -n true` every tick.
+    let state_claims_armed = read_shield_state_file()
+        .and_then(|s| serde_json::from_str::<ShieldStatus>(&s).ok())
+        .map(|st| st.armed)
+        .unwrap_or(false);
+    is_nftables_active_inner(state_claims_armed) || is_iptables_active_inner(state_claims_armed)
 }
 
 pub fn status() -> ShieldStatus {

@@ -2195,8 +2195,8 @@ ApplicationWindow {
             anchors.right: parent.right
             anchors.bottom: parent.bottom
             anchors.margins: 18
-            width: Math.min(440, toastRow.implicitWidth + 28)
-            height: 38
+            width: Math.min(540, Math.max(200, toastRow.implicitWidth + 28))
+            height: Math.max(38, toastRow.implicitHeight + 18)
             radius: win.chipRadius
             color: win.surfaceColor
             border.color: backend.toastOk ? win.greenColor : win.redColor
@@ -2204,7 +2204,11 @@ ApplicationWindow {
 
             RowLayout {
                 id: toastRow
-                anchors.centerIn: parent
+                anchors.fill: parent
+                anchors.leftMargin: 14
+                anchors.rightMargin: 14
+                anchors.topMargin: 8
+                anchors.bottomMargin: 8
                 spacing: 8
                 Rectangle {
                     Layout.preferredWidth: 8
@@ -2213,12 +2217,15 @@ ApplicationWindow {
                     color: backend.toastOk ? win.greenColor : win.redColor
                 }
                 Label {
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: 486
                     text: backend.toastMessage
                     font.pixelSize: 12
                     font.bold: true
                     color: win.brightColor
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 3
                     elide: Text.ElideRight
-                    Layout.maximumWidth: 380
                 }
             }
             MouseArea {

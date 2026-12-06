@@ -13,12 +13,12 @@ RestartSec=3s
 TimeoutStartSec=15s
 TimeoutStopSec=15s
 
-# NOTE: Do not set NoNewPrivileges=yes here if sing-box / xray rely on
-# filesystem capabilities (`vortex setup`: cap_net_admin,cap_net_raw,cap_net_bind_service+ep)
-# for rootless TUN creation inside a user service.
-
-# Storage, managed core binaries, and runtime paths
-ReadWritePaths=%t %h/.config/vortex %h/.local/share/vortex -/run/vortex
+# NOTE: Do NOT set NoNewPrivileges=yes or any mount-namespacing directive
+# (ReadWritePaths=, ProtectSystem=, PrivateTmp=, etc.) in this user unit.
+# systemd --user implements mount namespacing via an unprivileged user
+# namespace (CLONE_NEWUSER), which strips CAP_NET_ADMIN against the host
+# network namespace and breaks TUN creation (TUNSETIFF: operation not permitted)
+# even when sing-box/xray hold file capabilities from `vortex setup`.
 
 [Install]
 WantedBy=default.target
