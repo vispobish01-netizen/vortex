@@ -6,6 +6,7 @@ unmaintained = "workspace"
 yanked = "warn"
 ignore = [
     { id = "RUSTSEC-2026-0387", reason = "Transitive via age -> p256; vortex-core only uses age::x25519 and legacy age::scrypt" },
+    { id = "RUSTSEC-2026-0620", reason = "Transitive via age -> x25519-dalek -> curve25519-dalek 4.1.3; advisory explicitly states x25519-dalek x-only multiplication and stable rustc builds are unaffected" },
 ]
 
 [licenses]
