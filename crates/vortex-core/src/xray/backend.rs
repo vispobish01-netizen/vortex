@@ -2,11 +2,9 @@ use anyhow::{bail, Context, Result};
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -14,22 +12,36 @@ use super::config::{
     generate_xray_bridge_config, generate_xray_config, validate_xray_config_file,
     DEFAULT_XRAY_PROXY_PORT, DEFAULT_XRAY_TUN_IFACE,
 };
-use super::install::{get_binary_version, resolve_xray_binary};
+use super::install::resolve_xray_binary;
 use crate::backend::Backend;
 use crate::model::Profile;
-use crate::tunnel::{active_run_dir, now, Session};
+use crate::tunnel::{
+    active_run_dir, flush_dns_caches, iface_exists, is_proxy_only_mode, kill_pid, now, proc_alive,
+    reap_pid, spawn_detached_with_log, tail_log_from, write_secret_path, Session,
+};
 
-/// Backend implementation driving Xray-core as a first-class tunnel engine
-pub struct XrayBackend {
-    #[allow(dead_code)]
-    supervisor_running: Arc<AtomicBool>,
+static XRAY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ProbeGuard {
+    pid: Option<u32>,
+    temp_dir: PathBuf,
 }
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            kill_pid(pid);
+        }
+        let _ = fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+/// Backend implementation driving Xray-core as a first-class tunnel engine.
+pub struct XrayBackend;
 
 impl XrayBackend {
     pub fn new() -> Self {
-        Self {
-            supervisor_running: Arc::new(AtomicBool::new(false)),
-        }
+        Self
     }
 
     /// Selects an unused random port on 127.0.0.1.
@@ -41,7 +53,7 @@ impl XrayBackend {
     }
 
     /// Selects two distinct ephemeral localhost ports.
-    fn pick_two_free_ports() -> (u16, u16) {
+    pub fn pick_two_free_ports() -> (u16, u16) {
         let l1 = TcpListener::bind("127.0.0.1:0").ok();
         let l2 = TcpListener::bind("127.0.0.1:0").ok();
         let p1 = l1
@@ -55,77 +67,6 @@ impl XrayBackend {
             .map(|a| a.port())
             .unwrap_or_else(|| p1.saturating_add(1));
         (p1, p2)
-    }
-
-    /// Safely writes runtime files with strict 0600 permissions
-    fn write_secret(path: &Path, content: &str) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            crate::crypto::fix_file_ownership(parent);
-        }
-        fs::write(path, content)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        crate::crypto::fix_file_ownership(path);
-        Ok(())
-    }
-
-    /// Checks if a PID is still actively running (not zombie)
-    pub fn is_alive(pid: u32) -> bool {
-        fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|s| {
-                s.rsplit(')')
-                    .next()
-                    .and_then(|r| r.trim_start().chars().next())
-            })
-            .map(|c| c != 'Z')
-            .unwrap_or(false)
-    }
-
-    /// Cleanly kills a process with SIGTERM, reaps it, and falls back to SIGKILL (no zombies)
-    pub fn kill_cleanly(pid: u32) {
-        let reap = |p: u32| unsafe {
-            let _ = libc::waitpid(p as i32, std::ptr::null_mut(), libc::WNOHANG);
-        };
-        unsafe {
-            let _ = libc::kill(pid as i32, libc::SIGTERM);
-        }
-        for _ in 0..40 {
-            reap(pid);
-            if !Self::is_alive(pid) {
-                reap(pid);
-                return;
-            }
-            sleep(Duration::from_millis(50));
-        }
-        unsafe {
-            let _ = libc::kill(pid as i32, libc::SIGKILL);
-        }
-        for _ in 0..10 {
-            reap(pid);
-            if !Self::is_alive(pid) {
-                break;
-            }
-            sleep(Duration::from_millis(20));
-        }
-        reap(pid);
-    }
-
-    /// Spawns a detached child process with setsid so it doesn't get signal crosstalk
-    fn spawn_detached(cmd: &mut Command, log: fs::File) -> Result<u32> {
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        let child = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log))
-            .spawn()?;
-        Ok(child.id())
     }
 
     /// Starts Xray-core as an unprivileged local SOCKS5 bridge (`127.0.0.1:<port>`)
@@ -155,11 +96,16 @@ impl XrayBackend {
             effective_iface,
         )?;
         let cfg_str = serde_json::to_string_pretty(&cfg)?;
-        Self::write_secret(&conf_path, &cfg_str)?;
-        Self::write_secret(&api_port_path, &api_port.to_string())?;
+        write_secret_path(&conf_path, &cfg_str)?;
+        write_secret_path(&api_port_path, &api_port.to_string())?;
 
-        self.validate_config(&cfg_str)
-            .context("Xray rejected bridge configuration on startup")?;
+        if let Err(e) = validate_xray_config_file(&xray_bin, &conf_path)
+            .context("Xray rejected bridge configuration on startup")
+        {
+            let _ = fs::remove_file(&conf_path);
+            let _ = fs::remove_file(&api_port_path);
+            return Err(e);
+        }
 
         let log_file = fs::OpenOptions::new()
             .create(true)
@@ -171,14 +117,16 @@ impl XrayBackend {
         if let Some(asset_dir) = crate::xray::install::geo_assets_dir() {
             cmd.env("XRAY_LOCATION_ASSET", asset_dir);
         }
-        cmd.args(["run", "-c", conf_path.to_str().unwrap()]);
+        cmd.args(["run", "-c"]).arg(&conf_path);
 
-        let pid = Self::spawn_detached(&mut cmd, log_file)?;
+        let pid = spawn_detached_with_log(&mut cmd, log_file)?;
 
         for _ in 0..80 {
-            if !Self::is_alive(pid) {
-                let log_tail = fs::read_to_string(&log_path).unwrap_or_default();
-                let last_err = log_tail.lines().rev().take(3).collect::<Vec<_>>().join(" ");
+            if !proc_alive(pid) {
+                reap_pid(pid);
+                let last_err = tail_log_from(&log_path, 3).join(" ");
+                let _ = fs::remove_file(&conf_path);
+                let _ = fs::remove_file(&api_port_path);
                 bail!("Xray bridge exited unexpectedly (pid {pid}): {last_err}");
             }
             if std::net::TcpStream::connect_timeout(
@@ -204,32 +152,43 @@ impl XrayBackend {
             sleep(Duration::from_millis(50));
         }
 
-        Self::kill_cleanly(pid);
+        kill_pid(pid);
+        let _ = fs::remove_file(&conf_path);
+        let _ = fs::remove_file(&api_port_path);
         bail!("Timed out waiting for Xray SOCKS5 bridge to bind on 127.0.0.1:{socks_port}")
     }
 
-    /// Runs a latency test through a temporary isolated Xray bridge instance
+    /// Runs a real end-to-end HTTP delay test through a temporary isolated Xray bridge instance.
     pub fn probe_real_delay(&self, profile: &Profile, timeout: Duration) -> Result<u32> {
         let xray_bin = resolve_xray_binary()?;
         let (temp_port, api_port) = Self::pick_two_free_ports();
 
         let cfg = generate_xray_bridge_config(profile, temp_port, api_port, None, None)?;
 
-        let temp_dir = std::env::temp_dir().join(format!(
-            "vortex_probe_{}_{}",
-            profile.id,
-            std::process::id()
-        ));
+        let seq = XRAY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_dir =
+            std::env::temp_dir().join(format!("vortex_xray_probe_{}_{}", std::process::id(), seq));
         fs::create_dir_all(&temp_dir)?;
+        let _ = fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700));
+        let mut guard = ProbeGuard {
+            pid: None,
+            temp_dir: temp_dir.clone(),
+        };
+
         let conf_file = temp_dir.join("config.json");
-        Self::write_secret(&conf_file, &serde_json::to_string(&cfg)?)?;
+        crate::crypto::atomic_write_mode(
+            &conf_file,
+            serde_json::to_string(&cfg)?.as_bytes(),
+            0o600,
+        )?;
 
         let mut cmd = Command::new(&xray_bin);
         if let Some(asset_dir) = crate::xray::install::geo_assets_dir() {
             cmd.env("XRAY_LOCATION_ASSET", asset_dir);
         }
         let child = cmd
-            .args(["run", "-c", conf_file.to_str().unwrap()])
+            .args(["run", "-c"])
+            .arg(&conf_file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -237,10 +196,12 @@ impl XrayBackend {
             .context("Failed to spawn probe Xray instance")?;
 
         let child_pid = child.id();
+        guard.pid = Some(child_pid);
 
         let mut ready = false;
         for _ in 0..30 {
-            if !Self::is_alive(child_pid) {
+            if !proc_alive(child_pid) {
+                reap_pid(child_pid);
                 break;
             }
             if std::net::TcpStream::connect_timeout(
@@ -255,48 +216,32 @@ impl XrayBackend {
             sleep(Duration::from_millis(50));
         }
 
-        let res = if ready {
-            let test_urls = [
-                "http://cp.cloudflare.com/generate_204",
-                "http://www.google.com/generate_204",
-                "http://connectivitycheck.gstatic.com/generate_204",
-            ];
-            let mut probe_res = Err(anyhow::anyhow!(
-                "HTTP probe through Xray proxy timed out or failed"
-            ));
+        if !ready {
+            bail!("Temporary probe Xray instance failed to bind");
+        }
 
-            for url in test_urls {
-                let start = Instant::now();
-                let curl_out = Command::new("curl")
-                    .args([
-                        "-s",
-                        "--max-time",
-                        &timeout.as_secs().max(1).to_string(),
-                        "-x",
-                        &format!("socks5://127.0.0.1:{temp_port}"),
-                        url,
-                    ])
-                    .output();
+        let test_urls = [
+            "http://cp.cloudflare.com/generate_204",
+            "http://www.google.com/generate_204",
+            "http://connectivitycheck.gstatic.com/generate_204",
+        ];
+        let max_time = timeout.as_secs().max(1).to_string();
+        let proxy_url = format!("socks5h://127.0.0.1:{temp_port}");
 
-                if let Ok(o) = curl_out {
-                    if o.status.success() {
-                        let elapsed = start.elapsed().as_millis() as u32;
-                        probe_res = Ok(elapsed);
-                        break;
-                    }
+        for url in test_urls {
+            let start = Instant::now();
+            let curl_out = Command::new("curl")
+                .args(["-fsS", "--max-time", &max_time, "-x", &proxy_url, url])
+                .output();
+
+            if let Ok(o) = curl_out {
+                if o.status.success() {
+                    return Ok(start.elapsed().as_millis() as u32);
                 }
             }
-            probe_res
-        } else {
-            Err(anyhow::anyhow!(
-                "Temporary probe Xray instance failed to bind"
-            ))
-        };
+        }
 
-        Self::kill_cleanly(child_pid);
-        let _ = fs::remove_dir_all(temp_dir);
-
-        res
+        bail!("HTTP probe through Xray proxy timed out or failed")
     }
 }
 
@@ -315,22 +260,21 @@ impl Backend for XrayBackend {
         resolve_xray_binary().is_ok()
     }
 
-    fn version(&self) -> Option<String> {
-        resolve_xray_binary()
-            .ok()
-            .and_then(|p| get_binary_version(&p))
-    }
-
     fn validate_config(&self, config_content: &str) -> Result<()> {
         let xray_bin = resolve_xray_binary()?;
-        let temp_dir = std::env::temp_dir().join(format!("vortex_test_{}", std::process::id()));
+        let seq = XRAY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_dir =
+            std::env::temp_dir().join(format!("vortex_xray_val_{}_{}", std::process::id(), seq));
         fs::create_dir_all(&temp_dir)?;
+        let _ = fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700));
+        let _guard = ProbeGuard {
+            pid: None,
+            temp_dir: temp_dir.clone(),
+        };
         let conf_path = temp_dir.join("test.json");
-        Self::write_secret(&conf_path, config_content)?;
+        crate::crypto::atomic_write_mode(&conf_path, config_content.as_bytes(), 0o600)?;
 
-        let res = validate_xray_config_file(&xray_bin, &conf_path);
-        let _ = fs::remove_dir_all(temp_dir);
-        res
+        validate_xray_config_file(&xray_bin, &conf_path)
     }
 
     fn start(&self, profile: &Profile, runtime_dir: &Path) -> Result<Session> {
@@ -340,11 +284,7 @@ impl Backend for XrayBackend {
         let mixed_port = DEFAULT_XRAY_PROXY_PORT;
         let api_port = Self::pick_random_api_port();
 
-        let is_proxy_only = crate::storage::get_mode_preference().is_proxy()
-            || profile.backend_type.as_deref() == Some("proxy")
-            || std::env::var("VORTEX_MODE")
-                .map(|m| m.eq_ignore_ascii_case("proxy"))
-                .unwrap_or(false);
+        let is_proxy_only = is_proxy_only_mode(profile);
 
         let conf_path = runtime_dir.join("xray.json");
         let log_path = runtime_dir.join("xray.log");
@@ -360,12 +300,16 @@ impl Backend for XrayBackend {
         )?;
 
         let cfg_str = serde_json::to_string_pretty(&cfg)?;
-        Self::write_secret(&conf_path, &cfg_str)?;
-        Self::write_secret(&api_port_path, &api_port.to_string())?;
+        write_secret_path(&conf_path, &cfg_str)?;
+        write_secret_path(&api_port_path, &api_port.to_string())?;
 
-        // Pre-flight test
-        self.validate_config(&cfg_str)
-            .context("Xray rejected configuration on startup")?;
+        if let Err(e) = validate_xray_config_file(&xray_bin, &conf_path)
+            .context("Xray rejected configuration on startup")
+        {
+            let _ = fs::remove_file(&conf_path);
+            let _ = fs::remove_file(&api_port_path);
+            return Err(e);
+        }
 
         let log_file = fs::OpenOptions::new()
             .create(true)
@@ -373,47 +317,68 @@ impl Backend for XrayBackend {
             .truncate(true)
             .open(&log_path)?;
 
+        let asset_dir = crate::xray::install::geo_assets_dir();
         let mut cmd = if is_proxy_only {
-            Command::new(&xray_bin)
+            let mut c = Command::new(&xray_bin);
+            if let Some(ref dir) = asset_dir {
+                c.env("XRAY_LOCATION_ASSET", dir);
+            }
+            c
         } else {
             let preflight = crate::privilege::run_preflight_check();
             if !preflight.tun_device_exists {
+                let _ = fs::remove_file(&conf_path);
+                let _ = fs::remove_file(&api_port_path);
                 bail!("Linux TUN device /dev/net/tun is missing (run `sudo modprobe tun` to enable the kernel TUN driver)");
             }
 
             let (has_caps, _) = crate::privilege::check_file_caps(&xray_bin);
             if unsafe { libc::geteuid() == 0 } || has_caps {
-                Command::new(&xray_bin)
+                let mut c = Command::new(&xray_bin);
+                if let Some(ref dir) = asset_dir {
+                    c.env("XRAY_LOCATION_ASSET", dir);
+                }
+                c
             } else if crate::privilege::check_sudo_passwordless() {
                 let mut c = Command::new("sudo");
-                c.args(["-n", &xray_bin.to_string_lossy()]);
+                c.arg("-n");
+                if let Some(ref dir) = asset_dir {
+                    c.arg("env");
+                    let mut env_arg = std::ffi::OsString::from("XRAY_LOCATION_ASSET=");
+                    env_arg.push(dir);
+                    c.arg(env_arg);
+                }
+                c.arg(&xray_bin);
                 c
             } else {
+                let _ = fs::remove_file(&conf_path);
+                let _ = fs::remove_file(&api_port_path);
                 bail!(
                     "Xray requires CAP_NET_ADMIN or root to configure TUN interface. Run `vortex setup` to grant passwordless capabilities, authenticate via sudo, or switch to proxy mode using `vortex mode proxy`."
                 );
             }
         };
 
-        if let Some(asset_dir) = crate::xray::install::geo_assets_dir() {
-            cmd.env("XRAY_LOCATION_ASSET", asset_dir);
-        }
+        cmd.args(["run", "-c"]).arg(&conf_path);
 
-        cmd.args(["run", "-c", conf_path.to_str().unwrap()]);
+        let pid = spawn_detached_with_log(&mut cmd, log_file)?;
 
-        let pid = Self::spawn_detached(&mut cmd, log_file)?;
-
-        // Wait for tunnel interface or sockets
         for _ in 0..80 {
-            if !Self::is_alive(pid) {
-                let log_tail = fs::read_to_string(&log_path).unwrap_or_default();
-                let last_err = log_tail.lines().rev().take(3).collect::<Vec<_>>().join(" ");
+            if !proc_alive(pid) {
+                reap_pid(pid);
+                let last_err = tail_log_from(&log_path, 3).join(" ");
+                let _ = fs::remove_file(&conf_path);
+                let _ = fs::remove_file(&api_port_path);
                 bail!("Xray process exited unexpectedly (pid {pid}): {last_err}");
             }
 
-            // Check if local proxy or tun interface is up
             if is_proxy_only {
-                if std::net::TcpStream::connect(format!("127.0.0.1:{mixed_port}")).is_ok() {
+                if std::net::TcpStream::connect_timeout(
+                    &SocketAddr::from(([127, 0, 0, 1], mixed_port)),
+                    Duration::from_millis(50),
+                )
+                .is_ok()
+                {
                     let session = Session {
                         id: profile.id.clone(),
                         name: profile.name.clone(),
@@ -428,7 +393,7 @@ impl Backend for XrayBackend {
                     };
                     return Ok(session);
                 }
-            } else if Path::new(&format!("/sys/class/net/{tun_iface}")).exists() {
+            } else if iface_exists(tun_iface) {
                 let session = Session {
                     id: profile.id.clone(),
                     name: profile.name.clone(),
@@ -446,53 +411,51 @@ impl Backend for XrayBackend {
             sleep(Duration::from_millis(50));
         }
 
-        Self::kill_cleanly(pid);
+        kill_pid(pid);
+        let _ = fs::remove_file(&conf_path);
+        let _ = fs::remove_file(&api_port_path);
         bail!("Timed out waiting for Xray tunnel to initialize")
     }
 
     fn stop(&self, session: &Session) -> Result<()> {
         if let Some(pid) = session.pid {
-            Self::kill_cleanly(pid);
+            kill_pid(pid);
         }
         if let Some(spid) = session.sidecar_pid {
-            Self::kill_cleanly(spid);
+            kill_pid(spid);
         }
 
         let _ = fs::remove_file(&session.conf);
-
+        if let Some(sess_dir) = Path::new(&session.conf).parent() {
+            let _ = fs::remove_file(sess_dir.join("xray_api_port"));
+        }
         let r_dir = active_run_dir();
         let _ = fs::remove_file(r_dir.join("xray_api_port"));
 
         let iface = &session.iface;
-        if !iface.starts_with("127.0.0.1") && Path::new(&format!("/sys/class/net/{iface}")).exists()
-        {
+        if !iface.contains(':') && !iface.contains('/') && iface_exists(iface) {
             let _ = Command::new("ip")
                 .args(["link", "delete", "dev", iface])
                 .output();
+            if iface_exists(iface) && unsafe { libc::geteuid() != 0 } {
+                let _ = Command::new("sudo")
+                    .args(["-n", "ip", "link", "delete", "dev", iface])
+                    .output();
+            }
+            flush_dns_caches(Some(iface));
         }
 
         Ok(())
     }
-
-    fn query_traffic(&self, session: &Session) -> Result<(u64, u64)> {
-        if let Some((rx, tx)) = query_xray_stats() {
-            if rx > 0 || tx > 0 {
-                return Ok((rx, tx));
-            }
-        }
-
-        if let Some((rx, tx)) = crate::tunnel::bytes(&session.iface) {
-            return Ok((rx, tx));
-        }
-
-        Ok((0, 0))
-    }
 }
 
 /// Queries live RX/TX byte counters from Xray-core gRPC `StatsService`.
+/// Counts only the `"proxy"` outbound (falling back to primary inbound) so `dialerProxy`
+/// chains (e.g. TLS fragmentation) are never double-counted.
 pub(crate) fn query_xray_stats() -> Option<(u64, u64)> {
     let r_dir = active_run_dir();
     let api_port = fs::read_to_string(r_dir.join("xray_api_port"))
+        .or_else(|_| fs::read_to_string(Path::new(crate::tunnel::RUN).join("xray_api_port")))
         .ok()
         .and_then(|s| s.trim().parse::<u16>().ok())?;
     let xray_bin = resolve_xray_binary().ok()?;
@@ -509,21 +472,33 @@ pub(crate) fn query_xray_stats() -> Option<(u64, u64)> {
     }
     let val = serde_json::from_slice::<serde_json::Value>(&out.stdout).ok()?;
     let stats = val["stat"].as_array()?;
-    let mut rx = 0u64;
-    let mut tx = 0u64;
+    let mut proxy_rx = 0u64;
+    let mut proxy_tx = 0u64;
+    let mut in_rx = 0u64;
+    let mut in_tx = 0u64;
     for s in stats {
         let name = s["name"].as_str().unwrap_or("");
         let value = s["value"]
             .as_u64()
             .or_else(|| s["value"].as_str().and_then(|v| v.parse::<u64>().ok()))
             .unwrap_or(0);
-        if name.starts_with("outbound>>>") && !name.contains(">>>api>>>") {
+        if name.starts_with("outbound>>>proxy>>>traffic>>>") {
             if name.ends_with(">>>downlink") {
-                rx = rx.saturating_add(value);
+                proxy_rx = proxy_rx.saturating_add(value);
             } else if name.ends_with(">>>uplink") {
-                tx = tx.saturating_add(value);
+                proxy_tx = proxy_tx.saturating_add(value);
+            }
+        } else if name.starts_with("inbound>>>") && !name.starts_with("inbound>>>api-in>>>") {
+            if name.ends_with(">>>downlink") {
+                in_rx = in_rx.saturating_add(value);
+            } else if name.ends_with(">>>uplink") {
+                in_tx = in_tx.saturating_add(value);
             }
         }
     }
-    Some((rx, tx))
+    if proxy_rx > 0 || proxy_tx > 0 {
+        Some((proxy_rx, proxy_tx))
+    } else {
+        Some((in_rx, in_tx))
+    }
 }

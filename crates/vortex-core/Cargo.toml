@@ -4,14 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
-description = "Core library for Vortex — VPN/proxy models, IPC protocol, probing, routing, and tunnel management"
+description = "Core library for Vortex — Xray-core (v2ray) & sing-box VPN/proxy models, IPC, probing, routing, and tunnel management"
+
+[features]
+default = []
+qr = ["dep:qrcode", "dep:rqrr", "dep:image"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1.0"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 tracing = "0.1"
 anyhow = "1"
 url = "2"
@@ -19,12 +22,12 @@ percent-encoding = "2"
 base64 = "0.22"
 toml = "0.8"
 libc = "0.2"
-qrcode = { version = "0.14.1", default-features = false }
-flate2 = "1"
-age = "0.12.1"
-keyring = "4.2.0"
-rqrr = "0.11.0"
-image = "0.25.10"
 regex = "1"
 sha2 = "0.10"
+age = "0.12.1"
 zeroize = { version = "1.8", features = ["derive"] }
+
+# Optional QR rendering & screenshot scanning (enabled by CLI/TUI, excluded from vortexd)
+qrcode = { version = "0.14.1", default-features = false, optional = true }
+rqrr = { version = "0.11.0", optional = true }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"], optional = true }

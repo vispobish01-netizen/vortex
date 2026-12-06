@@ -1,5 +1,9 @@
 use anyhow::{bail, Context, Result};
-use std::{os::unix::process::CommandExt, process::Command};
+use std::{
+    os::unix::process::CommandExt,
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use vortex_core::ipc::{IpcRequest, IpcResponse};
 use vortex_core::{ping, storage, store, tunnel};
 
@@ -8,61 +12,10 @@ use super::notify::{send_notification, which_exists};
 use super::profiles::{find, load_profiles};
 use super::status::{detect_country_flag, fmt_ping};
 
-pub fn handle_auth(args: &[String]) -> Result<()> {
-    let q = args.get(1).map(String::as_str).unwrap_or("");
-    let p = find(q)?;
-    if p.kind != store::Kind::Ovpn {
-        bail!("credentials are only applicable to OpenVPN profiles");
-    }
-    if args.iter().any(|a| a == "--clear" || a == "-c") {
-        if let Some(client) = get_ipc() {
-            match client.request_sync(&IpcRequest::ClearAuth {
-                profile_id: p.id.clone(),
-            })? {
-                IpcResponse::Ok => {
-                    println!("cleared saved credentials for '{}'", p.name);
-                    return Ok(());
-                }
-                IpcResponse::Error(e) => bail!("ClearAuth failed: {e}"),
-                _ => {}
-            }
-        }
-        store::clear_auth(&p.id)?;
-        println!("cleared saved credentials for '{}'", p.name);
-        return Ok(());
-    }
-    if let Some(ref a) = p.auth {
-        println!("current saved username for '{}': {}", p.name, a.username);
-    }
-    let cred = tunnel::prompt_ovpn_credentials(p.auth.as_ref().map(|a| a.username.as_str()))?;
-    if cred.save {
-        if let Some(client) = get_ipc() {
-            match client.request_sync(&IpcRequest::SetAuth {
-                profile_id: p.id.clone(),
-                username: cred.username.clone(),
-                password: cred.password.clone(),
-            })? {
-                IpcResponse::Ok => {
-                    println!("credentials saved for '{}'", p.name);
-                    return Ok(());
-                }
-                IpcResponse::Error(e) => bail!("SetAuth failed: {e}"),
-                _ => {}
-            }
-        }
-        store::set_auth(&p.id, cred.username, cred.password)?;
-        println!("credentials saved for '{}'", p.name);
-    } else {
-        if let Some(client) = get_ipc() {
-            let _ = client.request_sync(&IpcRequest::ClearAuth {
-                profile_id: p.id.clone(),
-            });
-        } else {
-            store::clear_auth(&p.id)?;
-        }
-        println!("credentials entered (not saved)");
-    }
-    Ok(())
+static EXEC_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_exec_signal(_sig: libc::c_int) {
+    EXEC_INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
 pub fn handle_best() -> Result<()> {
@@ -117,7 +70,10 @@ pub fn handle_best() -> Result<()> {
     }
 }
 
-pub fn reexec_sudo(args: &[String]) -> Result<()> {
+/// Re-executes `vortex` under `sudo` for direct privileged operations.
+/// Never forwards untrusted `VORTEX_RUN_DIR`; sets `VORTEX_DIRECT=1` when `force_direct`
+/// is true so a privileged child does not loop back into an unprivileged user daemon.
+pub fn reexec_sudo(args: &[String], force_direct: bool) -> Result<()> {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
         if get_ipc().is_none() {
@@ -131,63 +87,30 @@ pub fn reexec_sudo(args: &[String]) -> Result<()> {
         bail!("sudo re-exec is not supported when stdin is not a TTY");
     }
     let exe = std::env::current_exe()?;
-    let err = Command::new("sudo")
-        .arg("--preserve-env=WAYLAND_DISPLAY,XDG_RUNTIME_DIR,TERM,COLORTERM,LANG,VORTEX_SOCK,VORTEX_BACKEND,VORTEX_MODE,VORTEX_RUN_DIR")
-        .arg(exe)
-        .args(args)
-        .exec();
+    let mut cmd = Command::new("sudo");
+    let preserve = if force_direct {
+        "--preserve-env=WAYLAND_DISPLAY,XDG_RUNTIME_DIR,TERM,COLORTERM,LANG,VORTEX_BACKEND,VORTEX_MODE"
+    } else {
+        "--preserve-env=WAYLAND_DISPLAY,XDG_RUNTIME_DIR,TERM,COLORTERM,LANG,VORTEX_SOCK,VORTEX_BACKEND,VORTEX_MODE"
+    };
+    cmd.arg(preserve);
+    if force_direct {
+        cmd.arg("VORTEX_DIRECT=1");
+    }
+    let err = cmd.arg(exe).args(args).exec();
     bail!("could not run sudo: {err}");
 }
 
 pub fn connect_cli(p: &store::Profile) -> Result<()> {
-    let mut p = p.clone();
-    let creds = if tunnel::ovpn_needs_auth(&p) {
-        if let Some(ref a) = p.auth {
-            Some((a.username.clone(), a.password.clone()))
-        } else {
-            let cred = tunnel::prompt_ovpn_credentials(None)?;
-            if cred.save {
-                p.auth = Some(store::Auth {
-                    username: cred.username.clone(),
-                    password: cred.password.clone(),
-                    save: true,
-                });
-                store::save(&p)?;
-                println!("credentials saved for '{}'", p.name);
-            }
-            Some((cred.username, cred.password))
-        }
-    } else {
-        None
-    };
-    let s = tunnel::connect_with_credentials(
-        &p,
-        creds.as_ref().map(|(u, pw)| (u.as_str(), pw.as_str())),
-    )?;
+    let s = tunnel::connect(p)?;
     println!("connected: {} ({})", s.name, s.kind.tag());
     Ok(())
 }
 
 pub fn connect_profile(p: &store::Profile) -> Result<()> {
     if let Some(client) = get_ipc() {
-        let req = if tunnel::ovpn_needs_auth(p) && p.auth.is_none() {
-            let cred = tunnel::prompt_ovpn_credentials(None)?;
-            if cred.save {
-                let _ = client.request_sync(&IpcRequest::SetAuth {
-                    profile_id: p.id.clone(),
-                    username: cred.username.clone(),
-                    password: cred.password.clone(),
-                });
-            }
-            IpcRequest::ConnectWithCredentials {
-                profile_id: p.id.clone(),
-                username: cred.username,
-                password: cred.password,
-            }
-        } else {
-            IpcRequest::Connect {
-                profile_id: p.id.clone(),
-            }
+        let req = IpcRequest::Connect {
+            profile_id: p.id.clone(),
         };
 
         match client.request_sync(&req)? {
@@ -212,7 +135,7 @@ pub fn connect_profile(p: &store::Profile) -> Result<()> {
                     && unsafe { libc::geteuid() != 0 }
                     && !storage::get_mode_preference().is_proxy()
                 {
-                    return reexec_sudo(&["up".into(), p.id.clone()]);
+                    return reexec_sudo(&["up".into(), p.id.clone()], true);
                 }
                 bail!("Daemon connection error: {e}");
             }
@@ -221,7 +144,12 @@ pub fn connect_profile(p: &store::Profile) -> Result<()> {
     }
 
     if unsafe { libc::geteuid() } != 0 && !storage::get_mode_preference().is_proxy() {
-        return reexec_sudo(&["up".into(), p.id.clone()]);
+        let preflight = vortex_core::privilege::run_preflight_check();
+        let caps_ok =
+            preflight.singbox_has_caps || (!preflight.singbox_found && preflight.xray_has_caps);
+        if !caps_ok {
+            return reexec_sudo(&["up".into(), p.id.clone()], true);
+        }
     }
 
     connect_cli(p)?;
@@ -240,7 +168,7 @@ pub fn handle_down() -> Result<()> {
             IpcResponse::Status(_) | IpcResponse::Ok => {
                 send_notification(
                     "Vortex Disconnected",
-                    "Whole-system tunnel closed",
+                    "Tunnel closed",
                     Some("network-vpn-disconnected"),
                 );
                 println!("disconnected");
@@ -253,19 +181,32 @@ pub fn handle_down() -> Result<()> {
         }
     }
 
-    if tunnel::load_session().is_none() {
+    let sess = tunnel::load_session();
+    let has_tun = tunnel::iface_exists(tunnel::TUN_IF);
+    if sess.is_none() && !has_tun {
+        // Still clean any stale session/secret files if present
+        let _ = tunnel::disconnect();
         println!("disconnected");
         return Ok(());
     }
 
-    if unsafe { libc::geteuid() } != 0 {
-        return reexec_sudo(&["down".into()]);
+    let is_proxy_sess = sess
+        .as_ref()
+        .map(|s| s.iface.contains(':'))
+        .unwrap_or(false)
+        && !has_tun;
+
+    if !is_proxy_sess && unsafe { libc::geteuid() } != 0 {
+        let preflight = vortex_core::privilege::run_preflight_check();
+        if !preflight.can_sudo_passwordless {
+            return reexec_sudo(&["down".into()], true);
+        }
     }
 
     tunnel::disconnect()?;
     send_notification(
         "Vortex Disconnected",
-        "Whole-system tunnel closed",
+        "Tunnel closed",
         Some("network-vpn-disconnected"),
     );
     println!("disconnected");
@@ -319,7 +260,6 @@ pub fn handle_pick(args: &[String]) -> Result<()> {
         bail!("no profiles imported yet — use `vortex add <link>`");
     }
 
-    // 1. Native Omarchy desktop menu integration
     if which_exists("omarchy-menu-select") {
         let child = Command::new("omarchy-menu-select")
             .arg("Vortex Egress ❯")
@@ -458,6 +398,7 @@ pub fn handle_pick(args: &[String]) -> Result<()> {
 
 /// Runs an arbitrary subprocess through an isolated SOCKS5/HTTP proxy for a specific profile
 /// (or reuses active `127.0.0.1:1080` when `--node` is omitted and proxy is listening).
+/// Cleanly tears down the ephemeral proxy even on SIGINT / SIGTERM.
 pub fn handle_exec(args: &[String]) -> Result<()> {
     let mut node_query: Option<String> = None;
     let mut port_opt: Option<u16> = None;
@@ -505,13 +446,9 @@ pub fn handle_exec(args: &[String]) -> Result<()> {
     let bin = &args[idx];
     let cmd_args = &args[idx + 1..];
 
-    let active_1080 = std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], tunnel::PROXY_PORT)),
-        std::time::Duration::from_millis(60),
-    )
-    .is_ok();
+    let active_1080 = tunnel::is_local_proxy_listening();
 
-    let (_guard, socks_url, http_url) = if node_query.is_none() && port_opt.is_none() && active_1080
+    let (guard, socks_url, http_url) = if node_query.is_none() && port_opt.is_none() && active_1080
     {
         (
             None,
@@ -524,13 +461,25 @@ pub fn handle_exec(args: &[String]) -> Result<()> {
             "\x1b[1;36m◈ VORTEX EXEC // Spawning isolated proxy for '{}'...\x1b[0m",
             p.name
         );
-        let guard = tunnel::start_ephemeral_proxy(&p, port_opt)?;
-        let s = guard.socks_url();
-        let h = guard.http_url();
-        (Some(guard), s, h)
+        let g = tunnel::start_ephemeral_proxy(&p, port_opt)?;
+        let s = g.socks_url();
+        let h = g.http_url();
+        (Some(g), s, h)
     };
 
-    let status = Command::new(bin)
+    EXEC_INTERRUPTED.store(false, Ordering::SeqCst);
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            handle_exec_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_exec_signal as *const () as libc::sighandler_t,
+        );
+    }
+
+    let mut child = Command::new(bin)
         .args(cmd_args)
         .env("http_proxy", &http_url)
         .env("https_proxy", &http_url)
@@ -540,11 +489,23 @@ pub fn handle_exec(args: &[String]) -> Result<()> {
         .env("ALL_PROXY", &socks_url)
         .env("no_proxy", "localhost,127.0.0.1,::1")
         .env("NO_PROXY", "localhost,127.0.0.1,::1")
-        .status()?;
+        .spawn()?;
 
-    drop(_guard);
-    if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
+    let exit_code = loop {
+        if EXEC_INTERRUPTED.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break 130;
+        }
+        match child.try_wait()? {
+            Some(status) => break status.code().unwrap_or(1),
+            None => std::thread::sleep(std::time::Duration::from_millis(25)),
+        }
+    };
+
+    drop(guard);
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
     Ok(())
 }

@@ -1,15 +1,21 @@
-use crate::backend::{resolve_backend, resolve_backend_for_session, Backend};
-use crate::backends::OpenVpnBackend;
+use crate::backend::{resolve_backend, resolve_backend_for_session};
 use crate::model::{Kind, Profile};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    ffi::CString,
     fs,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    io::{Read, Seek, SeekFrom, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread::sleep,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -17,9 +23,10 @@ use std::{
 pub const RUN: &str = "/run/vortex";
 pub const TUN_IF: &str = "vx0";
 pub const PROXY_PORT: u16 = 1080;
-pub const ROUTING_FILE: &str = "/etc/vortex/routing.json";
 
-pub use crate::model::{ActiveFlow, RoutingConfig};
+pub use crate::model::ActiveFlow;
+
+static EPHEMERAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Session {
@@ -44,6 +51,13 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
+fn dir_is_writable(path: &Path) -> bool {
+    let Ok(cstr) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(cstr.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
 pub fn active_run_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("VORTEX_RUN_DIR") {
         if !dir.is_empty() {
@@ -53,10 +67,8 @@ pub fn active_run_dir() -> PathBuf {
         }
     }
     let default_run = Path::new(RUN);
-    if default_run.exists() {
-        let probe = default_run.join(format!(".probe_{}", std::process::id()));
-        if fs::write(&probe, b"1").is_ok() {
-            let _ = fs::remove_file(probe);
+    if default_run.is_dir() {
+        if dir_is_writable(default_run) {
             return default_run.to_path_buf();
         }
     } else if fs::create_dir_all(default_run).is_ok() {
@@ -67,12 +79,26 @@ pub fn active_run_dir() -> PathBuf {
         if !dir.is_empty() {
             let user_run = PathBuf::from(dir).join("vortex");
             if fs::create_dir_all(&user_run).is_ok() {
+                let _ = fs::set_permissions(&user_run, fs::Permissions::from_mode(0o700));
                 return user_run;
             }
         }
     }
-    let tmp = PathBuf::from(format!("/tmp/vortex-{}", unsafe { libc::getuid() }));
+    let uid = unsafe { libc::getuid() };
+    let tmp = PathBuf::from(format!("/tmp/vortex-{uid}"));
+    if let Ok(meta) = fs::symlink_metadata(&tmp) {
+        if !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid {
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700));
+            return tmp;
+        }
+        // Fallback private path if /tmp/vortex-<uid> was pre-created by another user/symlink
+        let alt = PathBuf::from(format!("/tmp/vortex-{uid}-{}", std::process::id()));
+        let _ = fs::create_dir_all(&alt);
+        let _ = fs::set_permissions(&alt, fs::Permissions::from_mode(0o700));
+        return alt;
+    }
     let _ = fs::create_dir_all(&tmp);
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700));
     tmp
 }
 
@@ -86,48 +112,44 @@ fn sess_path() -> PathBuf {
 
 fn write_session(s: &Session) -> Result<()> {
     let path = sess_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-        crate::crypto::fix_file_ownership(parent);
-    }
-    fs::write(&path, serde_json::to_string(s)?)?;
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+    let json = serde_json::to_string(s)?;
+    crate::crypto::atomic_write_mode(&path, json.as_bytes(), 0o644)?;
     crate::crypto::fix_file_ownership(&path);
     Ok(())
 }
 
-/// Writes a sensitive runtime file with `0600` permissions, creating parent directories if needed.
+/// Atomically writes a sensitive runtime file with `0600` permissions.
 pub fn write_secret_path(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-        crate::crypto::fix_file_ownership(parent);
-    }
-    fs::write(path, content)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    crate::crypto::atomic_write_mode(path, content.as_bytes(), 0o600)?;
     crate::crypto::fix_file_ownership(path);
     Ok(())
 }
 
-pub fn is_proxy_only_mode(p: &Profile) -> bool {
+pub fn is_proxy_only_mode(_p: &Profile) -> bool {
     crate::storage::get_mode_preference().is_proxy()
-        || p.backend_type.as_deref() == Some("proxy")
         || std::env::var("VORTEX_MODE")
             .map(|m| m.eq_ignore_ascii_case("proxy"))
             .unwrap_or(false)
 }
 
-/// Checks if a binary exists in standard system directories or `PATH`.
+/// Returns true if the local mixed/SOCKS5 proxy port (`127.0.0.1:PROXY_PORT`) is accepting connections.
+pub fn is_local_proxy_listening() -> bool {
+    TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], PROXY_PORT)),
+        Duration::from_millis(80),
+    )
+    .is_ok()
+}
+
+/// Checks if an executable binary exists in standard system directories or `PATH`.
 pub fn have(bin: &str) -> bool {
-    if ["/usr/bin", "/usr/local/bin", "/bin", "/usr/sbin", "/sbin"]
-        .iter()
-        .any(|d| Path::new(d).join(bin).is_file())
-    {
-        return true;
-    }
     crate::xray::install::which_in_path(bin).is_some()
 }
 
 pub fn proc_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
         .and_then(|s| {
@@ -149,10 +171,13 @@ pub fn ifaces() -> Vec<String> {
 }
 
 pub fn iface_exists(name: &str) -> bool {
-    Path::new(&format!("/sys/class/net/{name}")).exists()
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains("..")
+        && Path::new(&format!("/sys/class/net/{name}")).exists()
 }
 
-/// Returns the name of the host's primary physical default-route interface (excluding virtual TUN/WG links).
+/// Returns the name of the host's primary physical default-route interface (excluding virtual TUN links).
 pub fn default_egress_interface() -> Option<String> {
     let out = Command::new("ip")
         .args(["-o", "-4", "route", "show", "to", "default"])
@@ -182,10 +207,9 @@ pub fn default_egress_interface() -> Option<String> {
     None
 }
 
-pub fn tail_log(n: usize) -> Vec<String> {
-    let path = run_path("core.log");
-    let f = fs::File::open(&path).or_else(|_| fs::File::open(Path::new(RUN).join("core.log")));
-    let mut f = match f {
+/// Reads the last `n` lines of a specific log file (bounded to last 64 KiB).
+pub fn tail_log_from(path: &Path, n: usize) -> Vec<String> {
+    let mut f = match fs::File::open(path) {
         Ok(f) => f,
         Err(_) => return Vec::new(),
     };
@@ -205,6 +229,15 @@ pub fn tail_log(n: usize) -> Vec<String> {
         .iter()
         .map(|s| s.to_string())
         .collect()
+}
+
+pub fn tail_log(n: usize) -> Vec<String> {
+    let primary = run_path("core.log");
+    if primary.is_file() {
+        return tail_log_from(&primary, n);
+    }
+    let fallback = Path::new(RUN).join("core.log");
+    tail_log_from(&fallback, n)
 }
 
 // ───────────────────────── session ─────────────────────────
@@ -253,49 +286,98 @@ pub fn load_session() -> Option<Session> {
     }
 }
 
-fn query_clash_traffic() -> Option<(u64, u64)> {
-    use std::net::{SocketAddr, TcpStream};
+// ───────────────────────── Clash API & traffic stats ─────────────────────────
 
-    let addr: SocketAddr = "127.0.0.1:9090".parse().ok()?;
+fn read_clash_secret() -> Option<String> {
+    fs::read_to_string(run_path("clash_secret"))
+        .or_else(|_| fs::read_to_string(Path::new(RUN).join("clash_secret")))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Decodes an HTTP/1.1 response body, handling `Transfer-Encoding: chunked` transparently.
+pub(crate) fn decode_http_body(headers_lower: &str, raw_body: &[u8]) -> Vec<u8> {
+    if !headers_lower.contains("transfer-encoding:") || !headers_lower.contains("chunked") {
+        return raw_body.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw_body.len() {
+        let Some(rel_end) = raw_body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = &raw_body[pos..pos + rel_end];
+        let size_str = std::str::from_utf8(size_line)
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_str, 16) else {
+            break;
+        };
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = pos.saturating_add(chunk_len).min(raw_body.len());
+        out.extend_from_slice(&raw_body[pos..end]);
+        pos = end.saturating_add(2); // skip trailing \r\n
+    }
+    out
+}
+
+pub(crate) fn clash_http_request_on(
+    port: u16,
+    secret: Option<&str>,
+    method: &str,
+    path: &str,
+    timeout_ms: u64,
+) -> Option<(u16, Vec<u8>)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(80)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
 
-    let req = b"GET /connections HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nConnection: close\r\n\r\n";
-    stream.write_all(req).ok()?;
+    let auth_hdr = match secret.filter(|s| !s.is_empty()) {
+        Some(s) => format!("Authorization: Bearer {s}\r\n"),
+        None => String::new(),
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_hdr}Connection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
 
     let mut response = Vec::new();
     stream.read_to_end(&mut response).ok()?;
 
-    let body_start = response.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
-    let body = &response[body_start..];
+    let hdr_end = response.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let header_str = String::from_utf8_lossy(&response[..hdr_end]);
+    let status = header_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = decode_http_body(&header_str.to_ascii_lowercase(), &response[hdr_end + 4..]);
+    Some((status, body))
+}
 
-    let val: Value = serde_json::from_slice(body).ok()?;
+fn clash_http_request(method: &str, path: &str, timeout_ms: u64) -> Option<(u16, Vec<u8>)> {
+    let secret = read_clash_secret();
+    clash_http_request_on(9090, secret.as_deref(), method, path, timeout_ms)
+}
+
+fn query_clash_traffic() -> Option<(u64, u64)> {
+    let (status, body) = clash_http_request("GET", "/connections", 150)?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let val: Value = serde_json::from_slice(&body).ok()?;
     let download = val["downloadTotal"].as_u64()?;
     let upload = val["uploadTotal"].as_u64()?;
     Some((download, upload))
-}
-
-fn query_wg_traffic(iface: &str) -> Option<(u64, u64)> {
-    let cmd = if iface.starts_with("awg") {
-        "awg"
-    } else {
-        "wg"
-    };
-    if let Ok(out) = Command::new(cmd).args(["show", iface, "transfer"]).output() {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            if let Some(line) = s.lines().next() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 3 {
-                    let rx: u64 = parts[1].parse().unwrap_or(0);
-                    let tx: u64 = parts[2].parse().unwrap_or(0);
-                    return Some((rx, tx));
-                }
-            }
-        }
-    }
-    None
 }
 
 pub fn bytes(iface: &str) -> Option<(u64, u64)> {
@@ -315,7 +397,7 @@ pub fn bytes(iface: &str) -> Option<(u64, u64)> {
         }
     }
 
-    // 2 & 3. Query sing-box Clash API or Xray gRPC stats only for our TUN/proxy endpoint
+    // 2 & 3. Query sing-box Clash API or Xray gRPC stats for our TUN/proxy endpoint
     if iface == TUN_IF || iface.contains(':') {
         if let Some((rx, tx)) = query_clash_traffic() {
             if rx > 0 || tx > 0 || iface.contains(':') {
@@ -330,16 +412,7 @@ pub fn bytes(iface: &str) -> Option<(u64, u64)> {
         }
     }
 
-    // 4. Query WireGuard / Amnezia CLI only for wg*/awg* interfaces
-    if iface.starts_with("wg") || iface.starts_with("awg") {
-        if let Some((rx, tx)) = query_wg_traffic(iface) {
-            if rx > 0 || tx > 0 {
-                return Some((rx, tx));
-            }
-        }
-    }
-
-    // 5. Fallback to sysfs even if 0
+    // 4. Fallback to sysfs even if 0
     if !iface.is_empty() && !iface.contains(':') && !iface.contains('/') {
         let r = |f: &str| -> Option<u64> {
             fs::read_to_string(format!("/sys/class/net/{iface}/statistics/{f}"))
@@ -353,7 +426,7 @@ pub fn bytes(iface: &str) -> Option<(u64, u64)> {
         }
     }
 
-    // 6. Proxy mode (e.g. 127.0.0.1:1080) fallback when idle
+    // 5. Proxy mode (e.g. 127.0.0.1:1080) fallback when idle
     if iface.contains(':') {
         return Some((0, 0));
     }
@@ -361,11 +434,19 @@ pub fn bytes(iface: &str) -> Option<(u64, u64)> {
     None
 }
 
+/// Fetches the current public exit IP & country, automatically routing through the local
+/// SOCKS5 proxy (`127.0.0.1:1080`) when in Proxy-only mode.
 pub fn public_ip() -> String {
-    Command::new("curl")
-        .args(["-s", "--max-time", "6", "https://ipinfo.io/json"])
-        .output()
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsS", "--max-time", "6"]);
+    if !iface_exists(TUN_IF) && is_local_proxy_listening() {
+        cmd.args(["-x", &format!("socks5h://127.0.0.1:{PROXY_PORT}")]);
+    }
+    cmd.arg("https://ipinfo.io/json");
+
+    cmd.output()
         .ok()
+        .filter(|o| o.status.success())
         .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
         .and_then(|v| {
             let ip = v["ip"].as_str()?;
@@ -378,31 +459,47 @@ pub fn public_ip() -> String {
         .unwrap_or_else(|| "unreachable".into())
 }
 
-fn clash_http_request(method: &str, path: &str, timeout_ms: u64) -> Option<(u16, Vec<u8>)> {
-    use std::net::{SocketAddr, TcpStream};
+fn parse_ss_output(text: &str) -> Vec<ActiveFlow> {
+    let mut flows = Vec::new();
+    let mut lines = text.lines();
+    let header = lines.next().unwrap_or("");
+    let has_netid = header.trim_start().starts_with("Netid");
 
-    let addr: SocketAddr = "127.0.0.1:9090".parse().ok()?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(80)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
+    for l in lines {
+        let parts: Vec<&str> = l.split_whitespace().collect();
+        let (proto, local_idx, peer_idx, proc_idx) = if has_netid {
+            let p = parts.first().copied().unwrap_or("tcp");
+            let net = if p.starts_with("udp") { "udp" } else { "tcp" };
+            (net, 3usize, 4usize, 5usize)
+        } else {
+            ("tcp", 2usize, 3usize, 4usize)
+        };
 
-    let req =
-        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).ok()?;
+        if parts.len() > peer_idx {
+            let local = parts[local_idx];
+            let peer = parts[peer_idx];
+            let proc_info = parts.get(proc_idx).copied().unwrap_or("");
+            let proc_name = if let Some((_, rest)) = proc_info.split_once("users:((\"") {
+                rest.split_once('"').map(|(n, _)| n).unwrap_or("unknown")
+            } else {
+                "kernel"
+            };
 
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).ok()?;
-
-    let hdr_end = response.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let header_str = String::from_utf8_lossy(&response[..hdr_end]);
-    let status = header_str
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body = response[hdr_end + 4..].to_vec();
-    Some((status, body))
+            flows.push(ActiveFlow {
+                id: format!("{local}->{peer}"),
+                network: proto.into(),
+                host: String::new(),
+                destination: peer.to_string(),
+                source: local.to_string(),
+                process: proc_name.to_string(),
+                upload: 0,
+                download: 0,
+                duration_secs: None,
+                rule: None,
+            });
+        }
+    }
+    flows
 }
 
 pub fn active_flows() -> Vec<ActiveFlow> {
@@ -462,166 +559,87 @@ pub fn active_flows() -> Vec<ActiveFlow> {
         }
     }
 
-    let mut flows = vec![];
     for ss_args in [
         ["-ntup", "state", "established"].as_slice(),
         ["-ntp", "state", "established"].as_slice(),
     ] {
         if let Ok(o) = Command::new("ss").args(ss_args).output() {
             if o.status.success() {
-                let text = String::from_utf8_lossy(&o.stdout);
-                for l in text.lines().skip(1) {
-                    let parts: Vec<&str> = l.split_whitespace().collect();
-                    if parts.len() >= 4 {
-                        let proto = if l.starts_with("udp") { "udp" } else { "tcp" };
-                        let local = parts.get(2).unwrap_or(&"");
-                        let peer = parts.get(3).unwrap_or(&"");
-                        let proc_info = parts.get(4).unwrap_or(&"");
-                        let proc_name = if let Some((_, rest)) = proc_info.split_once("users:((\"")
-                        {
-                            rest.split_once('"').map(|(n, _)| n).unwrap_or("unknown")
-                        } else {
-                            "kernel"
-                        };
-
-                        flows.push(ActiveFlow {
-                            id: format!("{local}->{peer}"),
-                            network: proto.into(),
-                            host: "".into(),
-                            destination: peer.to_string(),
-                            source: local.to_string(),
-                            process: proc_name.to_string(),
-                            upload: 0,
-                            download: 0,
-                            duration_secs: None,
-                            rule: None,
-                        });
-                    }
-                }
+                let flows = parse_ss_output(&String::from_utf8_lossy(&o.stdout));
                 if !flows.is_empty() {
-                    break;
+                    return flows;
                 }
             }
         }
     }
-    flows
+    Vec::new()
+}
+
+/// Validates a Clash connection flow ID to prevent HTTP request/path injection.
+fn validate_flow_id(id: &str) -> Result<&str> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        bail!("Invalid flow ID length");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("Flow ID contains illegal characters");
+    }
+    Ok(trimmed)
 }
 
 /// Terminates an active connection flow by ID via sing-box Clash controller.
 pub fn kill_flow(id: &str) -> Result<()> {
-    let trimmed = id.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("flow ID cannot be empty");
-    }
+    let trimmed = validate_flow_id(id)?;
     let path = format!("/connections/{trimmed}");
     match clash_http_request("DELETE", &path, 300) {
         Some((status, _)) if (200..300).contains(&status) || status == 204 => Ok(()),
         Some((status, _)) => {
-            anyhow::bail!("Clash controller rejected kill for flow '{trimmed}' (HTTP {status})")
+            bail!("Clash controller rejected kill for flow '{trimmed}' (HTTP {status})")
         }
-        None => anyhow::bail!("sing-box Clash controller (127.0.0.1:9090) unreachable"),
+        None => bail!("sing-box Clash controller (127.0.0.1:9090) unreachable"),
     }
 }
 
 // ───────────────────────── connect / disconnect ─────────────────────────
 
-#[derive(Clone, Debug)]
-pub struct Credentials {
-    pub username: String,
-    pub password: String,
-    pub save: bool,
-}
-
-pub fn ovpn_needs_auth(p: &Profile) -> bool {
-    p.kind == Kind::Ovpn
-        && (p.data.lines().any(|l| {
-            let t = l.trim();
-            t == "auth-user-pass"
-                || t.starts_with("auth-user-pass ")
-                || t.starts_with("auth-user-pass\t")
-        }) || p.data.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
-            || p.data.contains("Proc-Type: 4,ENCRYPTED"))
-}
-
-pub fn prompt_ovpn_credentials(default_user: Option<&str>) -> Result<Credentials> {
-    let mut tty = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")?;
-    writeln!(tty, "\n[vortex] OpenVPN Credentials Required")?;
-    if let Some(du) = default_user.filter(|s| !s.is_empty()) {
-        write!(tty, "Username [{du}]: ")?;
-    } else {
-        write!(tty, "Username: ")?;
-    }
-    tty.flush()?;
-    let mut user = String::new();
-    let mut reader = BufReader::new(tty.try_clone()?);
-    reader.read_line(&mut user)?;
-    let mut user = user.trim().to_string();
-    if user.is_empty() {
-        if let Some(du) = default_user {
-            user = du.to_string();
-        }
-    }
-    write!(tty, "Password: ")?;
-    tty.flush()?;
-    let _ = Command::new("stty")
-        .args(["-F", "/dev/tty", "-echo"])
-        .status();
-    let mut pass = String::new();
-    reader.read_line(&mut pass)?;
-    let _ = Command::new("stty")
-        .args(["-F", "/dev/tty", "echo"])
-        .status();
-    writeln!(tty)?;
-    let pass = pass.trim_end().to_string();
-    if user.is_empty() || pass.is_empty() {
-        bail!("OpenVPN username and password cannot be empty");
-    }
-    write!(tty, "Save credentials for this profile? [Y/n]: ")?;
-    tty.flush()?;
-    let mut save_str = String::new();
-    reader.read_line(&mut save_str)?;
-    let s = save_str.trim().to_lowercase();
-    let save = s.is_empty() || s == "y" || s == "yes";
-    Ok(Credentials {
-        username: user,
-        password: pass,
-        save,
-    })
-}
-
-/// Starts Xray standalone (TUN or local proxy). Used when sing-box is absent or standalone is forced.
-pub fn up_xray(p: &Profile) -> Result<Session> {
-    let backend = crate::xray::XrayBackend::new();
-    let r_dir = active_run_dir();
-    backend.start(p, &r_dir)
-}
-
 /// Connects to `profile`, tearing down any existing tunnel cleanly first.
-pub fn connect_with_credentials(p: &Profile, credentials: Option<(&str, &str)>) -> Result<Session> {
+/// When kill-switch shield is enabled, updates the nftables endpoint whitelist BEFORE
+/// starting the new core so server switches never hit a firewall catch-22 lockout.
+pub fn connect(p: &Profile) -> Result<Session> {
     let _ = disconnect();
     let is_proxy_only = is_proxy_only_mode(p);
+    let shield_wanted = crate::shield::is_enabled_preference() && !is_proxy_only;
 
-    if is_proxy_only && matches!(p.kind, Kind::Wg | Kind::Awg | Kind::Ovpn) {
-        bail!(
-            "WireGuard and OpenVPN protocols only support TUNNEL mode (switch mode using `vortex mode tunnel`)"
-        );
+    if shield_wanted {
+        crate::shield::arm(Some(TUN_IF), Some(&p.server))
+            .map_err(|e| anyhow::anyhow!("Kill-switch shield failed to arm before connect: {e}"))?;
     }
 
     let r_dir = active_run_dir();
-    let mut s = if p.kind == Kind::Ovpn {
-        OpenVpnBackend::new().start_with_credentials(p, &r_dir, credentials)?
-    } else {
-        resolve_backend(p).start(p, &r_dir)?
-    };
+    let backend = resolve_backend(p);
+    let mut s = backend.start(p, &r_dir)?;
     s.since = now();
-    write_session(&s)?;
-    crate::store::set_last(&s.id);
-    if crate::shield::is_enabled_preference() && !is_proxy_only {
-        let _ = crate::shield::arm(Some(&s.iface), Some(&s.server));
+
+    if let Err(e) = write_session(&s) {
+        let _ = resolve_backend_for_session(&s).stop(&s);
+        return Err(e);
     }
+    crate::store::set_last(&s.id);
+
+    if shield_wanted && s.iface != TUN_IF {
+        if let Err(e) = crate::shield::arm(Some(&s.iface), Some(&s.server)) {
+            let _ = resolve_backend_for_session(&s).stop(&s);
+            let _ = fs::remove_file(sess_path());
+            return Err(anyhow::anyhow!(
+                "Kill-switch shield failed to bind interface '{}': {e}",
+                s.iface
+            ));
+        }
+    }
+
     Ok(s)
 }
 
@@ -670,38 +688,13 @@ pub fn disconnect() -> Result<()> {
         let _ = resolve_backend_for_session(&s).stop(&s);
         let _ = fs::remove_file(&s.conf);
         let _ = fs::remove_file(run_path("xray_api_port"));
+        let _ = fs::remove_file(run_path("clash_secret"));
         let _ = fs::remove_file(run_path("xray.json"));
         let _ = fs::remove_file(run_path("singbox.json"));
         let _ = fs::remove_file(sess_path());
         let _ = fs::remove_file(Path::new(RUN).join("session.json"));
     }
 
-    for (iface, quick_bin) in [("vxwg0", "wg-quick"), ("vxawg0", "awg-quick")] {
-        if iface_exists(iface) {
-            let conf1 = run_path(&format!("{iface}.conf"))
-                .to_string_lossy()
-                .into_owned();
-            let conf2 = format!("{RUN}/{iface}.conf");
-            for conf in [&conf1, &conf2] {
-                let _ = Command::new(quick_bin).args(["down", conf]).output();
-                if iface_exists(iface) && unsafe { libc::geteuid() != 0 } {
-                    let _ = Command::new("sudo")
-                        .args(["-n", quick_bin, "down", conf])
-                        .output();
-                }
-            }
-            if iface_exists(iface) {
-                let _ = Command::new("ip")
-                    .args(["link", "delete", "dev", iface])
-                    .output();
-                if iface_exists(iface) && unsafe { libc::geteuid() != 0 } {
-                    let _ = Command::new("sudo")
-                        .args(["-n", "ip", "link", "delete", "dev", iface])
-                        .output();
-                }
-            }
-        }
-    }
     if had_tun || active_non_proxy_session || iface_exists(TUN_IF) {
         flush_dns_caches(Some(TUN_IF));
     }
@@ -715,19 +708,9 @@ pub fn disconnect() -> Result<()> {
                 .output();
         }
     }
-    for pidf in [
-        run_path("ovpn.pid"),
-        PathBuf::from(format!("{RUN}/ovpn.pid")),
-    ] {
-        if let Ok(pid_str) = fs::read_to_string(&pidf) {
-            if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                kill_pid(pid);
-            }
-            let _ = fs::remove_file(&pidf);
-        }
-    }
     let _ = fs::remove_file(sess_path());
     let _ = fs::remove_file(Path::new(RUN).join("session.json"));
+    let _ = fs::remove_file(run_path("clash_secret"));
     if crate::shield::is_armed() && !crate::shield::is_enabled_preference() {
         let _ = crate::shield::disarm();
     }
@@ -735,16 +718,19 @@ pub fn disconnect() -> Result<()> {
 }
 
 pub fn reap_pid(pid: u32) {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return;
+    }
     unsafe {
         let _ = libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG);
     }
 }
 
-pub fn reap_dead_children() {
-    unsafe { while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {} }
-}
-
 pub fn kill_pid(pid: u32) {
+    // Guard against PID 0 (process group), PID 1 (init), or overflow into negative PID!
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return;
+    }
     unsafe {
         libc::kill(pid as i32, libc::SIGTERM);
     }
@@ -795,9 +781,9 @@ pub fn spawn_detached_with_log(cmd: &mut Command, log: fs::File) -> Result<u32> 
     Ok(child.id())
 }
 
-// ───────────────────────── config sanitizers & routing compat ─────────────────────────
+// ───────────────────────── kernel checks & sing-box sanitizers ─────────────────────────
 
-fn ipv6_supported() -> bool {
+pub fn ipv6_supported() -> bool {
     if fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6")
         .ok()
         .map(|s| s.trim() == "1")
@@ -806,73 +792,6 @@ fn ipv6_supported() -> bool {
         return false;
     }
     Path::new("/proc/sys/net/ipv6").exists()
-}
-
-pub fn sanitize_wg_conf(conf: &str) -> String {
-    let ipv6_ok = ipv6_supported();
-    let has_ipv6_addr = conf.lines().any(|l| {
-        if let Some((k, v)) = l.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("address") {
-                return v.contains(':');
-            }
-        }
-        false
-    });
-    let allow_ipv6 = ipv6_ok && has_ipv6_addr;
-
-    let mut out = Vec::new();
-    for line in conf.lines() {
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim();
-            if key.eq_ignore_ascii_case("allowedips") && !allow_ipv6 {
-                let ips: Vec<&str> = v
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|item| !item.contains(':'))
-                    .collect();
-                if !ips.is_empty() {
-                    out.push(format!("{key} = {}", ips.join(", ")));
-                }
-                continue;
-            }
-            if key.eq_ignore_ascii_case("dns") && !allow_ipv6 {
-                let dns: Vec<&str> = v
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|item| !item.contains(':'))
-                    .collect();
-                if !dns.is_empty() {
-                    out.push(format!("{key} = {}", dns.join(", ")));
-                }
-                continue;
-            }
-        }
-        out.push(line.to_string());
-    }
-    out.join("\n")
-}
-
-pub fn default_routing_path() -> PathBuf {
-    crate::crypto::user_config_dir().join("routing.json")
-}
-
-/// Compatibility view backed by unified `RulesConfig` (`rules.toml`).
-pub fn load_routing() -> RoutingConfig {
-    crate::routing::RulesConfig::load().to_legacy_routing_config()
-}
-
-/// Compatibility saver writing into unified `RulesConfig` (`rules.toml`).
-pub fn save_routing(cfg: &RoutingConfig) -> Result<()> {
-    let mut rules = crate::routing::RulesConfig::load();
-    rules.presets.bypass_lan = cfg.bypass_lan;
-    rules.clear_cli_domain_rules();
-    for dom in &cfg.direct_domains {
-        rules.add_bypass_domain(dom);
-    }
-    for dom in &cfg.blocked_domains {
-        rules.add_block_domain(dom);
-    }
-    rules.save()
 }
 
 /// Sanitizes sing-box route rules against defined rule-sets to prevent sing-box FATAL errors
@@ -907,9 +826,12 @@ pub fn sanitize_singbox_rules(rules: &mut Vec<Value>, rule_sets: &[Value]) {
     });
 }
 
-/// RAII handle for an isolated temporary SOCKS5/mixed proxy bound for `vortex exec`.
+// ───────────────────────── Ephemeral proxy (`vortex exec`) ─────────────────────────
+
+/// RAII handle for an isolated temporary SOCKS5 + HTTP proxy bound for `vortex exec`.
 pub struct EphemeralProxy {
     pub port: u16,
+    pub http_port: u16,
     pid: u32,
     temp_dir: PathBuf,
 }
@@ -920,7 +842,7 @@ impl EphemeralProxy {
     }
 
     pub fn http_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+        format!("http://127.0.0.1:{}", self.http_port)
     }
 }
 
@@ -931,42 +853,53 @@ impl Drop for EphemeralProxy {
     }
 }
 
-/// Starts a temporary isolated unprivileged local proxy (`mixed` or `socks5`) for a profile
-/// without disturbing any global TUN session. Used by `vortex exec`.
+struct TempDirCleanup(Option<PathBuf>);
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
+/// Starts a temporary isolated unprivileged local proxy for a profile without disturbing
+/// any global TUN session. Used by `vortex exec`.
 pub fn start_ephemeral_proxy(
     profile: &Profile,
     requested_port: Option<u16>,
 ) -> Result<EphemeralProxy> {
-    let port = match requested_port {
+    let socks_port = match requested_port {
         Some(p) if p > 0 => p,
-        _ => {
-            let l = std::net::TcpListener::bind("127.0.0.1:0")?;
-            l.local_addr()?.port()
-        }
+        _ => TcpListener::bind("127.0.0.1:0")?.local_addr()?.port(),
     };
-    let temp_dir = std::env::temp_dir().join(format!(
-        "vortex_exec_{}_{}_{}",
-        profile.id,
-        std::process::id(),
-        now()
-    ));
+    let seq = EPHEMERAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_dir = std::env::temp_dir().join(format!("vortex_exec_{}_{}", std::process::id(), seq));
     fs::create_dir_all(&temp_dir)?;
+    let _ = fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700));
+    let mut cleanup = TempDirCleanup(Some(temp_dir.clone()));
 
     let engine = profile.effective_engine();
-    let mut cmd = if engine == crate::model::CoreEngine::Xray || profile.needs_xray_core() {
+    let (mut cmd, http_port) = if engine == crate::model::CoreEngine::Xray
+        || profile.needs_xray_core()
+    {
         let bin = crate::xray::resolve_xray_binary()?;
-        let api_port = port.saturating_add(1);
-        let cfg =
-            crate::xray::config::generate_xray_bridge_config(profile, port, api_port, None, None)?;
+        let (http_p, api_p) = crate::xray::XrayBackend::pick_two_free_ports();
+        let cfg = crate::xray::config::generate_xray_ephemeral_config(
+            profile, socks_port, http_p, api_p, None,
+        )?;
         let conf_path = temp_dir.join("xray.json");
-        write_secret_path(&conf_path, &serde_json::to_string_pretty(&cfg)?)?;
+        crate::crypto::atomic_write_mode(
+            &conf_path,
+            serde_json::to_string_pretty(&cfg)?.as_bytes(),
+            0o600,
+        )?;
         let mut c = Command::new(bin);
         if let Some(asset_dir) = crate::xray::install::geo_assets_dir() {
             c.env("XRAY_LOCATION_ASSET", asset_dir);
         }
-        c.args(["run", "-c", &conf_path.to_string_lossy()]);
-        c
-    } else if profile.kind.is_singbox() {
+        c.args(["run", "-c"]).arg(&conf_path);
+        (c, http_p)
+    } else {
         let bin = crate::privilege::resolve_singbox_binary()
             .ok_or_else(|| anyhow::anyhow!("sing-box binary not found"))?;
         let log_path = temp_dir.join("core.log");
@@ -979,7 +912,7 @@ pub fn start_ephemeral_proxy(
                         "type": "mixed",
                         "tag": "mixed-in",
                         "listen": "127.0.0.1",
-                        "listen_port": port
+                        "listen_port": socks_port
                     }]),
                 );
                 obj.remove("experimental");
@@ -989,40 +922,47 @@ pub fn start_ephemeral_proxy(
             let (_, outbound, _, _) = crate::parser::singbox_outbound_from_str(&profile.data)?;
             serde_json::json!({
                 "log": {"level": "error", "output": log_path.to_string_lossy()},
-                "dns": {"servers": [{"type": "udp", "tag": "remote", "server": "1.1.1.1"}], "final": "remote"},
-                "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": port}],
+                "dns": {
+                    "servers": [
+                        {"type": "udp", "tag": "bootstrap", "server": "1.1.1.1"},
+                        {"type": "https", "tag": "remote", "server": "1.1.1.1", "path": "/dns-query", "detour": "proxy"}
+                    ],
+                    "final": "remote"
+                },
+                "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": socks_port}],
                 "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
-                "route": {"default_domain_resolver": "remote", "final": "proxy"}
+                "route": {"default_domain_resolver": "bootstrap", "final": "proxy"}
             })
         };
         let conf_path = temp_dir.join("singbox.json");
-        write_secret_path(&conf_path, &serde_json::to_string_pretty(&cfg)?)?;
+        crate::crypto::atomic_write_mode(
+            &conf_path,
+            serde_json::to_string_pretty(&cfg)?.as_bytes(),
+            0o600,
+        )?;
         let mut c = Command::new(bin);
-        c.args(["run", "-c", &conf_path.to_string_lossy()]);
-        c
-    } else {
-        anyhow::bail!(
-            "Ephemeral proxy execution is not supported for {} profiles (requires kernel TUN)",
-            profile.kind.tag()
-        );
+        c.args(["run", "-c"]).arg(&conf_path);
+        (c, socks_port)
     };
 
     let log = fs::File::create(temp_dir.join("exec.log"))?;
     let pid = spawn_detached_with_log(&mut cmd, log)?;
     for _ in 0..40 {
         if !proc_alive(pid) {
+            reap_pid(pid);
             let err = fs::read_to_string(temp_dir.join("exec.log")).unwrap_or_default();
-            let _ = fs::remove_dir_all(&temp_dir);
-            anyhow::bail!("Ephemeral proxy exited unexpectedly: {}", err.trim());
+            bail!("Ephemeral proxy exited unexpectedly: {}", err.trim());
         }
-        if std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        if TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], socks_port)),
             Duration::from_millis(50),
         )
         .is_ok()
         {
+            cleanup.0.take();
             return Ok(EphemeralProxy {
-                port,
+                port: socks_port,
+                http_port,
                 pid,
                 temp_dir,
             });
@@ -1031,8 +971,7 @@ pub fn start_ephemeral_proxy(
     }
 
     kill_pid(pid);
-    let _ = fs::remove_dir_all(&temp_dir);
-    anyhow::bail!("Timed out waiting for ephemeral proxy on 127.0.0.1:{port}");
+    bail!("Timed out waiting for ephemeral proxy on 127.0.0.1:{socks_port}");
 }
 
 #[cfg(test)]
@@ -1040,16 +979,6 @@ mod tests {
     use super::*;
     use crate::backends::SingBoxBackend;
     use serde_json::json;
-
-    #[test]
-    fn test_sanitize_wg_conf_ipv4_only() {
-        let conf = "[Interface]\nAddress = 10.8.1.4/32\nDNS = 1.1.1.1, 2606:4700::\n[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 1.2.3.4:51820\n";
-        let sanitized = sanitize_wg_conf(conf);
-        assert!(sanitized.contains("AllowedIPs = 0.0.0.0/0"));
-        assert!(!sanitized.contains("::/0"));
-        assert!(sanitized.contains("DNS = 1.1.1.1"));
-        assert!(!sanitized.contains("2606:4700::"));
-    }
 
     #[test]
     fn test_singbox_generated_config_passes_check() {
@@ -1070,12 +999,14 @@ mod tests {
             &["1.2.3.4/32".to_string()],
             Path::new("/tmp/test-core.log"),
             false,
+            "test-secret-token",
         );
 
         let tmp = std::env::temp_dir().join(format!("singbox_test_{}.json", std::process::id()));
         fs::write(&tmp, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
         let chk = Command::new(sb)
-            .args(["check", "-c", tmp.to_str().unwrap()])
+            .args(["check", "-c"])
+            .arg(&tmp)
             .output()
             .unwrap();
         let _ = fs::remove_file(&tmp);
@@ -1120,6 +1051,48 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_ss_output_both_formats() {
+        let ntup = "\
+Netid Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+udp   0      0      10.0.0.2:46502     1.1.1.1:443
+tcp   0      0      10.0.0.2:56594     172.217.118.4:443 users:((\"firefox\",pid=1234,fd=32))
+";
+        let flows = parse_ss_output(ntup);
+        assert_eq!(flows.len(), 2);
+        assert_eq!(flows[0].network, "udp");
+        assert_eq!(flows[0].source, "10.0.0.2:46502");
+        assert_eq!(flows[0].destination, "1.1.1.1:443");
+        assert_eq!(flows[1].network, "tcp");
+        assert_eq!(flows[1].destination, "172.217.118.4:443");
+        assert_eq!(flows[1].process, "firefox");
+
+        let ntp = "\
+Recv-Q Send-Q Local Address:Port Peer Address:Port Process
+0      0      127.0.0.1:44779    10.0.0.1:443      users:((\"curl\",pid=99,fd=3))
+";
+        let flows2 = parse_ss_output(ntp);
+        assert_eq!(flows2.len(), 1);
+        assert_eq!(flows2[0].source, "127.0.0.1:44779");
+        assert_eq!(flows2[0].destination, "10.0.0.1:443");
+        assert_eq!(flows2[0].process, "curl");
+    }
+
+    #[test]
+    fn test_decode_chunked_http_body() {
+        let raw = b"7\r\n{\"a\":1}\r\n0\r\n\r\n";
+        let decoded = decode_http_body("transfer-encoding: chunked\r\n", raw);
+        assert_eq!(decoded, br#"{"a":1}"#);
+    }
+
+    #[test]
+    fn test_validate_flow_id_rejects_http_injection() {
+        assert!(validate_flow_id("550e8400-e29b-41d4-a716-446655440000").is_ok());
+        assert!(validate_flow_id("").is_err());
+        assert!(validate_flow_id("../configs").is_err());
+        assert!(validate_flow_id("abc HTTP/1.1\r\nX-Test: 1").is_err());
+    }
+
+    #[test]
     fn test_bytes_proxy_mode_fallback() {
         let res = bytes("127.0.0.1:1080");
         assert!(res.is_some());
@@ -1132,6 +1105,14 @@ mod tests {
     }
 
     #[test]
+    fn test_kill_pid_guards_pid_0_and_1() {
+        // Must be a safe no-op without signaling process group or init!
+        kill_pid(0);
+        kill_pid(1);
+        kill_pid(u32::MAX);
+    }
+
+    #[test]
     fn test_kill_pid_reaps_child_without_zombie() {
         let log = fs::File::open("/dev/null").expect("open /dev/null");
         let mut cmd = Command::new("sleep");
@@ -1140,7 +1121,6 @@ mod tests {
         assert!(proc_alive(pid));
         kill_pid(pid);
         assert!(!proc_alive(pid));
-        // Child must be reaped rather than left as a <defunct> zombie.
         assert!(
             !Path::new(&format!("/proc/{pid}")).exists(),
             "killed child PID {pid} was left as a zombie"

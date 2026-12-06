@@ -2,10 +2,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+use tracing::warn;
 
 pub fn default_history_path() -> PathBuf {
     crate::crypto::user_data_dir().join("history.json")
@@ -34,6 +34,21 @@ pub struct TrafficHistory {
     pub per_node: std::collections::HashMap<String, (u64, u64)>,
 }
 
+/// Escapes a CSV cell according to RFC 4180 and neutralizes spreadsheet formula injection (`=`, `+`, `-`, `@`).
+fn csv_escape_cell(raw: &str) -> String {
+    let cleaned = raw.replace(['\r', '\n'], " ");
+    let neutralized = if cleaned.starts_with(['=', '+', '-', '@', '\t']) {
+        format!("'{cleaned}")
+    } else {
+        cleaned
+    };
+    if neutralized.contains([',', '"']) {
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
+    } else {
+        neutralized
+    }
+}
+
 impl TrafficHistory {
     pub fn load_from(path: &Path) -> Result<Self> {
         if !path.exists() {
@@ -48,25 +63,27 @@ impl TrafficHistory {
 
     pub fn load() -> Self {
         let p = default_history_path();
-        Self::load_from(&p).unwrap_or_default()
+        match Self::load_from(&p) {
+            Ok(h) => h,
+            Err(e) => {
+                if p.is_file() {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let backup = p.with_extension(format!("json.corrupt.{ts}"));
+                    warn!("Corrupt traffic history at {p:?} ({e}); backing up to {backup:?}");
+                    let _ = fs::rename(&p, &backup);
+                }
+                Self::default()
+            }
+        }
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-            crate::crypto::fix_file_ownership(parent);
-        }
         let json =
             serde_json::to_string_pretty(self).context("Failed to serialize traffic history")?;
-
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, json)
-            .with_context(|| format!("Failed to write temporary history file at {tmp:?}"))?;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        crate::crypto::fix_file_ownership(&tmp);
-
-        fs::rename(&tmp, path)
-            .with_context(|| format!("Failed to atomically rename {tmp:?} to {path:?}"))?;
+        crate::crypto::atomic_write_mode(path, json.as_bytes(), 0o600)?;
         crate::crypto::fix_file_ownership(path);
         Ok(())
     }
@@ -100,7 +117,6 @@ impl TrafficHistory {
         let hour_ts = (now / 3600) * 3600;
         let day_ts = (now / 86400) * 86400;
 
-        // Aggregate hourly
         if let Some(last) = self.hourly.last_mut().filter(|h| h.timestamp == hour_ts) {
             last.rx_bytes = last.rx_bytes.saturating_add(rx);
             last.tx_bytes = last.tx_bytes.saturating_add(tx);
@@ -118,7 +134,6 @@ impl TrafficHistory {
             }
         }
 
-        // Aggregate daily
         if let Some(last) = self.daily.last_mut().filter(|d| d.timestamp == day_ts) {
             last.rx_bytes = last.rx_bytes.saturating_add(rx);
             last.tx_bytes = last.tx_bytes.saturating_add(tx);
@@ -178,9 +193,9 @@ impl TrafficHistory {
                 r.timestamp,
                 r.rx_bytes,
                 r.tx_bytes,
-                r.node_id.as_deref().unwrap_or(""),
-                r.node_name.as_deref().unwrap_or(""),
-                r.protocol.as_deref().unwrap_or(""),
+                csv_escape_cell(r.node_id.as_deref().unwrap_or("")),
+                csv_escape_cell(r.node_name.as_deref().unwrap_or("")),
+                csv_escape_cell(r.protocol.as_deref().unwrap_or("")),
             ));
         }
         for r in self.hourly.iter().filter(|r| r.timestamp >= cutoff) {
@@ -189,9 +204,9 @@ impl TrafficHistory {
                 r.timestamp,
                 r.rx_bytes,
                 r.tx_bytes,
-                r.node_id.as_deref().unwrap_or(""),
-                r.node_name.as_deref().unwrap_or(""),
-                r.protocol.as_deref().unwrap_or(""),
+                csv_escape_cell(r.node_id.as_deref().unwrap_or("")),
+                csv_escape_cell(r.node_name.as_deref().unwrap_or("")),
+                csv_escape_cell(r.protocol.as_deref().unwrap_or("")),
             ));
         }
         out
@@ -204,7 +219,7 @@ impl TrafficHistory {
             .iter()
             .map(|(k, &(r, t))| (k.clone(), r, t))
             .collect();
-        v.sort_by_key(|a| std::cmp::Reverse(a.1 + a.2));
+        v.sort_by_key(|a| std::cmp::Reverse(a.1.saturating_add(a.2)));
         v
     }
 }
@@ -214,10 +229,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_traffic_history_record_and_aggregate() {
+    fn test_traffic_history_record_and_csv_sanitization() {
         let mut hist = TrafficHistory::default();
-        hist.record_sample(1000, 500, Some("n1"), Some("Node 1"), Some("vless"));
-        hist.record_sample(2000, 1500, Some("n1"), Some("Node 1"), Some("vless"));
+        hist.record_sample(
+            1000,
+            500,
+            Some("n1"),
+            Some("=CMD(\"evil\"),Node"),
+            Some("vless"),
+        );
+        hist.record_sample(
+            2000,
+            1500,
+            Some("n1"),
+            Some("=CMD(\"evil\"),Node"),
+            Some("vless"),
+        );
 
         assert_eq!(hist.total_rx, 3000);
         assert_eq!(hist.total_tx, 2000);
@@ -230,6 +257,14 @@ mod tests {
 
         let csv = hist.export_csv(None);
         assert!(csv.contains("hourly"));
-        assert!(csv.contains("3000"));
+        assert!(csv.contains("\"'=CMD(\"\"evil\"\"),Node\""));
+    }
+
+    #[test]
+    fn test_node_totals_no_overflow() {
+        let mut hist = TrafficHistory::default();
+        hist.per_node.insert("big".into(), (u64::MAX - 10, 100));
+        let totals = hist.node_totals();
+        assert_eq!(totals.len(), 1);
     }
 }

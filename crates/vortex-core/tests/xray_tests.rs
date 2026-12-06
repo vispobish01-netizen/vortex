@@ -1,11 +1,11 @@
 use sha2::{Digest, Sha256, Sha512};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use vortex_core::model::{Kind, Security, Transport};
-use vortex_core::parser::{parse_any, parse_vless, parse_vmess, parse_xray_json};
+use vortex_core::model::{CoreEngine, Kind, Security, Transport};
+use vortex_core::parser::{parse_any_str, parse_vless, parse_vmess, parse_xray_json};
 use vortex_core::xray::config::{generate_xray_config, validate_xray_config_file};
 use vortex_core::xray::install::{
-    fetch_latest_release_info, get_binary_version, parse_dgst, verify_checksum,
+    fetch_latest_release_info, get_binary_version, parse_dgst, target_asset_names, verify_checksum,
 };
 
 // ───────────────────────── 1. Link Parsing Tests ─────────────────────────
@@ -35,23 +35,16 @@ fn test_vless_reality_xhttp_and_quantum_parsing() {
 
 #[test]
 fn test_malformed_and_odd_encoding_links() {
-    // Missing credentials
     assert!(parse_vless("vless://@example.com:443?type=tcp").is_err());
-
-    // Bad scheme
     assert!(parse_vless("https://example.com:443").is_err());
 
-    // Odd percent encoding in fragment and query params
     let odd_link = "vless://uuid-1234@server.com:443?sni=%74%65%73%74%2E%63%6F%6D&security=tls#%D8%AA%D8%B3%D8%AA%20%D8%B3%D8%B1%D9%88%D8%B1";
     let p =
         parse_vless(odd_link).expect("Should handle percent encoded params and unicode fragment");
     assert_eq!(p.name, "تست سرور");
 
-    // VMess invalid base64 padding
     assert!(parse_vmess("vmess://!!!broken_base64!!!").is_err());
-
-    // Empty payload
-    assert!(parse_any("   ").is_err());
+    assert!(parse_any_str("   ").is_err());
 }
 
 #[test]
@@ -82,7 +75,7 @@ fn test_raw_xray_json_parsing() {
     assert_eq!(p.name, "my-xray-outbound");
     assert_eq!(p.kind, Kind::Vless);
     assert_eq!(p.server, "198.51.100.1:443");
-    assert_eq!(p.backend_type.as_deref(), Some("xray"));
+    assert_eq!(p.effective_engine(), CoreEngine::Xray);
     assert_eq!(p.transport, Transport::Ws);
     assert_eq!(p.security, Security::Tls);
 }
@@ -93,7 +86,6 @@ fn test_classic_shadowsocks_outbound_generation() {
     use base64::Engine;
     use vortex_core::xray::config::generate_xray_outbound;
 
-    // Classic format: ss://base64(method:password@host:port)#tag
     let encoded = STANDARD.encode("aes-256-gcm:supersecret@vpn.shadow.org:8388");
     let link = format!("ss://{encoded}#ShadowNode");
     let p = vortex_core::parser::parse_shadowsocks(&link).unwrap();
@@ -117,7 +109,6 @@ fn test_xray_config_generation_full_snapshot() {
     let cfg = generate_xray_config(&p, "vx0", 1080, 49152, None, false)
         .expect("Config generation should succeed");
 
-    // Validate top-level keys
     assert_eq!(cfg["log"]["loglevel"], "warning");
     assert!(cfg["stats"].is_object());
     assert_eq!(cfg["api"]["tag"], "api");
@@ -125,7 +116,6 @@ fn test_xray_config_generation_full_snapshot() {
     assert_eq!(cfg["policy"]["system"]["statsInboundDownlink"], true);
     assert_eq!(cfg["policy"]["system"]["statsOutboundUplink"], true);
 
-    // Validate inbounds
     let inbounds = cfg["inbounds"]
         .as_array()
         .expect("Inbounds must be an array");
@@ -148,7 +138,6 @@ fn test_xray_config_generation_full_snapshot() {
         .expect("Must contain api-in");
     assert_eq!(api_in["port"], 49152);
 
-    // Validate outbounds
     let outbounds = cfg["outbounds"]
         .as_array()
         .expect("Outbounds must be an array");
@@ -159,13 +148,11 @@ fn test_xray_config_generation_full_snapshot() {
     assert_eq!(proxy_ob["protocol"], "vless");
     assert_eq!(proxy_ob["streamSettings"]["network"], "xhttp");
     assert_eq!(proxy_ob["streamSettings"]["security"], "reality");
-    // Xray requires flow to be empty on XHTTP transport (Vision only applies to TCP)
     assert_eq!(proxy_ob["settings"]["vnext"][0]["users"][0]["flow"], "");
 
     assert!(outbounds.iter().any(|o| o["tag"] == "direct"));
     assert!(outbounds.iter().any(|o| o["tag"] == "block"));
 
-    // Validate routing rules
     let rules = cfg["routing"]["rules"]
         .as_array()
         .expect("Routing rules must be an array");
@@ -199,7 +186,6 @@ fn test_dgst_and_checksum_verification() {
 
     assert!(verify_checksum(zip_content, &dgst).is_ok());
 
-    // Corrupted payload must be rejected
     let corrupted = b"corrupted payload";
     assert!(verify_checksum(corrupted, &dgst).is_err());
 }
@@ -208,11 +194,13 @@ fn test_dgst_and_checksum_verification() {
 
 #[test]
 fn test_integration_mock_release_server() {
+    let Ok((target_zip, target_dgst)) = target_asset_names() else {
+        return;
+    };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let mock_api_url = format!("http://127.0.0.1:{port}/releases");
 
-    // Spawn mock HTTP server thread
     let server_thread = std::thread::spawn(move || {
         use std::io::{Read, Write};
         if let Ok((mut socket, _)) = listener.accept() {
@@ -222,29 +210,46 @@ fn test_integration_mock_release_server() {
             let json_body = serde_json::json!([
                 {
                     "tag_name": "v26.7.28",
+                    "draft": false,
                     "prerelease": true,
                     "assets": [
                         {
-                            "name": "Xray-linux-64.zip",
+                            "name": target_zip,
                             "browser_download_url": "http://127.0.0.1/fake_v26.7.28.zip"
                         },
                         {
-                            "name": "Xray-linux-64.zip.dgst",
+                            "name": target_dgst,
                             "browser_download_url": "http://127.0.0.1/fake_v26.7.28.zip.dgst"
                         }
                     ]
                 },
                 {
                     "tag_name": "v26.9.30",
+                    "draft": false,
                     "prerelease": false,
                     "assets": [
                         {
-                            "name": "Xray-linux-64.zip",
+                            "name": target_zip,
                             "browser_download_url": "http://127.0.0.1/fake_v26.9.30.zip"
                         },
                         {
-                            "name": "Xray-linux-64.zip.dgst",
+                            "name": target_dgst,
                             "browser_download_url": "http://127.0.0.1/fake_v26.9.30.zip.dgst"
+                        }
+                    ]
+                },
+                {
+                    "tag_name": "v99.0.0",
+                    "draft": true,
+                    "prerelease": false,
+                    "assets": [
+                        {
+                            "name": target_zip,
+                            "browser_download_url": "http://127.0.0.1/fake_draft.zip"
+                        },
+                        {
+                            "name": target_dgst,
+                            "browser_download_url": "http://127.0.0.1/fake_draft.zip.dgst"
                         }
                     ]
                 }
@@ -263,7 +268,7 @@ fn test_integration_mock_release_server() {
 
     let release_info =
         fetch_latest_release_info(Some(&mock_api_url)).expect("Should fetch from mock API");
-    // Verify it picks the highest version tag (v26.9.30 > v26.7.28)
+    // Draft v99.0.0 must be skipped; highest published tag v26.9.30 selected
     assert_eq!(release_info.tag, "v26.9.30");
     assert_eq!(release_info.zip_url, "http://127.0.0.1/fake_v26.9.30.zip");
 
@@ -280,20 +285,15 @@ fn test_integration_fake_xray_binary() {
 
     let fake_bin = tmp_dir.join("xray");
 
-    // Create a shell script acting as xray
     let script = r#"#!/bin/sh
 if [ "$1" = "version" ]; then
     echo "Xray 26.9.30 (Xray, Penetrates Everything.) Custom Build"
     exit 0
 elif [ "$1" = "run" ] && [ "$2" = "-test" ] && [ "$3" = "-config" ]; then
-    # Test valid JSON
     cat "$4" | grep -q "outbounds" || exit 1
     exit 0
 elif [ "$1" = "-test" ] && [ "$2" = "-config" ]; then
     cat "$3" | grep -q "outbounds" || exit 1
-    exit 0
-elif [ "$1" = "api" ] && [ "$2" = "statsquery" ]; then
-    echo '{"stat":[{"name":"inbound>>>proxy>>>traffic>>>downlink","value":1048576},{"name":"inbound>>>proxy>>>traffic>>>uplink","value":524288}]}'
     exit 0
 fi
 exit 0
@@ -304,11 +304,9 @@ exit 0
     perms.set_mode(0o755);
     fs::set_permissions(&fake_bin, perms).unwrap();
 
-    // 1. Verify get_binary_version
     let ver = get_binary_version(&fake_bin);
     assert_eq!(ver.as_deref(), Some("v26.9.30"));
 
-    // 2. Verify validate_xray_config_file with fake binary
     let valid_cfg_path = tmp_dir.join("valid.json");
     fs::write(&valid_cfg_path, r#"{"outbounds":[{"protocol":"vless"}]}"#).unwrap();
     assert!(validate_xray_config_file(&fake_bin, &valid_cfg_path).is_ok());
@@ -317,7 +315,6 @@ exit 0
     fs::write(&invalid_cfg_path, r#"{"broken": true}"#).unwrap();
     assert!(validate_xray_config_file(&fake_bin, &invalid_cfg_path).is_err());
 
-    // Clean up
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
@@ -325,7 +322,7 @@ exit 0
 fn test_throne_bridge_xray_and_singbox_configs_validate_with_real_binaries() {
     use vortex_core::backend::Backend;
     use vortex_core::backends::SingBoxBackend;
-    use vortex_core::model::{CoreEngine, Kind, Profile, ProfilePayloadKind, Transport};
+    use vortex_core::model::{Profile, ProfilePayloadKind};
     use vortex_core::privilege::resolve_singbox_binary;
     use vortex_core::xray::config::generate_xray_bridge_config;
     use vortex_core::xray::install::resolve_xray_binary;
@@ -334,7 +331,6 @@ fn test_throne_bridge_xray_and_singbox_configs_validate_with_real_binaries() {
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).unwrap();
 
-    // 1. CustomConfig with fragment + dialerProxy chain
     let custom_xray = r#"{
         "inbounds": [{"port": 10808, "listen": "127.0.0.1", "protocol": "socks"}],
         "outbounds": [
@@ -392,7 +388,6 @@ fn test_throne_bridge_xray_and_singbox_configs_validate_with_real_binaries() {
         fs::write(&p_xray, serde_json::to_string_pretty(&bridge_cfg).unwrap()).unwrap();
         validate_xray_config_file(&xray_bin, &p_xray).unwrap();
 
-        // Also validate PQ XDrive VLESS config against real Xray binary
         let pq_uri = "vless://b6a03649-61f4-41aa-a51b-402c3cc6c547@198.51.100.20:443?type=xdrive&encryption=mlkem768x25519plus.native.0rtt.LVtlu3hiYcMGgbA-SU19PvPMMzNHWW_knxo1c0AkxU8#PQ";
         let mut pq_p = Profile::new(
             "pq-xdrive",
@@ -420,6 +415,7 @@ fn test_throne_bridge_xray_and_singbox_configs_validate_with_real_binaries() {
             &["198.51.100.10/32".to_string()],
             &tmp_dir.join("core.log"),
             false,
+            "bridge-test-secret",
         );
         let sb_str = serde_json::to_string_pretty(&sb_cfg).unwrap();
         SingBoxBackend::new().validate_config(&sb_str).unwrap();
@@ -429,9 +425,9 @@ fn test_throne_bridge_xray_and_singbox_configs_validate_with_real_binaries() {
 }
 
 #[test]
-fn test_hysteria2_resolves_to_hysteria2_and_rejected_by_xray() {
+fn test_hysteria2_resolves_to_singbox_and_rejected_by_xray() {
     use vortex_core::backend::resolve_backend;
-    use vortex_core::model::{Kind, Profile};
+    use vortex_core::model::Profile;
     use vortex_core::xray::config::generate_xray_outbound;
 
     let p = Profile::new(
@@ -441,6 +437,6 @@ fn test_hysteria2_resolves_to_hysteria2_and_rejected_by_xray() {
         "1.2.3.4:443",
         "hy2://secret@1.2.3.4:443#Hy2",
     );
-    assert_eq!(resolve_backend(&p).name(), "hysteria2");
+    assert_eq!(resolve_backend(&p).name(), "sing-box");
     assert!(generate_xray_outbound(&p).is_err());
 }

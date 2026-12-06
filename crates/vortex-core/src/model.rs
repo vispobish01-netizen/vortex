@@ -1,4 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::net::IpAddr;
+use zeroize::Zeroize;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
 #[serde(rename_all = "lowercase")]
@@ -32,6 +35,7 @@ impl OperationalMode {
     }
 }
 
+/// Supported proxy protocols running natively on `sing-box` and `Xray-core` (v2ray).
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -43,9 +47,6 @@ pub enum Kind {
     Hy2,
     Tuic,
     AnyTls,
-    Wg,
-    Awg,
-    Ovpn,
     Xray,
 }
 
@@ -59,9 +60,6 @@ impl Kind {
             Kind::Hy2 => "HY2",
             Kind::Tuic => "TUIC",
             Kind::AnyTls => "ANYTLS",
-            Kind::Wg => "WG",
-            Kind::Awg => "AWG",
-            Kind::Ovpn => "OVPN",
             Kind::Xray => "XRAY",
         }
     }
@@ -75,22 +73,16 @@ impl Kind {
             Kind::Hy2 => "HY2   ",
             Kind::Tuic => "TUIC  ",
             Kind::AnyTls => "ANYTLS",
-            Kind::Wg => "WG    ",
-            Kind::Awg => "AWG   ",
-            Kind::Ovpn => "OVPN  ",
             Kind::Xray => "XRAY  ",
         }
     }
 
     pub fn is_singbox(self) -> bool {
-        !matches!(self, Kind::Wg | Kind::Awg | Kind::Ovpn | Kind::Xray)
+        self != Kind::Xray
     }
 
-    pub fn is_xray_capable(self) -> bool {
-        matches!(
-            self,
-            Kind::Vless | Kind::Vmess | Kind::Trojan | Kind::Ss | Kind::Hy2 | Kind::Xray
-        )
+    pub fn is_udp_native(self) -> bool {
+        matches!(self, Kind::Hy2 | Kind::Tuic)
     }
 }
 
@@ -101,9 +93,6 @@ pub enum CoreEngine {
     Auto,
     SingBox,
     Xray,
-    WireGuard,
-    AmneziaWg,
-    OpenVpn,
 }
 
 impl CoreEngine {
@@ -112,9 +101,6 @@ impl CoreEngine {
             CoreEngine::Auto => "auto",
             CoreEngine::SingBox => "sing-box",
             CoreEngine::Xray => "xray",
-            CoreEngine::WireGuard => "wireguard",
-            CoreEngine::AmneziaWg => "amneziawg",
-            CoreEngine::OpenVpn => "openvpn",
         }
     }
 }
@@ -171,21 +157,6 @@ impl Transport {
     pub fn is_udp(&self) -> bool {
         matches!(self, Transport::Udp | Transport::Quic)
     }
-
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            Transport::Tcp => "TCP",
-            Transport::Udp => "UDP",
-            Transport::Quic => "UDP/QUIC",
-            Transport::Ws => "TCP+WS",
-            Transport::Grpc => "TCP+gRPC",
-            Transport::H2 => "TCP+H2",
-            Transport::HttpUpgrade => "TCP+Upgrade",
-            Transport::Xhttp => "TCP+XHTTP",
-            Transport::Xdrive => "TCP+XDrive",
-            Transport::Unknown => "--",
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
@@ -196,32 +167,6 @@ pub enum Security {
     Reality,
     #[default]
     Unknown,
-}
-
-impl Security {
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            Security::None => "none",
-            Security::Tls => "TLS",
-            Security::Reality => "Reality",
-            Security::Unknown => "--",
-        }
-    }
-}
-
-use zeroize::{Zeroize, ZeroizeOnDrop};
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
-pub struct Auth {
-    pub username: String,
-    pub password: String,
-    #[serde(default = "default_true")]
-    #[zeroize(skip)]
-    pub save: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
@@ -264,15 +209,58 @@ impl Subscription {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+/// Parses `"host:port"`, `"[ipv6]:port"`, bare IPv6 `"2001:db8::1"`, or `"host"` safely.
+pub fn parse_host_port(server: &str) -> (String, Option<u16>) {
+    let s = server.trim();
+    if s.is_empty() {
+        return (String::new(), None);
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.split('/').next())
+                .and_then(|p| p.split('-').next())
+                .and_then(|p| p.parse::<u16>().ok());
+            return (host.to_string(), port);
+        }
+    }
+    // Bare IPv6 address with no brackets (multiple colons) -> no port
+    if s.parse::<IpAddr>().is_ok() {
+        return (s.to_string(), None);
+    }
+    if s.matches(':').count() > 1 {
+        return (s.to_string(), None);
+    }
+    if let Some((h, p)) = s.rsplit_once(':') {
+        let port = p
+            .split('/')
+            .next()
+            .and_then(|x| x.split('-').next())
+            .and_then(|x| x.parse::<u16>().ok());
+        (h.to_string(), port)
+    } else {
+        (s.to_string(), None)
+    }
+}
+
+/// Formats `host` and `port`, wrapping IPv6 literals in `[...]`.
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Profile {
     pub id: String,
     pub name: String,
     pub kind: Kind,
     pub server: String,
     pub data: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth: Option<Auth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_id: Option<String>,
     #[serde(default)]
@@ -315,12 +303,32 @@ pub struct Profile {
     pub post_quantum: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fragment: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backend_type: Option<String>,
     #[serde(default)]
     pub engine: CoreEngine,
     #[serde(default)]
     pub payload_kind: ProfilePayloadKind,
+}
+
+impl fmt::Debug for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Profile")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("server", &self.server)
+            .field("data", &redact_link(&self.data))
+            .field("transport", &self.transport)
+            .field("security", &self.security)
+            .field("engine", &self.engine)
+            .field("payload_kind", &self.payload_kind)
+            .finish()
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        self.data.zeroize();
+    }
 }
 
 impl Profile {
@@ -332,16 +340,13 @@ impl Profile {
         data: impl Into<String>,
     ) -> Self {
         let server_str = server.into();
-        let port = server_str
-            .rsplit_once(':')
-            .and_then(|(_, p)| p.split('/').next().unwrap_or("").parse::<u16>().ok());
+        let (_, port) = parse_host_port(&server_str);
         Self {
             id: id.into(),
             name: name.into(),
             kind,
             server: server_str,
             data: data.into(),
-            auth: None,
             sub_id: None,
             tags: Vec::new(),
             group: None,
@@ -363,24 +368,29 @@ impl Profile {
             pinned_peer_cert: None,
             post_quantum: None,
             fragment: None,
-            backend_type: None,
             engine: CoreEngine::Auto,
             payload_kind: ProfilePayloadKind::Structured,
         }
     }
 
+    /// Returns a copy safe for unprivileged JSON listings and telemetry broadcasts
+    /// with credentials/keys redacted from `data`.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        copy.data = redact_link(&self.data);
+        copy.reality_public_key = copy.reality_public_key.as_deref().map(redact_secret);
+        copy.reality_short_id = copy.reality_short_id.as_deref().map(redact_secret);
+        copy
+    }
+
     /// Returns true if this profile relies on Xray-core specific transports, encryption, or JSON schema.
-    pub fn needs_xray_core(&self) -> bool {
-        if self.kind == Kind::Wg || self.kind == Kind::Awg || self.kind == Kind::Ovpn {
-            return false;
-        }
-        if self.engine == CoreEngine::Xray
-            || self.backend_type.as_deref() == Some("xray")
-            || self.kind == Kind::Xray
-        {
+    pub fn needs_xray_core_with(&self, global_tls_fragment: bool) -> bool {
+        if self.engine == CoreEngine::Xray || self.kind == Kind::Xray {
             return true;
         }
-        if self.engine == CoreEngine::SingBox || self.backend_type.as_deref() == Some("sing-box") {
+        if self.engine == CoreEngine::SingBox
+            || matches!(self.kind, Kind::Hy2 | Kind::Tuic | Kind::AnyTls)
+        {
             return false;
         }
         if matches!(self.transport, Transport::Xhttp | Transport::Xdrive)
@@ -424,36 +434,21 @@ impl Profile {
                 }
             }
         }
-        if !matches!(
-            self.kind,
-            Kind::Hy2 | Kind::Tuic | Kind::Wg | Kind::Awg | Kind::Ovpn
-        ) && self.transport.is_tcp()
-            && crate::routing::RulesConfig::load().presets.tls_fragment
+        global_tls_fragment
+            && matches!(self.kind, Kind::Vless | Kind::Vmess | Kind::Trojan)
+            && self.transport.is_tcp()
             && matches!(self.security, Security::Tls | Security::Reality)
-        {
-            return true;
-        }
-        false
+    }
+
+    pub fn needs_xray_core(&self) -> bool {
+        let tls_frag = crate::routing::RulesConfig::cached_tls_fragment();
+        self.needs_xray_core_with(tls_frag)
     }
 
     /// Resolves the effective core engine responsible for this profile.
     pub fn effective_engine(&self) -> CoreEngine {
-        match self.kind {
-            Kind::Wg => return CoreEngine::WireGuard,
-            Kind::Awg => return CoreEngine::AmneziaWg,
-            Kind::Ovpn => return CoreEngine::OpenVpn,
-            _ => {}
-        }
         if self.engine != CoreEngine::Auto {
             return self.engine;
-        }
-        if let Some(bt) = self.backend_type.as_deref() {
-            if bt.eq_ignore_ascii_case("xray") {
-                return CoreEngine::Xray;
-            }
-            if bt.eq_ignore_ascii_case("sing-box") || bt.eq_ignore_ascii_case("singbox") {
-                return CoreEngine::SingBox;
-            }
         }
         if self.needs_xray_core() {
             CoreEngine::Xray
@@ -497,13 +492,7 @@ impl Profile {
                     "TLS".to_string()
                 }
             }
-            Security::None => {
-                if self.kind == Kind::Wg || self.kind == Kind::Awg {
-                    "none".to_string()
-                } else {
-                    "none (warn)".to_string()
-                }
-            }
+            Security::None => "none (warn)".to_string(),
             Security::Unknown => "--".to_string(),
         }
     }
@@ -533,26 +522,6 @@ pub struct ActiveFlow {
     pub duration_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct RoutingConfig {
-    #[serde(default = "default_true")]
-    pub bypass_lan: bool,
-    #[serde(default)]
-    pub direct_domains: Vec<String>,
-    #[serde(default)]
-    pub blocked_domains: Vec<String>,
-}
-
-impl Default for RoutingConfig {
-    fn default() -> Self {
-        RoutingConfig {
-            bypass_lan: true,
-            direct_domains: vec!["local".into(), "lan".into(), "home.arpa".into()],
-            blocked_domains: vec![],
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -626,23 +595,64 @@ pub struct LeakReport {
     pub checks: Vec<LeakCheckItem>,
 }
 
-/// Helper function to redact secrets from URLs, configs, or auth credentials for safe logging.
+/// Redacts secrets safely on Unicode character boundaries (never panics on UTF-8).
 pub fn redact_secret(s: &str) -> String {
-    if s.len() <= 6 {
+    let count = s.chars().count();
+    if count <= 6 {
         return "***".to_string();
     }
-    format!("{}***{}", &s[..2], &s[s.len() - 2..])
+    let prefix: String = s.chars().take(2).collect();
+    let suffix: String = s
+        .chars()
+        .rev()
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{prefix}***{suffix}")
 }
 
-/// Helper function to redact sensitive query params or passwords from a full VPN URI.
+/// Redacts credentials and sensitive query parameters from a proxy URI or JSON payload.
 pub fn redact_link(uri: &str) -> String {
-    if let Some((proto, rest)) = uri.split_once("://") {
-        if let Some((user_info, host_part)) = rest.split_once('@') {
-            let redacted_user = redact_secret(user_info);
-            return format!("{proto}://{redacted_user}@{host_part}");
-        }
+    let trimmed = uri.trim();
+    if trimmed.starts_with('{') {
+        return "<redacted-json-payload>".to_string();
     }
-    redact_secret(uri)
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() {
+            let _ = parsed.set_username(&redact_secret(parsed.username()));
+        }
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some("***"));
+        }
+        if parsed.query().is_some() {
+            let sensitive = [
+                "pbk",
+                "sid",
+                "password",
+                "obfs-password",
+                "encryption",
+                "ech",
+                "auth",
+                "pqv",
+            ];
+            let pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .map(|(k, v)| {
+                    let kl = k.to_ascii_lowercase();
+                    if sensitive.contains(&kl.as_str()) && !v.is_empty() {
+                        (k.into_owned(), redact_secret(&v))
+                    } else {
+                        (k.into_owned(), v.into_owned())
+                    }
+                })
+                .collect();
+            parsed.query_pairs_mut().clear().extend_pairs(pairs);
+        }
+        return parsed.to_string();
+    }
+    redact_secret(trimmed)
 }
 
 #[cfg(test)]
@@ -650,28 +660,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_redact_link() {
-        let uri = "vless://b6a03649-61f4-41aa-a51b-402c3cc6c547@example.com:443?type=ws";
+    fn test_redact_link_and_utf8_safety() {
+        let uri = "vless://b6a03649-61f4-41aa-a51b-402c3cc6c547@example.com:443?type=ws&pbk=SECRETKEY12345&sid=deadbeef";
         let red = redact_link(uri);
         assert!(!red.contains("b6a03649-61f4-41aa-a51b-402c3cc6c547"));
+        assert!(!red.contains("SECRETKEY12345"));
+        assert!(!red.contains("deadbeef"));
         assert!(red.contains("@example.com:443"));
+
+        // Must never panic on multi-byte Persian / emoji / CJK strings
+        assert_eq!(redact_secret("رمزعبورفارسی۱۲۳"), "رم***۲۳");
+        assert_eq!(redact_secret("🚀🔥⚡🛡️🎯🔒🌟"), "🚀🔥***🔒🌟");
     }
 
     #[test]
-    fn test_auth_zeroize() {
-        let mut auth = Auth {
-            username: "admin".into(),
-            password: "supersecretpassword".into(),
-            save: true,
-        };
-        auth.zeroize();
-        assert_eq!(auth.username, "");
-        assert_eq!(auth.password, "");
-        assert!(auth.save);
+    fn test_parse_host_port_ipv6() {
+        assert_eq!(
+            parse_host_port("[2001:db8::1]:8443"),
+            ("2001:db8::1".into(), Some(8443))
+        );
+        assert_eq!(parse_host_port("2001:db8::1"), ("2001:db8::1".into(), None));
+        assert_eq!(
+            parse_host_port("1.2.3.4:443"),
+            ("1.2.3.4".into(), Some(443))
+        );
+        assert_eq!(format_host_port("2001:db8::1", 443), "[2001:db8::1]:443");
     }
 
     #[test]
-    fn test_hy2_quic_never_requires_xray_engine() {
+    fn test_hy2_and_anytls_never_require_xray_engine() {
         let mut p = Profile::new(
             "hy2-1",
             "leopard",
@@ -681,7 +698,18 @@ mod tests {
         );
         p.transport = Transport::Quic;
         p.security = Security::Tls;
-        assert!(!p.needs_xray_core());
+        assert!(!p.needs_xray_core_with(true));
         assert_eq!(p.effective_engine(), CoreEngine::SingBox);
+
+        let mut anytls = Profile::new(
+            "at-1",
+            "anytls-node",
+            Kind::AnyTls,
+            "1.2.3.4:443",
+            "anytls://pw@1.2.3.4:443",
+        );
+        anytls.transport = Transport::Tcp;
+        anytls.security = Security::Tls;
+        assert!(!anytls.needs_xray_core_with(true));
     }
 }

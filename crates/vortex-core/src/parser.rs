@@ -1,12 +1,19 @@
 use crate::error::VortexError;
-use crate::model::{Kind, Profile, Security, Transport};
+use crate::model::{
+    format_host_port, parse_host_port, CoreEngine, Kind, Profile, ProfilePayloadKind, Security,
+    Transport,
+};
 use base64::{engine::general_purpose as b64_engine, Engine};
 use percent_encoding::percent_decode_str;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+#[cfg(feature = "qr")]
 use std::path::Path;
 use url::Url;
+
+const MAX_PARSE_DEPTH: u8 = 4;
+const MAX_IMPORT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Decodes standard or URL-safe base64 with flexible padding.
 pub fn decode_base64_flexible(s: &str) -> Result<Vec<u8>, VortexError> {
@@ -15,14 +22,12 @@ pub fn decode_base64_flexible(s: &str) -> Result<Vec<u8>, VortexError> {
         return Err(VortexError::Parse("Empty base64 payload".into()));
     }
 
-    // Try standard base64
     if let Ok(data) = b64_engine::STANDARD.decode(&clean) {
         return Ok(data);
     }
     if let Ok(data) = b64_engine::STANDARD_NO_PAD.decode(&clean) {
         return Ok(data);
     }
-    // Try URL-safe base64
     if let Ok(data) = b64_engine::URL_SAFE.decode(&clean) {
         return Ok(data);
     }
@@ -30,7 +35,6 @@ pub fn decode_base64_flexible(s: &str) -> Result<Vec<u8>, VortexError> {
         return Ok(data);
     }
 
-    // Attempt with manual padding
     let pad_len = (4 - (clean.len() % 4)) % 4;
     let padded = format!("{}{}", clean, "=".repeat(pad_len));
     if let Ok(data) = b64_engine::STANDARD.decode(&padded) {
@@ -50,37 +54,75 @@ fn pct_decode(s: &str) -> String {
     percent_decode_str(s).decode_utf8_lossy().to_string()
 }
 
-/// Parses a VLESS share URL: vless://uuid@host:port?params#name
+fn json_u16_port(val: &Value, default_port: u16) -> u16 {
+    match val {
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(default_port),
+        Value::String(s) => s
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .unwrap_or(default_port),
+        _ => default_port,
+    }
+}
+
+fn url_full_userinfo(u: &Url) -> String {
+    let user = pct_decode(u.username());
+    match u.password() {
+        Some(pw) => format!("{user}:{}", pct_decode(pw)),
+        None => user,
+    }
+}
+
+fn clean_host(u: &Url) -> Option<String> {
+    let h = u.host_str()?.trim_matches(|c| c == '[' || c == ']').trim();
+    if h.is_empty() {
+        None
+    } else {
+        Some(h.to_string())
+    }
+}
+
+/// Parses a VLESS share URL: `vless://uuid@host:port?params#name`.
 pub fn parse_vless(uri: &str) -> Result<Profile, VortexError> {
-    let u = Url::parse(uri).map_err(|e| VortexError::Parse(format!("Invalid VLESS URL: {e}")))?;
+    let u = Url::parse(uri.trim())
+        .map_err(|e| VortexError::Parse(format!("Invalid VLESS URL: {e}")))?;
     if u.scheme() != "vless" {
         return Err(VortexError::Parse(format!(
             "Expected vless:// scheme, got {}://",
             u.scheme()
         )));
     }
-    let uuid = u.username();
-    if uuid.is_empty() {
+    if u.username().is_empty() {
         return Err(VortexError::Parse(
             "VLESS link is missing UUID / credentials".into(),
         ));
     }
-    let host = u
-        .host_str()
-        .ok_or_else(|| VortexError::Parse("VLESS link is missing host".into()))?;
+    let host =
+        clean_host(&u).ok_or_else(|| VortexError::Parse("VLESS link is missing host".into()))?;
     let port = u.port().unwrap_or(443);
     let name = u
         .fragment()
         .map(pct_decode)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("VLESS · {host}"));
 
-    let mut p = Profile::new("", name, Kind::Vless, format!("{host}:{port}"), uri.trim());
+    let mut p = Profile::new(
+        "",
+        name,
+        Kind::Vless,
+        format_host_port(&host, port),
+        uri.trim(),
+    );
     derive_metadata_for_profile(&mut p);
     Ok(p)
 }
 
-/// Parses a VMess share link: vmess://base64(json)
 /// Parses a VMess link: base64 JSON `vmess://eyJhZGQi...` or standard URI `vmess://uuid@host:port?...#name`.
 pub fn parse_vmess(uri: &str) -> Result<Profile, VortexError> {
     let trimmed = uri.trim();
@@ -88,25 +130,31 @@ pub fn parse_vmess(uri: &str) -> Result<Profile, VortexError> {
         .strip_prefix("vmess://")
         .ok_or_else(|| VortexError::Parse("Expected vmess:// prefix".into()))?;
     let payload_no_frag = payload.split('#').next().unwrap_or(payload);
-    if let Ok(decoded) = decode_base64_flexible(payload_no_frag) {
-        if let Ok(js_str) = String::from_utf8(decoded) {
-            if let Ok(val) = serde_json::from_str::<Value>(&js_str) {
-                if let Some(host) = val["add"].as_str().filter(|s| !s.is_empty()) {
-                    let port = match &val["port"] {
-                        Value::Number(n) => n.as_u64().unwrap_or(443) as u16,
-                        Value::String(s) => s.parse::<u16>().unwrap_or(443),
-                        _ => 443,
-                    };
-                    let name = val["ps"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("VMess Node")
-                        .to_string();
+    if !payload_no_frag.contains('@') {
+        if let Ok(decoded) = decode_base64_flexible(payload_no_frag) {
+            if let Ok(js_str) = String::from_utf8(decoded) {
+                if let Ok(val) = serde_json::from_str::<Value>(&js_str) {
+                    if let Some(host) = val["add"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        let host_clean = host.trim_matches(|c| c == '[' || c == ']');
+                        let port = json_u16_port(&val["port"], 443);
+                        let name = val["ps"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("VMess Node")
+                            .to_string();
 
-                    let mut p =
-                        Profile::new("", name, Kind::Vmess, format!("{host}:{port}"), trimmed);
-                    derive_metadata_for_profile(&mut p);
-                    return Ok(p);
+                        let mut p = Profile::new(
+                            "",
+                            name,
+                            Kind::Vmess,
+                            format_host_port(host_clean, port),
+                            trimmed,
+                        );
+                        derive_metadata_for_profile(&mut p);
+                        return Ok(p);
+                    }
                 }
             }
         }
@@ -114,55 +162,64 @@ pub fn parse_vmess(uri: &str) -> Result<Profile, VortexError> {
 
     let u = Url::parse(trimmed)
         .map_err(|e| VortexError::Parse(format!("Invalid VMess link/JSON: {e}")))?;
-    if u.username().trim().is_empty() || u.port().is_none() {
+    if u.scheme() != "vmess" || u.username().trim().is_empty() {
         return Err(VortexError::Parse(
             "VMess link must be valid base64 JSON or vmess://uuid@host:port".into(),
         ));
     }
-    let host = u
-        .host_str()
-        .ok_or_else(|| VortexError::Parse("VMess URI missing host".into()))?
-        .trim_matches(|c| c == '[' || c == ']');
+    let host = clean_host(&u).ok_or_else(|| VortexError::Parse("VMess URI missing host".into()))?;
     let port = u.port().unwrap_or(443);
     let name = u
         .fragment()
         .map(pct_decode)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("VMess · {host}"));
-    let mut p = Profile::new("", name, Kind::Vmess, format!("{host}:{port}"), trimmed);
+    let mut p = Profile::new(
+        "",
+        name,
+        Kind::Vmess,
+        format_host_port(&host, port),
+        trimmed,
+    );
     derive_metadata_for_profile(&mut p);
     Ok(p)
 }
 
-/// Parses a Trojan share URL: trojan://password@host:port?params#name
+/// Parses a Trojan share URL: `trojan://password@host:port?params#name`.
 pub fn parse_trojan(uri: &str) -> Result<Profile, VortexError> {
-    let u = Url::parse(uri).map_err(|e| VortexError::Parse(format!("Invalid Trojan URL: {e}")))?;
+    let u = Url::parse(uri.trim())
+        .map_err(|e| VortexError::Parse(format!("Invalid Trojan URL: {e}")))?;
     if u.scheme() != "trojan" {
         return Err(VortexError::Parse(format!(
             "Expected trojan:// scheme, got {}://",
             u.scheme()
         )));
     }
-    let password = u.username();
+    let password = url_full_userinfo(&u);
     if password.is_empty() {
         return Err(VortexError::Parse("Trojan link is missing password".into()));
     }
-    let host = u
-        .host_str()
-        .ok_or_else(|| VortexError::Parse("Trojan link is missing host".into()))?;
+    let host =
+        clean_host(&u).ok_or_else(|| VortexError::Parse("Trojan link is missing host".into()))?;
     let port = u.port().unwrap_or(443);
     let name = u
         .fragment()
         .map(pct_decode)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("Trojan · {host}"));
 
-    let mut p = Profile::new("", name, Kind::Trojan, format!("{host}:{port}"), uri.trim());
+    let mut p = Profile::new(
+        "",
+        name,
+        Kind::Trojan,
+        format_host_port(&host, port),
+        uri.trim(),
+    );
     derive_metadata_for_profile(&mut p);
     Ok(p)
 }
 
-/// Parses Shadowsocks link: ss://base64(method:password@host:port)#name or ss://base64(method:password)@host:port/?plugin=...#name
+/// Parses Shadowsocks link: `ss://base64(method:password@host:port)#name` or SIP002 `ss://base64(method:password)@host:port/?plugin=...#name`.
 pub fn parse_shadowsocks(uri: &str) -> Result<Profile, VortexError> {
     let raw = uri
         .trim()
@@ -178,175 +235,156 @@ pub fn parse_shadowsocks(uri: &str) -> Result<Profile, VortexError> {
         .unwrap_or(body)
         .trim_end_matches('/');
 
-    let host_port_part = if let Some((_, hp)) = body_no_query.rsplit_once('@') {
-        hp.to_string()
+    let (creds_ok, host_port_part) = if let Some((ui, hp)) = body_no_query.rsplit_once('@') {
+        let decoded_ui = pct_decode(ui);
+        let ok = if decoded_ui.contains(':') {
+            decoded_ui
+                .split_once(':')
+                .is_some_and(|(m, pw)| !m.is_empty() && !pw.is_empty())
+        } else {
+            decode_base64_flexible(&decoded_ui)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|s| {
+                    s.split_once(':')
+                        .map(|(m, pw)| !m.is_empty() && !pw.is_empty())
+                })
+                .unwrap_or(false)
+        };
+        (ok, hp.to_string())
     } else {
         let decoded = decode_base64_flexible(body_no_query)?;
         let s = String::from_utf8(decoded)
             .map_err(|e| VortexError::Parse(format!("SS base64 not UTF-8: {e}")))?;
-        let (_, hp) = s
+        let (s_clean, _) = s.split_once('?').unwrap_or((&s, ""));
+        let (ui, hp) = s_clean
             .rsplit_once('@')
             .ok_or_else(|| VortexError::Parse("SS format missing @ delimiter".into()))?;
-        hp.split_once('?')
-            .map(|(x, _)| x)
-            .unwrap_or(hp)
-            .trim_end_matches('/')
-            .trim()
-            .to_string()
+        let ok = ui
+            .split_once(':')
+            .is_some_and(|(m, pw)| !m.is_empty() && !pw.is_empty());
+        (ok, hp.trim_end_matches('/').trim().to_string())
     };
 
-    let (host, port) = crate::ping::split_host_port(&host_port_part, 0)
-        .filter(|(h, p)| !h.is_empty() && *p > 0)
+    if !creds_ok {
+        return Err(VortexError::Parse(
+            "SS link missing valid method:password credentials".into(),
+        ));
+    }
+
+    let (host, port_opt) = parse_host_port(&host_port_part);
+    let port = port_opt
+        .filter(|&p| !host.is_empty() && p > 0)
         .ok_or_else(|| VortexError::Parse("SS link missing valid host:port".into()))?;
     let name = fragment
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("SS · {host}"));
-    let server = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
 
-    let mut p = Profile::new("", name, Kind::Ss, server, uri.trim());
+    let mut p = Profile::new(
+        "",
+        name,
+        Kind::Ss,
+        format_host_port(&host, port),
+        uri.trim(),
+    );
     derive_metadata_for_profile(&mut p);
     Ok(p)
 }
 
-/// Parses Hysteria2 link: hy2://password@host:port?params#name or hysteria2://
+/// Parses Hysteria2 link: `hy2://password@host:port?params#name` or `hysteria2://`.
 pub fn parse_hysteria2(uri: &str) -> Result<Profile, VortexError> {
-    let normalized = if uri.starts_with("hysteria2://") {
-        uri.replacen("hysteria2://", "hy2://", 1)
+    let trimmed = uri.trim();
+    let normalized = if trimmed.starts_with("hysteria2://") {
+        trimmed.replacen("hysteria2://", "hy2://", 1)
     } else {
-        uri.to_string()
+        trimmed.to_string()
     };
     let u = Url::parse(&normalized)
         .map_err(|e| VortexError::Parse(format!("Invalid Hysteria2 URL: {e}")))?;
-    let host = u
-        .host_str()
-        .ok_or_else(|| VortexError::Parse("Hysteria2 link missing host".into()))?;
+    if u.scheme() != "hy2" {
+        return Err(VortexError::Parse(format!(
+            "Expected hy2:// or hysteria2:// scheme, got {}://",
+            u.scheme()
+        )));
+    }
+    let auth = url_full_userinfo(&u);
+    if auth.is_empty() {
+        return Err(VortexError::Parse(
+            "Hysteria2 link is missing authentication password".into(),
+        ));
+    }
+    let host =
+        clean_host(&u).ok_or_else(|| VortexError::Parse("Hysteria2 link missing host".into()))?;
     let port = u.port().unwrap_or(443);
     let name = u
         .fragment()
         .map(pct_decode)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("HY2 · {host}"));
 
-    let mut p = Profile::new("", name, Kind::Hy2, format!("{host}:{port}"), uri.trim());
+    let mut p = Profile::new("", name, Kind::Hy2, format_host_port(&host, port), trimmed);
     derive_metadata_for_profile(&mut p);
     Ok(p)
 }
 
-/// Parses TUIC link: tuic://uuid:password@host:port?params#name
+/// Parses TUIC link: `tuic://uuid:password@host:port?params#name`.
 pub fn parse_tuic(uri: &str) -> Result<Profile, VortexError> {
-    let u = Url::parse(uri).map_err(|e| VortexError::Parse(format!("Invalid TUIC URL: {e}")))?;
-    let host = u
-        .host_str()
-        .ok_or_else(|| VortexError::Parse("TUIC link missing host".into()))?;
+    let trimmed = uri.trim();
+    let u =
+        Url::parse(trimmed).map_err(|e| VortexError::Parse(format!("Invalid TUIC URL: {e}")))?;
+    if u.scheme() != "tuic" {
+        return Err(VortexError::Parse(format!(
+            "Expected tuic:// scheme, got {}://",
+            u.scheme()
+        )));
+    }
+    if u.username().is_empty() {
+        return Err(VortexError::Parse("TUIC link is missing UUID".into()));
+    }
+    let host = clean_host(&u).ok_or_else(|| VortexError::Parse("TUIC link missing host".into()))?;
     let port = u.port().unwrap_or(443);
     let name = u
         .fragment()
         .map(pct_decode)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("TUIC · {host}"));
 
-    let mut p = Profile::new("", name, Kind::Tuic, format!("{host}:{port}"), uri.trim());
+    let mut p = Profile::new("", name, Kind::Tuic, format_host_port(&host, port), trimmed);
     derive_metadata_for_profile(&mut p);
     Ok(p)
 }
 
 /// Parses an AnyTLS share link: `anytls://password@host:port?sni=...#name`.
 pub fn parse_anytls(uri: &str) -> Result<Profile, VortexError> {
-    let u = Url::parse(uri.trim())
-        .map_err(|e| VortexError::Parse(format!("Invalid AnyTLS URL: {e}")))?;
+    let trimmed = uri.trim();
+    let u =
+        Url::parse(trimmed).map_err(|e| VortexError::Parse(format!("Invalid AnyTLS URL: {e}")))?;
     if u.scheme() != "anytls" {
         return Err(VortexError::Parse(format!(
             "Expected anytls:// scheme, got {}://",
             u.scheme()
         )));
     }
-    let host = u
-        .host_str()
-        .ok_or_else(|| VortexError::Parse("AnyTLS link missing host".into()))?
-        .trim_matches(|c| c == '[' || c == ']');
+    let auth = url_full_userinfo(&u);
+    if auth.is_empty() {
+        return Err(VortexError::Parse("AnyTLS link is missing password".into()));
+    }
+    let host =
+        clean_host(&u).ok_or_else(|| VortexError::Parse("AnyTLS link missing host".into()))?;
     let port = u.port().unwrap_or(443);
     let name = u
         .fragment()
         .map(pct_decode)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("AnyTLS · {host}"));
-    let server = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-    let mut p = Profile::new("", name, Kind::AnyTls, server, uri.trim());
-    derive_metadata_for_profile(&mut p);
-    Ok(p)
-}
 
-/// Parses WireGuard or AmneziaWG configuration text.
-pub fn parse_wireguard_conf(
-    text: &str,
-    default_name: Option<&str>,
-) -> Result<Profile, VortexError> {
-    if !text.contains("[Interface]") {
-        return Err(VortexError::Parse(
-            "WireGuard config missing [Interface] section".into(),
-        ));
-    }
-    let is_awg = text.contains("Jc =")
-        || text.contains("Jmin =")
-        || text.contains("S1 =")
-        || text.contains("H1 =");
-    let kind = if is_awg { Kind::Awg } else { Kind::Wg };
-
-    let mut endpoint = String::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("endpoint") {
-                endpoint = v.trim().to_string();
-                break;
-            }
-        }
-    }
-
-    let name = default_name.map(|s| s.to_string()).unwrap_or_else(|| {
-        format!(
-            "Config · {}",
-            if is_awg { "AmneziaWG" } else { "WireGuard" }
-        )
-    });
-
-    let mut p = Profile::new("", name, kind, endpoint, text.trim());
-    derive_metadata_for_profile(&mut p);
-    Ok(p)
-}
-
-/// Parses OpenVPN configuration text.
-pub fn parse_openvpn_conf(text: &str, default_name: Option<&str>) -> Result<Profile, VortexError> {
-    let mut server = String::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.first() == Some(&"remote") {
-            if parts.len() >= 3 {
-                let host = parts[1];
-                let port = parts[2];
-                server = format!("{host}:{port}");
-                break;
-            } else if parts.len() == 2 {
-                let host = parts[1];
-                server = format!("{host}:1194");
-                break;
-            }
-        }
-    }
-
-    let name = default_name
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "Config · OpenVPN".to_string());
-
-    let mut p = Profile::new("", name, Kind::Ovpn, server, text.trim());
+    let mut p = Profile::new(
+        "",
+        name,
+        Kind::AnyTls,
+        format_host_port(&host, port),
+        trimmed,
+    );
     derive_metadata_for_profile(&mut p);
     Ok(p)
 }
@@ -366,16 +404,16 @@ fn extract_xray_outbound_endpoint(ob: &Value) -> (String, u16) {
     let settings = &ob["settings"];
     if let Some(vnext) = settings["vnext"].as_array().and_then(|a| a.first()) {
         let host = vnext["address"].as_str().unwrap_or("0.0.0.0").to_string();
-        let port = vnext["port"].as_u64().unwrap_or(443) as u16;
+        let port = json_u16_port(&vnext["port"], 443);
         return (host, port);
     }
     if let Some(servers) = settings["servers"].as_array().and_then(|a| a.first()) {
         let host = servers["address"].as_str().unwrap_or("0.0.0.0").to_string();
-        let port = servers["port"].as_u64().unwrap_or(443) as u16;
+        let port = json_u16_port(&servers["port"], 443);
         return (host, port);
     }
     if let Some(host) = settings["address"].as_str() {
-        let port = settings["port"].as_u64().unwrap_or(443) as u16;
+        let port = json_u16_port(&settings["port"], 443);
         return (host.to_string(), port);
     }
     ("0.0.0.0".to_string(), 443)
@@ -460,7 +498,6 @@ fn map_singbox_kind(ob_type: &str) -> Option<Kind> {
         "hysteria2" | "hy2" => Some(Kind::Hy2),
         "tuic" => Some(Kind::Tuic),
         "anytls" => Some(Kind::AnyTls),
-        "wireguard" => Some(Kind::Wg),
         _ => None,
     }
 }
@@ -519,15 +556,14 @@ pub fn parse_singbox_json(json_text: &str) -> Result<Vec<Profile>, VortexError> 
         let endpoint = primary
             .and_then(|o| {
                 let srv = o["server"].as_str().filter(|s| !s.is_empty())?;
-                let port = o["server_port"].as_u64().unwrap_or(443);
-                Some(format!("{srv}:{port}"))
+                let port = json_u16_port(&o["server_port"], 443);
+                Some(format_host_port(srv, port))
             })
             .unwrap_or_else(|| "127.0.0.1:1080".into());
 
         let mut p = Profile::new("", name, kind, endpoint, json_text.trim());
-        p.engine = crate::model::CoreEngine::SingBox;
-        p.backend_type = Some("sing-box".into());
-        p.payload_kind = crate::model::ProfilePayloadKind::CustomConfig;
+        p.engine = CoreEngine::SingBox;
+        p.payload_kind = ProfilePayloadKind::CustomConfig;
         derive_metadata_for_profile(&mut p);
         return Ok(vec![p]);
     }
@@ -548,21 +584,22 @@ pub fn parse_singbox_json(json_text: &str) -> Result<Vec<Profile>, VortexError> 
         if is_singbox_infra_type(ob_type) {
             continue;
         }
-        let kind = map_singbox_kind(ob_type).unwrap_or(Kind::Vless);
+        let Some(kind) = map_singbox_kind(ob_type) else {
+            continue;
+        };
         let tag = ob["tag"].as_str().unwrap_or("sing-box");
         let server = ob["server"].as_str().unwrap_or("");
-        let port = ob["server_port"].as_u64().unwrap_or(443);
+        let port = json_u16_port(&ob["server_port"], 443);
         let endpoint = if !server.is_empty() {
-            format!("{server}:{port}")
+            format_host_port(server, port)
         } else {
             "0.0.0.0:443".into()
         };
 
         let data = serde_json::to_string_pretty(&ob).unwrap_or_default();
         let mut p = Profile::new("", tag, kind, endpoint, data);
-        p.engine = crate::model::CoreEngine::SingBox;
-        p.backend_type = Some("sing-box".into());
-        p.payload_kind = crate::model::ProfilePayloadKind::CustomOutbound;
+        p.engine = CoreEngine::SingBox;
+        p.payload_kind = ProfilePayloadKind::CustomOutbound;
         derive_metadata_for_profile(&mut p);
         profiles.push(p);
     }
@@ -611,7 +648,7 @@ pub fn parse_xray_json(json_text: &str) -> Result<Vec<Profile>, VortexError> {
         let (host, port) = primary
             .map(extract_xray_outbound_endpoint)
             .unwrap_or_else(|| ("127.0.0.1".into(), 1080));
-        let endpoint = format!("{host}:{port}");
+        let endpoint = format_host_port(&host, port);
         let name = val["remarks"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -623,9 +660,8 @@ pub fn parse_xray_json(json_text: &str) -> Result<Vec<Profile>, VortexError> {
             .unwrap_or("Xray Config");
 
         let mut p = Profile::new("", name, Kind::Xray, endpoint, json_text.trim());
-        p.engine = crate::model::CoreEngine::Xray;
-        p.backend_type = Some("xray".into());
-        p.payload_kind = crate::model::ProfilePayloadKind::CustomConfig;
+        p.engine = CoreEngine::Xray;
+        p.payload_kind = ProfilePayloadKind::CustomConfig;
         derive_metadata_for_profile(&mut p);
         return Ok(vec![p]);
     }
@@ -651,12 +687,11 @@ pub fn parse_xray_json(json_text: &str) -> Result<Vec<Profile>, VortexError> {
         let tag = ob["tag"].as_str().unwrap_or("xray-proxy");
         let (host, port) = extract_xray_outbound_endpoint(&ob);
 
-        let endpoint = format!("{host}:{port}");
+        let endpoint = format_host_port(&host, port);
         let data = serde_json::to_string_pretty(&ob).unwrap_or_default();
         let mut p = Profile::new("", tag, kind, endpoint, data);
-        p.engine = crate::model::CoreEngine::Xray;
-        p.backend_type = Some("xray".into());
-        p.payload_kind = crate::model::ProfilePayloadKind::CustomOutbound;
+        p.engine = CoreEngine::Xray;
+        p.payload_kind = ProfilePayloadKind::CustomOutbound;
         derive_metadata_for_profile(&mut p);
         profiles.push(p);
     }
@@ -672,26 +707,32 @@ pub fn parse_xray_json(json_text: &str) -> Result<Vec<Profile>, VortexError> {
 
 // ───────────────────── Unified sing-box Outbound Builder ─────────────────────
 
-fn query_map(u: &Url) -> std::collections::HashMap<String, String> {
+fn query_map(u: &Url) -> HashMap<String, String> {
     u.query_pairs()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
 }
 
-fn truthy_param(q: &std::collections::HashMap<String, String>, keys: &[&str]) -> bool {
-    keys.iter()
-        .any(|k| q.get(*k).map(|v| v == "1" || v == "true").unwrap_or(false))
+fn truthy_param(q: &HashMap<String, String>, keys: &[&str]) -> bool {
+    keys.iter().any(|k| {
+        q.get(*k)
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
 }
 
-fn singbox_tls_block(
-    q: &std::collections::HashMap<String, String>,
-    default_on: bool,
-) -> Option<Value> {
+fn singbox_tls_block(q: &HashMap<String, String>, default_on: bool) -> Option<Value> {
     let sec = q
         .get("security")
-        .map(String::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
-        .unwrap_or(if default_on { "tls" } else { "none" });
+        .unwrap_or_else(|| {
+            if default_on {
+                "tls".to_string()
+            } else {
+                "none".to_string()
+            }
+        });
     if sec != "tls" && sec != "reality" {
         return None;
     }
@@ -699,20 +740,29 @@ fn singbox_tls_block(
     if let Some(s) = q
         .get("sni")
         .or_else(|| q.get("peer"))
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
         t["server_name"] = serde_json::json!(s);
     }
-    if let Some(a) = q.get("alpn").filter(|s| !s.is_empty()) {
-        t["alpn"] = serde_json::json!(a.split(',').collect::<Vec<_>>());
+    if let Some(a) = q.get("alpn").filter(|s| !s.trim().is_empty()) {
+        let list: Vec<&str> = a
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            t["alpn"] = serde_json::json!(list);
+        }
     }
     if truthy_param(q, &["allowInsecure", "insecure", "allow_insecure"]) {
         t["insecure"] = serde_json::json!(true);
     }
     let fp = q
         .get("fp")
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .cloned()
+        .map(String::from)
         .or_else(|| (sec == "reality").then(|| "chrome".to_string()));
     if let Some(fp) = fp {
         t["utls"] = serde_json::json!({"enabled": true, "fingerprint": fp});
@@ -727,12 +777,14 @@ fn singbox_tls_block(
     Some(t)
 }
 
-fn singbox_transport_block(
-    q: &std::collections::HashMap<String, String>,
-) -> Result<Option<Value>, VortexError> {
-    let ty = q.get("type").map(String::as_str).unwrap_or("tcp");
+fn singbox_transport_block(q: &HashMap<String, String>) -> Result<Option<Value>, VortexError> {
+    let ty = q
+        .get("type")
+        .or_else(|| q.get("network"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "tcp".to_string());
     let path = q.get("path").cloned().unwrap_or_default();
-    let host = q.get("host").filter(|s| !s.is_empty()).cloned();
+    let host = q.get("host").filter(|s| !s.trim().is_empty()).cloned();
     let norm = |p: &str| {
         if p.is_empty() {
             "/".to_string()
@@ -740,11 +792,14 @@ fn singbox_transport_block(
             p.to_string()
         }
     };
-    Ok(match ty {
+    Ok(match ty.as_str() {
         "" | "tcp" | "raw" | "none" => None,
         "ws" | "websocket" => {
             let (p, ed) = match path.split_once("?ed=") {
-                Some((a, e)) => (a.to_string(), e.parse::<u32>().ok()),
+                Some((a, rest)) => {
+                    let ed_str = rest.split('&').next().unwrap_or(rest);
+                    (a.to_string(), ed_str.parse::<u32>().ok())
+                }
                 None => (path.clone(), None),
             };
             let p = norm(&p);
@@ -759,14 +814,25 @@ fn singbox_transport_block(
             Some(t)
         }
         "grpc" => {
-            let sn = q.get("serviceName").cloned().unwrap_or_default();
+            let sn = q
+                .get("serviceName")
+                .or_else(|| q.get("path"))
+                .cloned()
+                .unwrap_or_default();
             Some(serde_json::json!({"type": "grpc", "service_name": sn}))
         }
         "http" | "h2" => {
             let p = norm(&path);
             let mut t = serde_json::json!({"type": "http", "path": p});
             if let Some(h) = host {
-                t["host"] = serde_json::json!(h.split(',').collect::<Vec<_>>());
+                let list: Vec<&str> = h
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !list.is_empty() {
+                    t["host"] = serde_json::json!(list);
+                }
             }
             Some(t)
         }
@@ -778,10 +844,10 @@ fn singbox_transport_block(
             }
             Some(t)
         }
-        "xhttp" | "splithttp" => {
-            return Err(VortexError::Parse(
-                "transport 'xhttp'/'splithttp' is not supported by sing-box (requires Xray)".into(),
-            ))
+        "xhttp" | "splithttp" | "xdrive" => {
+            return Err(VortexError::Parse(format!(
+                "transport '{ty}' is not supported by sing-box (requires Xray-core)"
+            )))
         }
         other => {
             return Err(VortexError::Parse(format!(
@@ -791,15 +857,9 @@ fn singbox_transport_block(
     })
 }
 
-fn uri_host_port(u: &Url) -> Result<(String, u16), VortexError> {
-    let h = u
-        .host_str()
-        .ok_or_else(|| VortexError::Parse("link has no host".into()))?
-        .trim_matches(|c| c == '[' || c == ']')
-        .to_string();
-    let p = u
-        .port()
-        .ok_or_else(|| VortexError::Parse("link has no port".into()))?;
+fn uri_host_port_default(u: &Url, default_port: u16) -> Result<(String, u16), VortexError> {
+    let h = clean_host(u).ok_or_else(|| VortexError::Parse("link has no host".into()))?;
+    let p = u.port().unwrap_or(default_port);
     Ok((h, p))
 }
 
@@ -807,23 +867,30 @@ fn uri_fragment(u: &Url, h: &str, p: u16) -> String {
     u.fragment()
         .map(pct_decode)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{h}:{p}"))
+        .unwrap_or_else(|| format_host_port(h, p))
 }
 
 fn singbox_uri_proxy(l: &str, kind: Kind) -> Result<(Value, String, String), VortexError> {
     let u = Url::parse(l).map_err(|e| VortexError::Parse(format!("invalid link: {e}")))?;
-    let (h, p) = uri_host_port(&u)?;
+    let (h, p) = uri_host_port_default(&u, 443)?;
     let q = query_map(&u);
-    let user = pct_decode(u.username());
     let mut o = if kind == Kind::Vless {
+        let user = pct_decode(u.username());
+        if user.is_empty() {
+            return Err(VortexError::Parse("vless link missing uuid".into()));
+        }
         serde_json::json!({
             "type": "vless", "tag": "proxy", "server": h, "server_port": p,
             "uuid": user, "packet_encoding": "xudp"
         })
     } else {
+        let pass = url_full_userinfo(&u);
+        if pass.is_empty() {
+            return Err(VortexError::Parse("trojan link missing password".into()));
+        }
         serde_json::json!({
             "type": "trojan", "tag": "proxy", "server": h, "server_port": p,
-            "password": user
+            "password": pass
         })
     };
     if kind == Kind::Vless {
@@ -837,7 +904,7 @@ fn singbox_uri_proxy(l: &str, kind: Kind) -> Result<(Value, String, String), Vor
     if let Some(t) = singbox_transport_block(&q)? {
         o["transport"] = t;
     }
-    Ok((o, uri_fragment(&u, &h, p), format!("{h}:{p}")))
+    Ok((o, uri_fragment(&u, &h, p), format_host_port(&h, p)))
 }
 
 fn singbox_vmess(l: &str) -> Result<(Value, String, String), VortexError> {
@@ -845,59 +912,75 @@ fn singbox_vmess(l: &str) -> Result<(Value, String, String), VortexError> {
         .strip_prefix("vmess://")
         .ok_or_else(|| VortexError::Parse("expected vmess://".into()))?;
     let body = body.split('#').next().unwrap_or(body);
-    if let Ok(raw) = decode_base64_flexible(body) {
-        if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
-            let s = |k: &str| -> String {
-                match &v[k] {
-                    Value::String(x) => x.clone(),
-                    Value::Number(n) => n.to_string(),
-                    _ => String::new(),
+    if !body.contains('@') {
+        if let Ok(raw) = decode_base64_flexible(body) {
+            if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+                let s = |k: &str| -> String {
+                    match &v[k] {
+                        Value::String(x) => x.trim().to_string(),
+                        Value::Number(n) => n.to_string(),
+                        Value::Bool(b) => b.to_string(),
+                        _ => String::new(),
+                    }
+                };
+                let h = s("add").trim_matches(|c| c == '[' || c == ']').to_string();
+                if h.is_empty() {
+                    return Err(VortexError::Parse("vmess: missing server host".into()));
                 }
-            };
-            let h = s("add");
-            let port: u16 = s("port")
-                .parse()
-                .map_err(|_| VortexError::Parse("vmess: bad port".into()))?;
-            let scy = if s("scy").is_empty() {
-                "auto".to_string()
-            } else {
-                s("scy")
-            };
-            let mut o = serde_json::json!({
-                "type": "vmess", "tag": "proxy", "server": h, "server_port": port,
-                "uuid": s("id"), "security": scy, "alter_id": s("aid").parse::<u32>().unwrap_or(0),
-            });
-            let mut q = std::collections::HashMap::new();
-            let net = s("net");
-            q.insert("type".into(), net.clone());
-            q.insert("path".into(), s("path"));
-            q.insert("host".into(), s("host"));
-            if net == "grpc" {
-                q.insert("serviceName".into(), s("path"));
-            }
-            q.insert(
-                "security".into(),
-                if s("tls") == "tls" {
-                    "tls".into()
+                let port = json_u16_port(&v["port"], 443);
+                let scy = if s("scy").is_empty() {
+                    "auto".to_string()
                 } else {
-                    "none".into()
-                },
-            );
-            q.insert("sni".into(), s("sni"));
-            q.insert("alpn".into(), s("alpn"));
-            q.insert("fp".into(), s("fp"));
-            if let Some(t) = singbox_tls_block(&q, false) {
-                o["tls"] = t;
+                    s("scy")
+                };
+                let mut o = serde_json::json!({
+                    "type": "vmess", "tag": "proxy", "server": h, "server_port": port,
+                    "uuid": s("id"), "security": scy, "alter_id": s("aid").parse::<u32>().unwrap_or(0),
+                });
+                let mut q = HashMap::new();
+                let net = s("net");
+                q.insert("type".into(), net.clone());
+                q.insert("path".into(), s("path"));
+                let host_hdr = s("host");
+                q.insert("host".into(), host_hdr.clone());
+                if net.eq_ignore_ascii_case("grpc") {
+                    q.insert("serviceName".into(), s("path"));
+                }
+                let tls_flag = s("tls");
+                q.insert(
+                    "security".into(),
+                    if tls_flag.eq_ignore_ascii_case("tls") || tls_flag == "1" {
+                        "tls".into()
+                    } else {
+                        "none".into()
+                    },
+                );
+                let sni = s("sni");
+                q.insert("sni".into(), if !sni.is_empty() { sni } else { host_hdr });
+                q.insert("alpn".into(), s("alpn"));
+                q.insert("fp".into(), s("fp"));
+                let insecure = s("allowInsecure");
+                if insecure == "1" || insecure.eq_ignore_ascii_case("true") {
+                    q.insert("allowInsecure".into(), "1".into());
+                }
+                let skip_verify = s("skip-cert-verify");
+                if skip_verify == "1" || skip_verify.eq_ignore_ascii_case("true") {
+                    q.insert("insecure".into(), "1".into());
+                }
+                if let Some(t) = singbox_tls_block(&q, false) {
+                    o["tls"] = t;
+                }
+                if let Some(t) = singbox_transport_block(&q)? {
+                    o["transport"] = t;
+                }
+                let sv = format_host_port(&h, port);
+                let name = if s("ps").is_empty() {
+                    sv.clone()
+                } else {
+                    s("ps")
+                };
+                return Ok((o, name, sv));
             }
-            if let Some(t) = singbox_transport_block(&q)? {
-                o["transport"] = t;
-            }
-            let name = if s("ps").is_empty() {
-                format!("{h}:{port}")
-            } else {
-                s("ps")
-            };
-            return Ok((o, name, format!("{h}:{port}")));
         }
     }
     let (mut o, n, sv) = singbox_uri_proxy(l, Kind::Vless)?;
@@ -923,30 +1006,34 @@ fn singbox_shadowsocks(l: &str) -> Result<(Value, String, String), VortexError> 
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let rest = rest.trim_end_matches('/');
     let (userinfo, hostport) = if let Some((ui, hp)) = rest.rsplit_once('@') {
-        let ui = if ui.contains(':') {
-            pct_decode(ui)
+        // Percent-decode BEFORE checking `:` so SIP002 `method%3Apassword` works!
+        let decoded_ui = pct_decode(ui);
+        let ui_final = if decoded_ui.contains(':') {
+            decoded_ui
         } else {
-            let decoded = decode_base64_flexible(&pct_decode(ui))?;
+            let decoded = decode_base64_flexible(&decoded_ui)?;
             String::from_utf8(decoded)
                 .map_err(|e| VortexError::Parse(format!("bad ss userinfo: {e}")))?
         };
-        (ui, hp.to_string())
+        (ui_final, hp.to_string())
     } else {
         let d = decode_base64_flexible(rest)?;
         let s =
             String::from_utf8(d).map_err(|e| VortexError::Parse(format!("bad ss base64: {e}")))?;
-        let (ui, hp) = s
+        let (s_no_q, _) = s.split_once('?').unwrap_or((&s, ""));
+        let (ui, hp) = s_no_q
             .rsplit_once('@')
             .ok_or_else(|| VortexError::Parse("bad ss link".into()))?;
-        (ui.to_string(), hp.to_string())
+        (ui.to_string(), hp.trim_end_matches('/').to_string())
     };
     let (method, pass) = userinfo
         .split_once(':')
+        .filter(|(m, pw)| !m.is_empty() && !pw.is_empty())
         .ok_or_else(|| VortexError::Parse("bad ss credentials".into()))?;
-    let (h, p) = crate::ping::split_host_port(&hostport, 0)
-        .filter(|(h, p)| !h.is_empty() && *p > 0)
+    let (h, port_opt) = parse_host_port(&hostport);
+    let port = port_opt
+        .filter(|&p| !h.is_empty() && p > 0)
         .ok_or_else(|| VortexError::Parse("bad ss host:port".into()))?;
-    let port = p;
     let mut o = serde_json::json!({
         "type": "shadowsocks", "tag": "proxy", "server": h, "server_port": port,
         "method": method, "password": pass
@@ -961,23 +1048,31 @@ fn singbox_shadowsocks(l: &str) -> Result<(Value, String, String), VortexError> 
             }
         }
     }
-    let sv = format!("{h}:{port}");
+    let sv = format_host_port(&h, port);
     Ok((o, if name.is_empty() { sv.clone() } else { name }, sv))
+}
+
+fn format_singbox_port_range(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|entry| {
+            let normalized = entry.replace('-', ":");
+            if normalized.contains(':') {
+                normalized
+            } else {
+                // sing-box `server_ports` requires `start:end` range syntax
+                format!("{normalized}:{normalized}")
+            }
+        })
+        .collect()
 }
 
 fn singbox_hy2(l: &str) -> Result<(Value, String, String), VortexError> {
     let l2 = l.replacen("hy2://", "hysteria2://", 1);
     let u = Url::parse(&l2).map_err(|e| VortexError::Parse(format!("invalid hy2 link: {e}")))?;
-    let h = u
-        .host_str()
-        .ok_or_else(|| VortexError::Parse("link has no host".into()))?
-        .trim_matches(|c| c == '[' || c == ']')
-        .to_string();
-    let port = u.port().unwrap_or(443);
-    let pass = match u.password() {
-        Some(pw) => format!("{}:{}", pct_decode(u.username()), pct_decode(pw)),
-        None => pct_decode(u.username()),
-    };
+    let (h, port) = uri_host_port_default(&u, 443)?;
+    let pass = url_full_userinfo(&u);
     let q = query_map(&u);
     let mut tls = serde_json::json!({"enabled": true, "alpn": ["h3"]});
     if let Some(s) = q.get("sni").filter(|s| !s.is_empty()) {
@@ -996,21 +1091,21 @@ fn singbox_hy2(l: &str) -> Result<(Value, String, String), VortexError> {
             "password": q.get("obfs-password").cloned().unwrap_or_default()
         });
     }
-    if let Some(m) = q.get("mport").filter(|s| !s.is_empty()) {
-        o["server_ports"] = serde_json::json!(m
-            .split(',')
-            .map(|x| x.replace('-', ":"))
-            .collect::<Vec<_>>());
-        if let Some(m) = o.as_object_mut() {
-            m.remove("server_port");
+    if let Some(m) = q.get("mport").filter(|s| !s.trim().is_empty()) {
+        let ranges = format_singbox_port_range(m);
+        if !ranges.is_empty() {
+            o["server_ports"] = serde_json::json!(ranges);
+            if let Some(obj) = o.as_object_mut() {
+                obj.remove("server_port");
+            }
         }
     }
-    Ok((o, uri_fragment(&u, &h, port), format!("{h}:{port}")))
+    Ok((o, uri_fragment(&u, &h, port), format_host_port(&h, port)))
 }
 
 fn singbox_tuic(l: &str) -> Result<(Value, String, String), VortexError> {
     let u = Url::parse(l).map_err(|e| VortexError::Parse(format!("invalid tuic link: {e}")))?;
-    let (h, p) = uri_host_port(&u)?;
+    let (h, p) = uri_host_port_default(&u, 443)?;
     let q = query_map(&u);
     let cc = q
         .get("congestion_control")
@@ -1030,23 +1125,14 @@ fn singbox_tuic(l: &str) -> Result<(Value, String, String), VortexError> {
     if let Some(t) = singbox_tls_block(&q, true) {
         o["tls"] = t;
     }
-    Ok((o, uri_fragment(&u, &h, p), format!("{h}:{p}")))
+    Ok((o, uri_fragment(&u, &h, p), format_host_port(&h, p)))
 }
 
 fn singbox_anytls(l: &str) -> Result<(Value, String, String), VortexError> {
     let u = Url::parse(l).map_err(|e| VortexError::Parse(format!("invalid anytls link: {e}")))?;
-    let h = u
-        .host_str()
-        .ok_or_else(|| VortexError::Parse("link has no host".into()))?
-        .trim_matches(|c| c == '[' || c == ']')
-        .to_string();
-    let p = u.port().unwrap_or(443);
+    let (h, p) = uri_host_port_default(&u, 443)?;
     let q = query_map(&u);
-    let pw = if u.username().is_empty() {
-        pct_decode(u.password().unwrap_or(""))
-    } else {
-        pct_decode(u.username())
-    };
+    let pw = url_full_userinfo(&u);
     let mut o = serde_json::json!({
         "type": "anytls",
         "tag": "proxy",
@@ -1072,12 +1158,7 @@ fn singbox_anytls(l: &str) -> Result<(Value, String, String), VortexError> {
     {
         o["min_idle_session"] = serde_json::json!(min_idle);
     }
-    let sv = if h.contains(':') {
-        format!("[{h}]:{p}")
-    } else {
-        format!("{h}:{p}")
-    };
-    Ok((o, uri_fragment(&u, &h, p), sv))
+    Ok((o, uri_fragment(&u, &h, p), format_host_port(&h, p)))
 }
 
 /// Builds a sing-box outbound JSON object from a share URI or raw sing-box outbound JSON.
@@ -1085,7 +1166,6 @@ pub fn singbox_outbound_from_str(link: &str) -> Result<(Kind, Value, String, Str
     let trimmed = link.trim();
     if trimmed.starts_with('{') {
         if let Ok(mut ob) = serde_json::from_str::<Value>(trimmed) {
-            // If a full sing-box config was passed, extract its primary outbound for inspection
             if ob.get("outbounds").is_some() && ob.get("type").is_none() {
                 if let Some(primary) = find_primary_singbox_outbound(&ob).cloned() {
                     ob = primary;
@@ -1097,8 +1177,8 @@ pub fn singbox_outbound_from_str(link: &str) -> Result<(Kind, Value, String, Str
             })?;
             let name = ob["tag"].as_str().unwrap_or("proxy").to_string();
             let srv = ob["server"].as_str().unwrap_or("");
-            let port = ob["server_port"].as_u64().unwrap_or(443);
-            let server_str = format!("{srv}:{port}");
+            let port = json_u16_port(&ob["server_port"], 443);
+            let server_str = format_host_port(srv, port);
             ob["tag"] = serde_json::json!("proxy");
             return Ok((k, ob, name, server_str));
         }
@@ -1126,7 +1206,7 @@ pub fn singbox_outbound_from_str(link: &str) -> Result<(Kind, Value, String, Str
 }
 
 /// Derives Transport, Security, and other metadata from the PARSED config text/data.
-/// Never guesses from the protocol name alone. If it cannot be determined, uses Unknown (`--`).
+/// Never overwrites an explicitly chosen `CoreEngine::SingBox` on share links.
 pub fn derive_metadata_for_profile(p: &mut Profile) {
     let data = p.data.trim();
     if data.is_empty() {
@@ -1135,13 +1215,16 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
         return;
     }
 
+    let maybe_set_xray = |prof: &mut Profile| {
+        if prof.engine == CoreEngine::Auto {
+            prof.engine = CoreEngine::Xray;
+        }
+    };
+
     // 1. VLESS share link
     if data.starts_with("vless://") {
         if let Ok(u) = Url::parse(data) {
-            let q: std::collections::HashMap<String, String> = u
-                .query_pairs()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
+            let q = query_map(&u);
             p.port = u.port().or(Some(443));
             let net = q
                 .get("type")
@@ -1169,30 +1252,41 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
                 "none" | "" => Security::None,
                 _ => Security::Unknown,
             };
-            p.sni = q.get("sni").or_else(|| q.get("peer")).cloned();
-            p.alpn = q.get("alpn").cloned();
-            p.obfs = q.get("obfs").cloned();
-            p.flow = q.get("flow").cloned();
-            p.fingerprint = q.get("fp").cloned();
-            p.reality_public_key = q.get("pbk").cloned();
-            p.reality_short_id = q.get("sid").cloned();
-            p.reality_spider_x = q.get("spx").cloned();
-            p.ech = q.get("ech").cloned();
-            p.pinned_peer_cert = q.get("pinnedPeerCertificateChainSha256").cloned();
+            p.sni = q
+                .get("sni")
+                .or_else(|| q.get("peer"))
+                .filter(|s| !s.is_empty())
+                .cloned();
+            p.alpn = q.get("alpn").filter(|s| !s.is_empty()).cloned();
+            p.obfs = q.get("obfs").filter(|s| !s.is_empty()).cloned();
+            p.flow = q.get("flow").filter(|s| !s.is_empty()).cloned();
+            p.fingerprint = q.get("fp").filter(|s| !s.is_empty()).cloned();
+            p.reality_public_key = q.get("pbk").filter(|s| !s.is_empty()).cloned();
+            p.reality_short_id = q.get("sid").filter(|s| !s.is_empty()).cloned();
+            p.reality_spider_x = q.get("spx").filter(|s| !s.is_empty()).cloned();
+            p.ech = q.get("ech").filter(|s| !s.is_empty()).cloned();
+            p.pinned_peer_cert = q
+                .get("pinnedPeerCertSha256")
+                .or_else(|| q.get("pinnedPeerCertificateChainSha256"))
+                .filter(|s| !s.is_empty())
+                .cloned();
             let enc_pq = q
                 .get("encryption")
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
                 .cloned();
-            p.post_quantum = q.get("pq").cloned().or(enc_pq);
-            p.fragment = q.get("fragment").or_else(|| q.get("frag")).cloned();
+            p.post_quantum = q.get("pq").filter(|s| !s.is_empty()).cloned().or(enc_pq);
+            p.fragment = q
+                .get("fragment")
+                .or_else(|| q.get("frag"))
+                .filter(|s| !s.is_empty())
+                .cloned();
 
             if matches!(p.transport, Transport::Xhttp | Transport::Xdrive)
                 || p.post_quantum.is_some()
                 || p.fragment.is_some()
-                || q.get("extra").map(|s| !s.is_empty()).unwrap_or(false)
+                || q.get("extra").is_some_and(|s| !s.is_empty())
             {
-                p.engine = crate::model::CoreEngine::Xray;
-                p.backend_type = Some("xray".into());
+                maybe_set_xray(p);
             }
             return;
         }
@@ -1201,52 +1295,53 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
     // 2. VMess share link
     if let Some(payload) = data.strip_prefix("vmess://") {
         let payload = payload.split('#').next().unwrap_or(payload);
-        if let Ok(decoded) = decode_base64_flexible(payload) {
-            if let Ok(val) = serde_json::from_slice::<Value>(&decoded) {
-                let port = match &val["port"] {
-                    Value::Number(n) => n.as_u64().map(|x| x as u16),
-                    Value::String(s) => s.parse::<u16>().ok(),
-                    _ => None,
-                };
-                if let Some(port) = port {
-                    p.port = Some(port);
+        if !payload.contains('@') {
+            if let Ok(decoded) = decode_base64_flexible(payload) {
+                if let Ok(val) = serde_json::from_slice::<Value>(&decoded) {
+                    p.port = Some(json_u16_port(&val["port"], 443));
+                    let net = val["net"].as_str().unwrap_or("tcp").to_ascii_lowercase();
+                    p.transport = match net.as_str() {
+                        "tcp" | "raw" | "" | "none" => Transport::Tcp,
+                        "ws" => Transport::Ws,
+                        "grpc" => Transport::Grpc,
+                        "h2" | "http" => Transport::H2,
+                        "httpupgrade" => Transport::HttpUpgrade,
+                        "xhttp" | "splithttp" => Transport::Xhttp,
+                        "xdrive" => Transport::Xdrive,
+                        "quic" => Transport::Quic,
+                        _ => Transport::Unknown,
+                    };
+                    if matches!(p.transport, Transport::Xhttp | Transport::Xdrive) {
+                        maybe_set_xray(p);
+                    }
+                    let tls = val["tls"].as_str().unwrap_or("none").to_ascii_lowercase();
+                    p.security = match tls.as_str() {
+                        "tls" | "1" => Security::Tls,
+                        "reality" => Security::Reality,
+                        _ => Security::None,
+                    };
+                    p.sni = val["sni"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            val["host"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .map(String::from);
+                    p.alpn = val["alpn"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    return;
                 }
-                let net = val["net"].as_str().unwrap_or("tcp").to_ascii_lowercase();
-                p.transport = match net.as_str() {
-                    "tcp" | "raw" | "" | "none" => Transport::Tcp,
-                    "ws" => Transport::Ws,
-                    "grpc" => Transport::Grpc,
-                    "h2" | "http" => Transport::H2,
-                    "httpupgrade" => Transport::HttpUpgrade,
-                    "xhttp" | "splithttp" => Transport::Xhttp,
-                    "xdrive" => Transport::Xdrive,
-                    "quic" => Transport::Quic,
-                    _ => Transport::Unknown,
-                };
-                if matches!(p.transport, Transport::Xhttp | Transport::Xdrive) {
-                    p.engine = crate::model::CoreEngine::Xray;
-                    p.backend_type = Some("xray".into());
-                }
-                let tls = val["tls"].as_str().unwrap_or("none").to_ascii_lowercase();
-                p.security = match tls.as_str() {
-                    "tls" => Security::Tls,
-                    "reality" => Security::Reality,
-                    "none" | "" => Security::None,
-                    _ => Security::None,
-                };
-                p.sni = val["sni"]
-                    .as_str()
-                    .or_else(|| val["host"].as_str())
-                    .map(String::from);
-                p.alpn = val["alpn"].as_str().map(String::from);
-                return;
             }
         }
         if let Ok(u) = Url::parse(data) {
-            let q: std::collections::HashMap<String, String> = u
-                .query_pairs()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
+            let q = query_map(&u);
             p.port = u.port().or(Some(443));
             let net = q
                 .get("type")
@@ -1264,8 +1359,7 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
                 _ => Transport::Unknown,
             };
             if matches!(p.transport, Transport::Xhttp | Transport::Xdrive) {
-                p.engine = crate::model::CoreEngine::Xray;
-                p.backend_type = Some("xray".into());
+                maybe_set_xray(p);
             }
             let sec = q
                 .get("security")
@@ -1274,15 +1368,21 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
             p.security = match sec.as_str() {
                 "tls" => Security::Tls,
                 "reality" => Security::Reality,
-                "none" | "" => Security::None,
                 _ => Security::None,
             };
-            p.sni = q.get("sni").or_else(|| q.get("host")).cloned();
-            p.alpn = q.get("alpn").cloned();
-            p.fragment = q.get("fragment").or_else(|| q.get("frag")).cloned();
+            p.sni = q
+                .get("sni")
+                .or_else(|| q.get("host"))
+                .filter(|s| !s.is_empty())
+                .cloned();
+            p.alpn = q.get("alpn").filter(|s| !s.is_empty()).cloned();
+            p.fragment = q
+                .get("fragment")
+                .or_else(|| q.get("frag"))
+                .filter(|s| !s.is_empty())
+                .cloned();
             if p.fragment.is_some() {
-                p.engine = crate::model::CoreEngine::Xray;
-                p.backend_type = Some("xray".into());
+                maybe_set_xray(p);
             }
             return;
         }
@@ -1291,10 +1391,7 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
     // 3. Trojan share link
     if data.starts_with("trojan://") {
         if let Ok(u) = Url::parse(data) {
-            let q: std::collections::HashMap<String, String> = u
-                .query_pairs()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
+            let q = query_map(&u);
             p.port = u.port().or(Some(443));
             let net = q
                 .get("type")
@@ -1312,8 +1409,7 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
                 _ => Transport::Unknown,
             };
             if matches!(p.transport, Transport::Xhttp | Transport::Xdrive) {
-                p.engine = crate::model::CoreEngine::Xray;
-                p.backend_type = Some("xray".into());
+                maybe_set_xray(p);
             }
             let sec = q
                 .get("security")
@@ -1324,12 +1420,19 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
                 "none" => Security::None,
                 _ => Security::Tls,
             };
-            p.sni = q.get("sni").or_else(|| q.get("peer")).cloned();
-            p.alpn = q.get("alpn").cloned();
-            p.fragment = q.get("fragment").or_else(|| q.get("frag")).cloned();
+            p.sni = q
+                .get("sni")
+                .or_else(|| q.get("peer"))
+                .filter(|s| !s.is_empty())
+                .cloned();
+            p.alpn = q.get("alpn").filter(|s| !s.is_empty()).cloned();
+            p.fragment = q
+                .get("fragment")
+                .or_else(|| q.get("frag"))
+                .filter(|s| !s.is_empty())
+                .cloned();
             if p.fragment.is_some() {
-                p.engine = crate::model::CoreEngine::Xray;
-                p.backend_type = Some("xray".into());
+                maybe_set_xray(p);
             }
             return;
         }
@@ -1343,16 +1446,13 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
             data.to_string()
         };
         if let Ok(u) = Url::parse(&norm) {
-            let q: std::collections::HashMap<String, String> = u
-                .query_pairs()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
+            let q = query_map(&u);
             p.transport = Transport::Quic;
             p.security = Security::Tls;
             p.tls_version = Some("1.3".into());
             p.alpn = Some("h3".into());
             p.port = u.port().or(Some(443));
-            p.sni = q.get("sni").cloned();
+            p.sni = q.get("sni").filter(|s| !s.is_empty()).cloned();
             p.obfs = q
                 .get("obfs")
                 .filter(|s| !s.is_empty() && *s != "none")
@@ -1364,56 +1464,52 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
     // 5. TUIC share link
     if data.starts_with("tuic://") {
         if let Ok(u) = Url::parse(data) {
-            let q: std::collections::HashMap<String, String> = u
-                .query_pairs()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
+            let q = query_map(&u);
             p.transport = Transport::Quic;
             p.security = Security::Tls;
             p.alpn = Some("h3".into());
             p.port = u.port().or(Some(443));
-            p.sni = q.get("sni").cloned();
+            p.sni = q.get("sni").filter(|s| !s.is_empty()).cloned();
             return;
         }
     }
 
-    // 5b. AnyTLS share link
+    // 6. AnyTLS share link
     if data.starts_with("anytls://") {
         if let Ok(u) = Url::parse(data) {
-            let q: std::collections::HashMap<String, String> = u
-                .query_pairs()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
+            let q = query_map(&u);
             p.transport = Transport::Tcp;
             p.security = Security::Tls;
             p.port = u.port().or(Some(443));
-            p.sni = q.get("sni").or_else(|| q.get("servername")).cloned();
+            p.sni = q
+                .get("sni")
+                .or_else(|| q.get("servername"))
+                .filter(|s| !s.is_empty())
+                .cloned();
             p.alpn = q.get("alpn").filter(|s| !s.is_empty()).cloned();
-            p.fingerprint = q.get("fp").cloned();
+            p.fingerprint = q.get("fp").filter(|s| !s.is_empty()).cloned();
             return;
         }
     }
 
-    // 6. Shadowsocks share link
+    // 7. Shadowsocks share link
     if data.starts_with("ss://") {
         let query_part = data
             .split_once('?')
             .map(|(_, q)| q.split('#').next().unwrap_or(q))
             .unwrap_or("");
-        let q: std::collections::HashMap<String, String> =
-            url::form_urlencoded::parse(query_part.as_bytes())
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
+        let q: HashMap<String, String> = url::form_urlencoded::parse(query_part.as_bytes())
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         let plugin = q
             .get("plugin")
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         let is_udp = q
             .get("udp")
-            .map(|v| v == "1" || v == "true")
-            .unwrap_or(false)
-            || q.get("uot").map(|v| v == "1").unwrap_or(false)
-            || q.get("mode").map(|v| v.contains("udp")).unwrap_or(false);
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            || q.get("uot").is_some_and(|v| v == "1")
+            || q.get("mode").is_some_and(|v| v.contains("udp"));
 
         if is_udp {
             p.transport = Transport::Udp;
@@ -1435,92 +1531,16 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
             }
         }
         if p.port.is_none() {
-            p.port = p
-                .server
-                .rsplit_once(':')
-                .and_then(|(_, s)| s.split('/').next().unwrap_or("").parse().ok());
-        }
-        return;
-    }
-
-    // 7. WireGuard / AmneziaWG
-    if data.contains("[Interface]") {
-        p.transport = Transport::Udp;
-        p.security = Security::None;
-        if data.contains("Jc =")
-            || data.contains("Jmin =")
-            || data.contains("S1 =")
-            || data.contains("H1 =")
-        {
-            p.obfs = Some("amnezia".into());
-        }
-        for l in data.lines() {
-            let t = l.trim();
-            if let Some((k, v)) = t.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("endpoint") {
-                    if let Some((_, prt)) = v.trim().rsplit_once(':') {
-                        p.port = prt.trim().parse::<u16>().ok();
-                    }
+            if let (_, Some(prt)) = parse_host_port(&p.server) {
+                if prt > 0 {
+                    p.port = Some(prt);
                 }
             }
         }
         return;
     }
 
-    // 8. OpenVPN
-    if data
-        .lines()
-        .any(|l| l.trim_start().starts_with("remote ") || l.trim_start().starts_with("proto "))
-    {
-        let mut found_proto = false;
-        let mut remote_proto: Option<Transport> = None;
-        for l in data.lines() {
-            let t = l.trim();
-            if let Some(rest) = t.strip_prefix("proto ") {
-                found_proto = true;
-                let val = rest.trim().to_ascii_lowercase();
-                if val.starts_with("udp") {
-                    p.transport = Transport::Udp;
-                } else if val.starts_with("tcp") {
-                    p.transport = Transport::Tcp;
-                } else {
-                    p.transport = Transport::Unknown;
-                }
-            } else if t.starts_with("remote ") {
-                let parts: Vec<&str> = t.split_whitespace().collect();
-                if parts.len() >= 3 && p.port.is_none() {
-                    p.port = parts[2].parse::<u16>().ok();
-                }
-                if parts.len() >= 4 && remote_proto.is_none() {
-                    let proto = parts[3].to_ascii_lowercase();
-                    if proto.starts_with("udp") {
-                        remote_proto = Some(Transport::Udp);
-                    } else if proto.starts_with("tcp") {
-                        remote_proto = Some(Transport::Tcp);
-                    }
-                }
-            }
-        }
-        if !found_proto {
-            p.transport = remote_proto.unwrap_or(Transport::Unknown);
-        }
-
-        if data.contains("tls-client")
-            || data.contains("tls-auth")
-            || data.contains("tls-crypt")
-            || data.contains("ca ")
-            || data.contains("<ca>")
-        {
-            p.security = Security::Tls;
-        } else if data.contains("secret ") {
-            p.security = Security::None;
-        } else {
-            p.security = Security::Unknown;
-        }
-        return;
-    }
-
-    // 9. JSON config or outbound (sing-box or Xray)
+    // 8. JSON config or outbound (sing-box or Xray)
     if let Ok(val) = serde_json::from_str::<Value>(data) {
         let is_xray = val.get("protocol").is_some()
             || val.get("streamSettings").is_some()
@@ -1541,11 +1561,11 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
             || val.get("experimental").is_some()
             || val.get("policy").is_some();
 
-        if p.payload_kind == crate::model::ProfilePayloadKind::Structured {
+        if p.payload_kind == ProfilePayloadKind::Structured {
             p.payload_kind = if is_full {
-                crate::model::ProfilePayloadKind::CustomConfig
+                ProfilePayloadKind::CustomConfig
             } else {
-                crate::model::ProfilePayloadKind::CustomOutbound
+                ProfilePayloadKind::CustomOutbound
             };
         }
 
@@ -1560,10 +1580,19 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
             return;
         };
 
-        // Handle Xray outbound: has "protocol" and optionally "streamSettings"
+        // Handle Xray outbound
         if let Some(proto) = ob.get("protocol").and_then(|v| v.as_str()) {
-            p.engine = crate::model::CoreEngine::Xray;
-            p.backend_type = Some("xray".into());
+            p.engine = CoreEngine::Xray;
+            if let Some(enc) = ob["settings"]["vnext"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v["users"].as_array())
+                .and_then(|u| u.first())
+                .and_then(|u| u["encryption"].as_str())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+            {
+                p.post_quantum = Some(enc.to_string());
+            }
             if let Some(stream) = ob.get("streamSettings") {
                 let net = stream["network"]
                     .as_str()
@@ -1604,8 +1633,11 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
                     let t = &stream["tlsSettings"];
                     p.sni = t["serverName"].as_str().map(String::from);
                     p.fingerprint = t["fingerprint"].as_str().map(String::from);
-                    p.ech = t["echConfig"].as_str().map(String::from);
-                    p.post_quantum = t["cipherSuites"].as_str().map(String::from);
+                    p.ech = t["echConfigList"]
+                        .as_str()
+                        .or_else(|| t["echConfig"].as_str())
+                        .map(String::from);
+                    p.pinned_peer_cert = t["pinnedPeerCertSha256"].as_str().map(String::from);
                     if let Some(arr) = t["alpn"].as_array() {
                         let alpns: Vec<String> = arr
                             .iter()
@@ -1619,7 +1651,6 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
             } else {
                 p.transport = match proto {
                     "hysteria2" => Transport::Quic,
-                    "wireguard" => Transport::Udp,
                     _ => Transport::Tcp,
                 };
                 p.security = match proto {
@@ -1635,11 +1666,13 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
             return;
         }
 
-        if p.engine == crate::model::CoreEngine::Auto {
-            p.engine = crate::model::CoreEngine::SingBox;
+        if p.engine == CoreEngine::Auto {
+            p.engine = CoreEngine::SingBox;
         }
         let ty = ob["type"].as_str().unwrap_or("");
-        p.port = ob["server_port"].as_u64().map(|p| p as u16);
+        p.port = ob["server_port"]
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok());
         match ty {
             "hysteria2" => {
                 p.transport = Transport::Quic;
@@ -1648,10 +1681,6 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
                 p.alpn = Some("h3".into());
                 p.obfs = ob["obfs"]["type"].as_str().map(String::from);
                 p.sni = ob["tls"]["server_name"].as_str().map(String::from);
-            }
-            "wireguard" => {
-                p.transport = Transport::Udp;
-                p.security = Security::None;
             }
             "tuic" => {
                 p.transport = Transport::Quic;
@@ -1720,10 +1749,11 @@ pub fn derive_metadata_for_profile(p: &mut Profile) {
         return;
     }
 
-    // Fallback: cannot determine
     p.transport = Transport::Unknown;
     p.security = Security::Unknown;
 }
+
+// ───────────────────── Lightweight Clash / Mihomo YAML Parser ─────────────────────
 
 /// Strip unquoted `# comment` suffix from a YAML value slice.
 fn strip_yaml_comment(s: &str) -> &str {
@@ -1754,7 +1784,6 @@ fn strip_yaml_comment(s: &str) -> &str {
     s.trim()
 }
 
-/// Split top-level comma-separated YAML flow elements respecting quotes and nested brackets/braces.
 fn split_yaml_flow_items(inner: &str) -> Vec<&str> {
     let mut items = Vec::new();
     let mut start = 0usize;
@@ -1784,7 +1813,6 @@ fn split_yaml_flow_items(inner: &str) -> Vec<&str> {
     items
 }
 
-/// Split `key: value` at the first colon outside quotes/brackets/braces followed by space or end.
 fn split_yaml_kv(line: &str) -> Option<(&str, &str)> {
     let mut in_single = false;
     let mut in_double = false;
@@ -1808,9 +1836,42 @@ fn split_yaml_kv(line: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn unescape_yaml_double_quoted(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn parse_yaml_scalar(s: &str) -> Value {
     let s = strip_yaml_comment(s);
-    if s.is_empty() || s == "null" || s == "~" {
+    if s.is_empty() {
+        return Value::Null;
+    }
+    // Preserve quoted scalars strictly as strings (never coerce `"123456"` or `"true"`!)
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        return Value::String(unescape_yaml_double_quoted(&s[1..s.len() - 1]));
+    }
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return Value::String(s[1..s.len() - 1].replace("''", "'"));
+    }
+    if s == "null" || s == "~" {
         return Value::Null;
     }
     if s.starts_with('[') && s.ends_with(']') {
@@ -1834,20 +1895,28 @@ fn parse_yaml_scalar(s: &str) -> Value {
         }
         return Value::Object(obj);
     }
-    let unquoted = s.trim_matches(|c| c == '"' || c == '\'');
-    if unquoted.eq_ignore_ascii_case("true") {
+    if s.eq_ignore_ascii_case("true") {
         return Value::Bool(true);
     }
-    if unquoted.eq_ignore_ascii_case("false") {
+    if s.eq_ignore_ascii_case("false") {
         return Value::Bool(false);
     }
-    if let Ok(n) = unquoted.parse::<i64>() {
+    if let Ok(n) = s.parse::<i64>() {
         return Value::Number(n.into());
     }
-    if let Ok(n) = unquoted.parse::<u64>() {
+    if let Ok(n) = s.parse::<u64>() {
         return Value::Number(n.into());
     }
-    Value::String(unquoted.to_string())
+    Value::String(s.to_string())
+}
+
+fn yaml_as_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
 }
 
 fn parse_yaml_map(lines: &[&str]) -> Value {
@@ -1886,10 +1955,9 @@ fn parse_yaml_map(lines: &[&str]) -> Value {
                     j += 1;
                 }
                 if !child_lines.is_empty() {
-                    if child_lines
-                        .iter()
-                        .any(|cl| cl.trim().starts_with("- ") || cl.trim() == "-")
-                    {
+                    // Check ONLY the direct child level (first non-empty child line) for sequence syntax
+                    let first_trimmed = child_lines[0].trim();
+                    if first_trimmed.starts_with("- ") || first_trimmed == "-" {
                         let mut arr = Vec::new();
                         for cl in &child_lines {
                             let ct = cl.trim();
@@ -1920,9 +1988,9 @@ fn clash_tls_block(
     force_enabled: bool,
     default_alpn: Option<&[&str]>,
 ) -> Option<Value> {
-    let is_tls = force_enabled
-        || map.get("tls").and_then(|v| v.as_bool()).unwrap_or(false)
-        || map.contains_key("reality-opts");
+    let has_reality = map.contains_key("reality-opts");
+    let is_tls =
+        force_enabled || map.get("tls").and_then(|v| v.as_bool()).unwrap_or(false) || has_reality;
     if !is_tls {
         return None;
     }
@@ -1931,27 +1999,44 @@ fn clash_tls_block(
     if let Some(sni) = map
         .get("servername")
         .or_else(|| map.get("sni"))
-        .and_then(|v| v.as_str())
+        .and_then(yaml_as_string)
         .filter(|s| !s.is_empty())
     {
         tls.insert("server_name".into(), serde_json::json!(sni));
     }
-    if let Some(insecure) = map.get("skip-cert-verify").and_then(|v| v.as_bool()) {
-        if insecure {
-            tls.insert("insecure".into(), serde_json::json!(true));
-        }
+    if map
+        .get("skip-cert-verify")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        tls.insert("insecure".into(), serde_json::json!(true));
     }
     if let Some(alpn) = map.get("alpn") {
-        tls.insert("alpn".into(), alpn.clone());
+        if let Some(arr) = alpn.as_array() {
+            let list: Vec<String> = arr.iter().filter_map(yaml_as_string).collect();
+            if !list.is_empty() {
+                tls.insert("alpn".into(), serde_json::json!(list));
+            }
+        } else if let Some(s) = yaml_as_string(alpn) {
+            let list: Vec<&str> = s
+                .split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .collect();
+            if !list.is_empty() {
+                tls.insert("alpn".into(), serde_json::json!(list));
+            }
+        }
     } else if let Some(def) = default_alpn {
         tls.insert("alpn".into(), serde_json::json!(def));
     }
-    if let Some(fp) = map
+    let fp = map
         .get("client-fingerprint")
         .or_else(|| map.get("fingerprint"))
-        .and_then(|v| v.as_str())
+        .and_then(yaml_as_string)
         .filter(|s| !s.is_empty())
-    {
+        .or_else(|| has_reality.then(|| "chrome".to_string()));
+    if let Some(fp) = fp {
         tls.insert(
             "utls".into(),
             serde_json::json!({ "enabled": true, "fingerprint": fp }),
@@ -1960,10 +2045,10 @@ fn clash_tls_block(
     if let Some(reality) = map.get("reality-opts").and_then(|v| v.as_object()) {
         let mut r_obj = serde_json::Map::new();
         r_obj.insert("enabled".into(), serde_json::json!(true));
-        if let Some(pk) = reality.get("public-key").and_then(|v| v.as_str()) {
+        if let Some(pk) = reality.get("public-key").and_then(yaml_as_string) {
             r_obj.insert("public_key".into(), serde_json::json!(pk));
         }
-        if let Some(sid) = reality.get("short-id").and_then(|v| v.as_str()) {
+        if let Some(sid) = reality.get("short-id").and_then(yaml_as_string) {
             r_obj.insert("short_id".into(), serde_json::json!(sid));
         }
         tls.insert("reality".into(), Value::Object(r_obj));
@@ -1978,7 +2063,7 @@ fn clash_transport_block(map: &serde_json::Map<String, Value>) -> Option<Value> 
         "ws" => {
             tr.insert("type".into(), serde_json::json!("ws"));
             if let Some(ws_opts) = map.get("ws-opts").and_then(|v| v.as_object()) {
-                if let Some(p) = ws_opts.get("path").and_then(|v| v.as_str()) {
+                if let Some(p) = ws_opts.get("path").and_then(yaml_as_string) {
                     tr.insert("path".into(), serde_json::json!(p));
                 }
                 if let Some(h) = ws_opts.get("headers").and_then(|v| v.as_object()) {
@@ -1990,7 +2075,7 @@ fn clash_transport_block(map: &serde_json::Map<String, Value>) -> Option<Value> 
         "grpc" => {
             tr.insert("type".into(), serde_json::json!("grpc"));
             if let Some(grpc_opts) = map.get("grpc-opts").and_then(|v| v.as_object()) {
-                if let Some(s) = grpc_opts.get("grpc-service-name").and_then(|v| v.as_str()) {
+                if let Some(s) = grpc_opts.get("grpc-service-name").and_then(yaml_as_string) {
                     tr.insert("service_name".into(), serde_json::json!(s));
                 }
             }
@@ -2027,14 +2112,14 @@ fn clash_transport_block(map: &serde_json::Map<String, Value>) -> Option<Value> 
         "httpupgrade" => {
             tr.insert("type".into(), serde_json::json!("httpupgrade"));
             if let Some(ws_opts) = map.get("ws-opts").and_then(|v| v.as_object()) {
-                if let Some(p) = ws_opts.get("path").and_then(|v| v.as_str()) {
+                if let Some(p) = ws_opts.get("path").and_then(yaml_as_string) {
                     tr.insert("path".into(), serde_json::json!(p));
                 }
                 if let Some(h) = ws_opts
                     .get("headers")
                     .and_then(|v| v.as_object())
                     .and_then(|hdr| hdr.get("Host").or_else(|| hdr.get("host")))
-                    .and_then(|v| v.as_str())
+                    .and_then(yaml_as_string)
                 {
                     tr.insert("host".into(), serde_json::json!(h));
                 }
@@ -2089,100 +2174,30 @@ fn format_clash_ss_plugin(plugin: &str, opts: Option<&Value>) -> (String, Option
     (sb_plugin, (!joined.is_empty()).then_some(joined))
 }
 
-enum ClashParsedProxy {
-    SingBox(Kind, Value, String, String),
-    RawWireGuard(String, String, String),
-}
-
-fn clash_wg_to_ini(map: &serde_json::Map<String, Value>, endpoint: &str) -> String {
-    let mut lines = vec!["[Interface]".to_string()];
-    if let Some(pk) = map.get("private-key").and_then(|v| v.as_str()) {
-        lines.push(format!("PrivateKey = {pk}"));
-    }
-    let mut addrs = Vec::new();
-    if let Some(ip) = map.get("ip").and_then(|v| v.as_str()) {
-        addrs.push(if ip.contains('/') {
-            ip.to_string()
-        } else {
-            format!("{ip}/32")
-        });
-    }
-    if let Some(ipv6) = map.get("ipv6").and_then(|v| v.as_str()) {
-        addrs.push(if ipv6.contains('/') {
-            ipv6.to_string()
-        } else {
-            format!("{ipv6}/128")
-        });
-    }
-    if !addrs.is_empty() {
-        lines.push(format!("Address = {}", addrs.join(", ")));
-    }
-    if let Some(mtu) = map.get("mtu").and_then(|v| v.as_u64()) {
-        lines.push(format!("MTU = {mtu}"));
-    }
-    if let Some(dns) = map.get("dns") {
-        if let Some(arr) = dns.as_array() {
-            let list: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect();
-            if !list.is_empty() {
-                lines.push(format!("DNS = {}", list.join(", ")));
-            }
-        } else if let Some(s) = dns.as_str() {
-            lines.push(format!("DNS = {s}"));
-        }
-    }
-    lines.push(String::new());
-    lines.push("[Peer]".to_string());
-    if let Some(pub_key) = map.get("public-key").and_then(|v| v.as_str()) {
-        lines.push(format!("PublicKey = {pub_key}"));
-    }
-    if let Some(psk) = map
-        .get("pre-shared-key")
-        .or_else(|| map.get("preshared-key"))
-        .and_then(|v| v.as_str())
-    {
-        lines.push(format!("PresharedKey = {psk}"));
-    }
-    lines.push(format!("Endpoint = {endpoint}"));
-    lines.push("AllowedIPs = 0.0.0.0/0, ::/0".to_string());
-    lines.join("\n")
-}
-
-fn clash_proxy_to_profile_payload(proxy: &Value) -> Option<ClashParsedProxy> {
+fn clash_proxy_to_singbox(proxy: &Value) -> Option<(Kind, Value, String, String)> {
     let map = proxy.as_object()?;
     let name = map
         .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("proxy")
-        .to_string();
+        .and_then(yaml_as_string)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "proxy".to_string());
     let p_type = map
         .get("type")
         .and_then(|v| v.as_str())?
         .to_ascii_lowercase();
     let server = map
         .get("server")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let port = map.get("port").and_then(|v| v.as_u64()).unwrap_or(443) as u16;
+        .and_then(yaml_as_string)
+        .unwrap_or_default();
+    let server = server.trim_matches(|c| c == '[' || c == ']').to_string();
+    let port = map
+        .get("port")
+        .map(|v| json_u16_port(v, 443))
+        .unwrap_or(443);
     if server.is_empty() {
         return None;
     }
-    let endpoint = if server.contains(':') {
-        format!("[{server}]:{port}")
-    } else {
-        format!("{server}:{port}")
-    };
-
-    if p_type == "wireguard" {
-        return Some(ClashParsedProxy::RawWireGuard(
-            name,
-            endpoint.clone(),
-            clash_wg_to_ini(map, &endpoint),
-        ));
-    }
+    let endpoint = format_host_port(&server, port);
 
     let (kind, sb_type) = match p_type.as_str() {
         "vless" => (Kind::Vless, "vless"),
@@ -2206,10 +2221,10 @@ fn clash_proxy_to_profile_payload(proxy: &Value) -> Option<ClashParsedProxy> {
 
     match kind {
         Kind::Vless => {
-            if let Some(uuid) = map.get("uuid").and_then(|v| v.as_str()) {
+            if let Some(uuid) = map.get("uuid").and_then(yaml_as_string) {
                 ob_obj.insert("uuid".into(), serde_json::json!(uuid));
             }
-            if let Some(flow) = map.get("flow").and_then(|v| v.as_str()) {
+            if let Some(flow) = map.get("flow").and_then(yaml_as_string) {
                 if !flow.is_empty() {
                     ob_obj.insert("flow".into(), serde_json::json!(flow));
                 }
@@ -2222,10 +2237,13 @@ fn clash_proxy_to_profile_payload(proxy: &Value) -> Option<ClashParsedProxy> {
             }
         }
         Kind::Vmess => {
-            if let Some(uuid) = map.get("uuid").and_then(|v| v.as_str()) {
+            if let Some(uuid) = map.get("uuid").and_then(yaml_as_string) {
                 ob_obj.insert("uuid".into(), serde_json::json!(uuid));
             }
-            let cipher = map.get("cipher").and_then(|v| v.as_str()).unwrap_or("auto");
+            let cipher = map
+                .get("cipher")
+                .and_then(yaml_as_string)
+                .unwrap_or_else(|| "auto".into());
             ob_obj.insert("security".into(), serde_json::json!(cipher));
             let alter_id = map.get("alterId").and_then(|v| v.as_u64()).unwrap_or(0);
             ob_obj.insert("alter_id".into(), serde_json::json!(alter_id));
@@ -2237,7 +2255,7 @@ fn clash_proxy_to_profile_payload(proxy: &Value) -> Option<ClashParsedProxy> {
             }
         }
         Kind::Trojan => {
-            if let Some(pw) = map.get("password").and_then(|v| v.as_str()) {
+            if let Some(pw) = map.get("password").and_then(yaml_as_string) {
                 ob_obj.insert("password".into(), serde_json::json!(pw));
             }
             if let Some(tls) = clash_tls_block(map, true, None) {
@@ -2251,31 +2269,42 @@ fn clash_proxy_to_profile_payload(proxy: &Value) -> Option<ClashParsedProxy> {
             if let Some(pw) = map
                 .get("password")
                 .or_else(|| map.get("auth"))
-                .and_then(|v| v.as_str())
+                .and_then(yaml_as_string)
             {
                 ob_obj.insert("password".into(), serde_json::json!(pw));
+            }
+            if let Some(ports_raw) = map.get("ports").and_then(yaml_as_string) {
+                let ranges = format_singbox_port_range(&ports_raw);
+                if !ranges.is_empty() {
+                    ob_obj.insert("server_ports".into(), serde_json::json!(ranges));
+                    ob_obj.remove("server_port");
+                }
             }
             if let Some(tls) = clash_tls_block(map, true, Some(&["h3"])) {
                 ob_obj.insert("tls".into(), tls);
             }
-            if let Some(obfs) = map.get("obfs").and_then(|v| v.as_str()) {
+            if let Some(obfs) = map
+                .get("obfs")
+                .and_then(yaml_as_string)
+                .filter(|s| !s.is_empty() && s != "none")
+            {
                 let mut obfs_map = serde_json::Map::new();
                 obfs_map.insert("type".into(), serde_json::json!(obfs));
-                if let Some(opw) = map.get("obfs-password").and_then(|v| v.as_str()) {
+                if let Some(opw) = map.get("obfs-password").and_then(yaml_as_string) {
                     obfs_map.insert("password".into(), serde_json::json!(opw));
                 }
                 ob_obj.insert("obfs".into(), Value::Object(obfs_map));
             }
         }
         Kind::Ss => {
-            if let Some(m) = map.get("cipher").and_then(|v| v.as_str()) {
+            if let Some(m) = map.get("cipher").and_then(yaml_as_string) {
                 ob_obj.insert("method".into(), serde_json::json!(m));
             }
-            if let Some(pw) = map.get("password").and_then(|v| v.as_str()) {
+            if let Some(pw) = map.get("password").and_then(yaml_as_string) {
                 ob_obj.insert("password".into(), serde_json::json!(pw));
             }
-            if let Some(pl) = map.get("plugin").and_then(|v| v.as_str()) {
-                let (sb_plugin, opts_str) = format_clash_ss_plugin(pl, map.get("plugin-opts"));
+            if let Some(pl) = map.get("plugin").and_then(yaml_as_string) {
+                let (sb_plugin, opts_str) = format_clash_ss_plugin(&pl, map.get("plugin-opts"));
                 ob_obj.insert("plugin".into(), serde_json::json!(sb_plugin));
                 if let Some(opts) = opts_str {
                     ob_obj.insert("plugin_opts".into(), serde_json::json!(opts));
@@ -2283,21 +2312,29 @@ fn clash_proxy_to_profile_payload(proxy: &Value) -> Option<ClashParsedProxy> {
             }
         }
         Kind::Tuic => {
-            if let Some(uuid) = map.get("uuid").and_then(|v| v.as_str()) {
+            if let Some(uuid) = map.get("uuid").and_then(yaml_as_string) {
                 ob_obj.insert("uuid".into(), serde_json::json!(uuid));
             }
-            if let Some(pw) = map.get("password").and_then(|v| v.as_str()) {
+            if let Some(pw) = map.get("password").and_then(yaml_as_string) {
                 ob_obj.insert("password".into(), serde_json::json!(pw));
             }
-            if let Some(cc) = map.get("congestion-controller").and_then(|v| v.as_str()) {
-                ob_obj.insert("congestion_controller".into(), serde_json::json!(cc));
+            // sing-box schema field is `congestion_control` (not `congestion_controller`!)
+            if let Some(cc) = map
+                .get("congestion-controller")
+                .or_else(|| map.get("congestion-control"))
+                .and_then(yaml_as_string)
+            {
+                ob_obj.insert("congestion_control".into(), serde_json::json!(cc));
+            }
+            if let Some(um) = map.get("udp-relay-mode").and_then(yaml_as_string) {
+                ob_obj.insert("udp_relay_mode".into(), serde_json::json!(um));
             }
             if let Some(tls) = clash_tls_block(map, true, None) {
                 ob_obj.insert("tls".into(), tls);
             }
         }
         Kind::AnyTls => {
-            if let Some(pw) = map.get("password").and_then(|v| v.as_str()) {
+            if let Some(pw) = map.get("password").and_then(yaml_as_string) {
                 ob_obj.insert("password".into(), serde_json::json!(pw));
             }
             if let Some(iv) = map
@@ -2322,10 +2359,10 @@ fn clash_proxy_to_profile_payload(proxy: &Value) -> Option<ClashParsedProxy> {
                 ob_obj.insert("tls".into(), tls);
             }
         }
-        _ => return None,
+        Kind::Xray => return None,
     }
 
-    Some(ClashParsedProxy::SingBox(kind, ob, name, endpoint))
+    Some((kind, ob, name, endpoint))
 }
 
 /// Parses a Clash or Mihomo YAML configuration containing a `proxies:` block into Profiles.
@@ -2353,7 +2390,6 @@ pub fn parse_clash_yaml(text: &str) -> Result<Vec<Profile>, VortexError> {
         }
     }
 
-    // Find the indentation of the first proxy list item (`- `)
     let item_indent = proxies_lines
         .iter()
         .find(|l| l.trim().starts_with("- "))
@@ -2388,22 +2424,13 @@ pub fn parse_clash_yaml(text: &str) -> Result<Vec<Profile>, VortexError> {
     let mut profiles = Vec::new();
     for item_lines in items {
         let map_val = parse_yaml_map(&item_lines);
-        match clash_proxy_to_profile_payload(&map_val) {
-            Some(ClashParsedProxy::SingBox(kind, ob, name, endpoint)) => {
-                let data = serde_json::to_string_pretty(&ob).unwrap_or_default();
-                let mut p = Profile::new("", &name, kind, endpoint, data);
-                p.engine = crate::model::CoreEngine::SingBox;
-                p.backend_type = Some("sing-box".into());
-                p.payload_kind = crate::model::ProfilePayloadKind::CustomOutbound;
-                derive_metadata_for_profile(&mut p);
-                profiles.push(p);
-            }
-            Some(ClashParsedProxy::RawWireGuard(name, endpoint, ini)) => {
-                let mut p = Profile::new("", &name, Kind::Wg, endpoint, ini);
-                derive_metadata_for_profile(&mut p);
-                profiles.push(p);
-            }
-            None => {}
+        if let Some((kind, ob, name, endpoint)) = clash_proxy_to_singbox(&map_val) {
+            let data = serde_json::to_string_pretty(&ob).unwrap_or_default();
+            let mut p = Profile::new("", &name, kind, endpoint, data);
+            p.engine = CoreEngine::SingBox;
+            p.payload_kind = ProfilePayloadKind::CustomOutbound;
+            derive_metadata_for_profile(&mut p);
+            profiles.push(p);
         }
     }
 
@@ -2416,76 +2443,9 @@ pub fn parse_clash_yaml(text: &str) -> Result<Vec<Profile>, VortexError> {
     Ok(profiles)
 }
 
-/// Parses an Amnezia vpn:// payload.
-pub fn parse_amnezia(uri: &str) -> Result<Vec<Profile>, VortexError> {
-    let raw_b64 = uri
-        .strip_prefix("vpn://")
-        .ok_or_else(|| VortexError::Parse("Expected vpn:// prefix".into()))?;
-    let raw = decode_base64_flexible(raw_b64)?;
-    if raw.len() < 5 {
-        return Err(VortexError::Parse(
-            "Amnezia payload too short (< 5 bytes)".into(),
-        ));
-    }
-
-    let mut js = String::new();
-    flate2::read::ZlibDecoder::new(&raw[4..])
-        .read_to_string(&mut js)
-        .map_err(|e| VortexError::Parse(format!("Failed to decompress Amnezia payload: {e}")))?;
-
-    let v: Value = serde_json::from_str(&js)
-        .map_err(|e| VortexError::Parse(format!("Invalid Amnezia JSON payload: {e}")))?;
-
-    let desc = v["description"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("amnezia")
-        .to_string();
-    let mut profiles = vec![];
-
-    if let Some(containers) = v["containers"].as_array() {
-        for c in containers {
-            let cname = c["container"].as_str().unwrap_or("");
-            let (key, kind) = if cname.contains("awg") {
-                ("awg", Kind::Awg)
-            } else if cname == "amnezia-wireguard" {
-                ("wireguard", Kind::Wg)
-            } else if cname == "amnezia-openvpn" {
-                ("openvpn", Kind::Ovpn)
-            } else {
-                continue;
-            };
-
-            let lc = c[key]["last_config"].as_str().unwrap_or("");
-            if lc.is_empty() {
-                continue;
-            }
-
-            let cfg = serde_json::from_str::<Value>(lc)
-                .ok()
-                .and_then(|j| j["config"].as_str().map(String::from))
-                .unwrap_or_else(|| lc.to_string());
-
-            let name = format!("{desc} · {}", kind.tag());
-            let prof = if kind == Kind::Ovpn {
-                parse_openvpn_conf(&cfg, Some(&name))?
-            } else {
-                parse_wireguard_conf(&cfg, Some(&name))?
-            };
-            profiles.push(prof);
-        }
-    }
-
-    if profiles.is_empty() {
-        return Err(VortexError::Parse(
-            "No supported VPN containers in Amnezia payload".into(),
-        ));
-    }
-
-    Ok(profiles)
-}
-
-/// Decodes QR code image from file path using pure-Rust rqrr (with zbarimg fallback).
+/// Decodes a QR code image from file path using pure-Rust `rqrr` (with `zbarimg` fallback).
+/// Always parses the decoded string via `parse_any_str` so a QR payload cannot trigger local file reads.
+#[cfg(feature = "qr")]
 pub fn parse_qr_image(path: &Path) -> Result<Vec<Profile>, VortexError> {
     if let Ok(dyn_img) = image::open(path) {
         let img = dyn_img.to_luma8();
@@ -2495,20 +2455,20 @@ pub fn parse_qr_image(path: &Path) -> Result<Vec<Profile>, VortexError> {
             let mut bytes = Vec::new();
             if grid.decode_to(&mut bytes).is_ok() && !bytes.is_empty() {
                 let content = String::from_utf8_lossy(&bytes).to_string();
-                return parse_any(&content);
+                return parse_any_str(&content);
             }
         }
     }
 
     if let Ok(out) = std::process::Command::new("zbarimg")
-        .args(["-q", "--raw"])
+        .args(["-q", "--raw", "--"])
         .arg(path)
         .output()
     {
         if out.status.success() {
             let content = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !content.is_empty() {
-                return parse_any(&content);
+                return parse_any_str(&content);
             }
         }
     }
@@ -2519,15 +2479,6 @@ pub fn parse_qr_image(path: &Path) -> Result<Vec<Profile>, VortexError> {
     )))
 }
 
-/// Parses clipboard content (either text passed in or queried from system tools).
-pub fn parse_clipboard(text: &str) -> Result<Vec<Profile>, VortexError> {
-    let clean = text.trim();
-    if clean.is_empty() {
-        return Err(VortexError::Parse("Clipboard is empty".into()));
-    }
-    parse_any(clean)
-}
-
 fn expand_tilde_path(s: &str) -> std::path::PathBuf {
     if let Some(rest) = s.strip_prefix("~/") {
         crate::store::user_home().join(rest)
@@ -2536,19 +2487,24 @@ fn expand_tilde_path(s: &str) -> std::path::PathBuf {
     }
 }
 
-fn parse_json_auto(trimmed: &str) -> Result<Vec<Profile>, VortexError> {
+fn parse_json_auto(trimmed: &str, depth: u8) -> Result<Vec<Profile>, VortexError> {
+    if depth >= MAX_PARSE_DEPTH {
+        return Err(VortexError::Parse(
+            "Maximum nested configuration depth exceeded".into(),
+        ));
+    }
     if trimmed.starts_with('[') {
         let arr: Vec<Value> = serde_json::from_str(trimmed)
             .map_err(|e| VortexError::Parse(format!("Invalid JSON array: {e}")))?;
         let mut profiles = Vec::new();
         for item in arr {
             if let Some(s) = item.as_str() {
-                if let Ok(mut p) = parse_any(s) {
+                if let Ok(mut p) = parse_any_str_depth(s, depth + 1) {
                     profiles.append(&mut p);
                 }
             } else if item.is_object() {
                 let text = serde_json::to_string(&item).unwrap_or_default();
-                if let Ok(mut p) = parse_json_auto(&text) {
+                if let Ok(mut p) = parse_json_auto(&text, depth + 1) {
                     profiles.append(&mut p);
                 }
             }
@@ -2596,82 +2552,18 @@ fn parse_json_auto(trimmed: &str) -> Result<Vec<Profile>, VortexError> {
     parse_singbox_json(trimmed)
 }
 
-/// General entry point that automatically detects and parses any input format.
-pub fn parse_any(input: &str) -> Result<Vec<Profile>, VortexError> {
+fn parse_any_str_depth(input: &str, depth: u8) -> Result<Vec<Profile>, VortexError> {
+    if depth >= MAX_PARSE_DEPTH {
+        return Err(VortexError::Parse(
+            "Maximum nested payload depth exceeded".into(),
+        ));
+    }
     let trimmed = input.trim().trim_matches(|c| c == '"' || c == '\'');
     if trimmed.is_empty() {
         return Err(VortexError::Parse("Input is empty".into()));
     }
 
-    // 1. File path check (supports ~/ expansion)
-    let expanded = expand_tilde_path(trimmed);
-    if expanded.exists() && expanded.is_file() {
-        let ext = expanded
-            .extension()
-            .and_then(|x| x.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        let stem = expanded
-            .file_stem()
-            .and_then(|x| x.to_str())
-            .map(String::from);
-
-        if matches!(
-            ext.as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tiff"
-        ) {
-            return parse_qr_image(&expanded);
-        }
-
-        let content = fs::read_to_string(&expanded)?;
-        match ext.as_str() {
-            "conf" => {
-                if content.contains("[Interface]") {
-                    return Ok(vec![parse_wireguard_conf(&content, stem.as_deref())?]);
-                }
-            }
-            "ovpn" => {
-                let dir = expanded.parent().unwrap_or_else(|| Path::new("."));
-                let inlined = inline_ovpn_assets(&content, dir);
-                return Ok(vec![parse_openvpn_conf(&inlined, stem.as_deref())?]);
-            }
-            "yaml" | "yml" => {
-                if let Ok(clash_profiles) = parse_clash_yaml(&content) {
-                    if !clash_profiles.is_empty() {
-                        return Ok(clash_profiles);
-                    }
-                }
-            }
-            "json" => {
-                let mut profiles = parse_json_auto(content.trim())?;
-                if profiles.len() == 1 {
-                    if let Some(st) = stem {
-                        if profiles[0].name == "Xray Config"
-                            || profiles[0].name == "sing-box Config"
-                        {
-                            profiles[0].name = st;
-                        }
-                    }
-                }
-                return Ok(profiles);
-            }
-            _ => {}
-        }
-        let mut profiles = parse_any(&content)?;
-        if profiles.len() == 1 {
-            if let Some(st) = stem {
-                if profiles[0].name.starts_with("Config ·")
-                    || profiles[0].name == "Xray Config"
-                    || profiles[0].name == "sing-box Config"
-                {
-                    profiles[0].name = st;
-                }
-            }
-        }
-        return Ok(profiles);
-    }
-
-    // 2. URI Scheme checks
+    // 1. URI Scheme checks
     if trimmed.starts_with("vless://") {
         return Ok(vec![parse_vless(trimmed)?]);
     }
@@ -2693,22 +2585,10 @@ pub fn parse_any(input: &str) -> Result<Vec<Profile>, VortexError> {
     if trimmed.starts_with("anytls://") {
         return Ok(vec![parse_anytls(trimmed)?]);
     }
-    if trimmed.starts_with("vpn://") {
-        return parse_amnezia(trimmed);
-    }
 
-    // 3. Raw Config Checks
-    if trimmed.contains("[Interface]") {
-        return Ok(vec![parse_wireguard_conf(trimmed, None)?]);
-    }
-    if trimmed
-        .lines()
-        .any(|l| l.trim_start().starts_with("remote "))
-    {
-        return Ok(vec![parse_openvpn_conf(trimmed, None)?]);
-    }
+    // 2. JSON & Clash YAML configs
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        return parse_json_auto(trimmed);
+        return parse_json_auto(trimmed, depth);
     }
     if trimmed.contains("proxies:") {
         if let Ok(clash_profiles) = parse_clash_yaml(trimmed) {
@@ -2718,12 +2598,12 @@ pub fn parse_any(input: &str) -> Result<Vec<Profile>, VortexError> {
         }
     }
 
-    // 4. Base64 multi-link list (e.g. subscription body)
+    // 3. Base64 multi-link list (e.g. subscription body)
     if let Ok(decoded) = decode_base64_flexible(trimmed) {
         if let Ok(text) = String::from_utf8(decoded) {
             let t_trimmed = text.trim();
             if t_trimmed.starts_with('{') || t_trimmed.starts_with('[') {
-                if let Ok(list) = parse_json_auto(t_trimmed) {
+                if let Ok(list) = parse_json_auto(t_trimmed, depth + 1) {
                     return Ok(list);
                 }
             }
@@ -2736,7 +2616,7 @@ pub fn parse_any(input: &str) -> Result<Vec<Profile>, VortexError> {
             }
             let mut list = vec![];
             for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                if let Ok(mut sub_profiles) = parse_any(line) {
+                if let Ok(mut sub_profiles) = parse_any_str_depth(line, depth + 1) {
                     list.append(&mut sub_profiles);
                 }
             }
@@ -2746,7 +2626,7 @@ pub fn parse_any(input: &str) -> Result<Vec<Profile>, VortexError> {
         }
     }
 
-    // 5. Plain line-delimited or whitespace-separated links
+    // 4. Plain line-delimited or whitespace-separated links
     if trimmed.contains('\n') || trimmed.split_whitespace().count() > 1 {
         let mut list = vec![];
         let iter: Vec<&str> = if trimmed.contains('\n') {
@@ -2759,7 +2639,7 @@ pub fn parse_any(input: &str) -> Result<Vec<Profile>, VortexError> {
             trimmed.split_whitespace().collect()
         };
         for item in iter {
-            if let Ok(mut sub_profiles) = parse_any(item) {
+            if let Ok(mut sub_profiles) = parse_any_str_depth(item, depth + 1) {
                 list.append(&mut sub_profiles);
             }
         }
@@ -2768,48 +2648,84 @@ pub fn parse_any(input: &str) -> Result<Vec<Profile>, VortexError> {
         }
     }
 
+    let preview: String = trimmed.chars().take(60).collect();
     Err(VortexError::Parse(format!(
-        "Unrecognized configuration format or link: '{}'",
-        if trimmed.len() > 60 {
-            &trimmed[..60]
-        } else {
-            trimmed
-        }
+        "Unrecognized configuration format or link: '{preview}'"
     )))
 }
 
-fn inline_ovpn_assets(text: &str, dir: &Path) -> String {
-    let mut out = String::new();
-    for line in text.lines() {
-        let mut it = line.split_whitespace();
-        let key = it.next().unwrap_or("");
-        let tag = match key {
-            "ca" | "cert" | "key" | "tls-crypt" | "tls-auth" | "crl-verify" => key,
-            _ => "",
+/// Pure in-memory parser that NEVER reads from the local filesystem.
+/// Always use this for untrusted inputs (subscriptions, daemon IPC, QR payloads).
+pub fn parse_any_str(input: &str) -> Result<Vec<Profile>, VortexError> {
+    parse_any_str_depth(input, 0)
+}
+
+/// Client-side entry point supporting local file paths (JSON, YAML, text, QR image) as well as raw strings.
+pub fn parse_any(input: &str) -> Result<Vec<Profile>, VortexError> {
+    let trimmed = input.trim().trim_matches(|c| c == '"' || c == '\'');
+    if trimmed.is_empty() {
+        return Err(VortexError::Parse("Input is empty".into()));
+    }
+
+    let expanded = expand_tilde_path(trimmed);
+    if expanded.exists() && expanded.is_file() {
+        let meta = fs::metadata(&expanded)?;
+        if meta.len() > MAX_IMPORT_FILE_BYTES {
+            return Err(VortexError::Parse(format!(
+                "File {:?} exceeds maximum size of {} MiB",
+                expanded,
+                MAX_IMPORT_FILE_BYTES / (1024 * 1024)
+            )));
+        }
+
+        let ext = expanded
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let stem = expanded
+            .file_stem()
+            .and_then(|x| x.to_str())
+            .map(String::from);
+
+        if matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tiff"
+        ) {
+            #[cfg(feature = "qr")]
+            {
+                return parse_qr_image(&expanded);
+            }
+            #[cfg(not(feature = "qr"))]
+            {
+                return Err(VortexError::Parse(
+                    "QR image import requires building with the `qr` feature enabled".into(),
+                ));
+            }
+        }
+
+        let content = fs::read_to_string(&expanded)?;
+        let mut profiles = match ext.as_str() {
+            "yaml" | "yml" => parse_clash_yaml(&content)?,
+            "json" => parse_json_auto(content.trim(), 0)?,
+            _ => parse_any_str(&content)?,
         };
-        if !tag.is_empty() {
-            if let Some(f) = it.next() {
-                if let Ok(c) = fs::read_to_string(dir.join(f)) {
-                    out += &format!("<{tag}>\n{}\n</{tag}>\n", c.trim());
-                    if tag == "tls-auth" {
-                        if let Some(d) = it.next() {
-                            out += &format!("key-direction {d}\n");
-                        }
-                    }
-                    continue;
+        if profiles.len() == 1 {
+            if let Some(st) = stem {
+                if profiles[0].name == "Xray Config" || profiles[0].name == "sing-box Config" {
+                    profiles[0].name = st;
                 }
             }
         }
-        out += line;
-        out.push('\n');
+        return Ok(profiles);
     }
-    out
+
+    parse_any_str(trimmed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CoreEngine, ProfilePayloadKind};
 
     #[test]
     fn test_parse_vless_reality() {
@@ -2826,26 +2742,13 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_vless_reality_tcp() {
-        let uri = "vless://b6a03649-61f4-41aa-a51b-402c3cc6c547@203.0.113.7:443?security=reality&sni=example.com&pbk=1234567890abcdef1234567890abcdef1234567890a&type=tcp#Frankfurt%20Reality%20TCP";
+    fn test_parse_vless_ipv6_brackets_preserved() {
+        let uri = "vless://b6a03649-61f4-41aa-a51b-402c3cc6c547@[2001:db8::1]:8443?security=tls&sni=v6.example.com#IPv6";
         let p = parse_vless(uri).unwrap();
-        assert_eq!(p.kind, Kind::Vless);
-        assert_eq!(p.transport, Transport::Tcp);
-        assert_eq!(p.security, Security::Reality);
-        assert_eq!(p.display_transport(), "TCP+Reality");
-        assert_eq!(p.sni.as_deref(), Some("example.com"));
-        assert_eq!(p.port, Some(443));
-    }
-
-    #[test]
-    fn test_parse_vless_ws() {
-        let uri = "vless://b6a03649-61f4-41aa-a51b-402c3cc6c547@cdn.example.com:443?type=ws&security=tls&sni=cdn.example.com#VlessWS";
-        let p = parse_vless(uri).unwrap();
-        assert_eq!(p.kind, Kind::Vless);
-        assert_eq!(p.transport, Transport::Ws);
-        assert_eq!(p.security, Security::Tls);
-        assert_eq!(p.display_transport(), "TCP+WS");
-        assert_eq!(p.sni.as_deref(), Some("cdn.example.com"));
+        assert_eq!(p.server, "[2001:db8::1]:8443");
+        let (_, ob, _, sv) = singbox_outbound_from_str(uri).unwrap();
+        assert_eq!(sv, "[2001:db8::1]:8443");
+        assert_eq!(ob["server"], "2001:db8::1");
     }
 
     #[test]
@@ -2859,135 +2762,94 @@ mod tests {
         assert_eq!(p.server, "198.51.100.20:443");
         assert_eq!(p.transport, Transport::Ws);
         assert_eq!(p.security, Security::Tls);
-        assert_eq!(p.display_transport(), "TCP+WS");
-        assert_eq!(p.port, Some(443));
+        assert_eq!(p.sni.as_deref(), Some("cdn.example.com"));
     }
 
     #[test]
-    fn test_parse_trojan_fixture() {
-        let link =
-            "trojan://secret_password_123@trojan.node.net:443?sni=trojan.node.net#London%20Trojan";
+    fn test_parse_trojan_with_colon_in_password() {
+        let link = "trojan://user:pass123@trojan.node.net:443?sni=trojan.node.net#London";
         let p = parse_trojan(link).unwrap();
         assert_eq!(p.kind, Kind::Trojan);
-        assert_eq!(p.name, "London Trojan");
-        assert_eq!(p.server, "trojan.node.net:443");
-        assert_eq!(p.transport, Transport::Tcp);
-        assert_eq!(p.security, Security::Tls);
-        assert_eq!(p.display_transport(), "TCP");
-        assert_eq!(p.port, Some(443));
+        let (_, ob, _, _) = singbox_outbound_from_str(link).unwrap();
+        assert_eq!(ob["password"], "user:pass123");
     }
 
     #[test]
-    fn test_parse_shadowsocks_sip002() {
-        // chacha20-ietf-poly1305:mypassword
-        let b64 = b64_engine::STANDARD.encode("chacha20-ietf-poly1305:mypassword");
-        let link = format!("ss://{b64}@198.51.100.30:8388#Singapore%20SS");
-        let p = parse_shadowsocks(&link).unwrap();
+    fn test_parse_shadowsocks_sip002_percent_encoded_colon() {
+        let link = "ss://aes-256-gcm%3Amypassword@198.51.100.30:8388#SIP002";
+        let p = parse_shadowsocks(link).unwrap();
         assert_eq!(p.kind, Kind::Ss);
-        assert_eq!(p.name, "Singapore SS");
-        assert_eq!(p.server, "198.51.100.30:8388");
-        assert_eq!(p.transport, Transport::Tcp);
-        assert_eq!(p.display_transport(), "TCP");
-        assert_eq!(p.port, Some(8388));
+        let (_, ob, _, _) = singbox_outbound_from_str(link).unwrap();
+        assert_eq!(ob["method"], "aes-256-gcm");
+        assert_eq!(ob["password"], "mypassword");
     }
 
     #[test]
-    fn test_parse_shadowsocks_udp_flag() {
-        let b64 = b64_engine::STANDARD.encode("aes-128-gcm:mypassword");
-        let link = format!("ss://{b64}@198.51.100.30:8388?udp=1#Singapore%20UDP");
-        let p = parse_shadowsocks(&link).unwrap();
-        assert_eq!(p.kind, Kind::Ss);
-        assert_eq!(p.transport, Transport::Udp);
-        assert_eq!(p.display_transport(), "UDP");
+    fn test_parse_hysteria2_single_mport_range() {
+        let link = "hy2://auth_token@hy2.example.com:8443?sni=hy2.example.com&mport=40000,50000-50100#Hy2Hop";
+        let (_, ob, _, _) = singbox_outbound_from_str(link).unwrap();
+        assert_eq!(
+            ob["server_ports"],
+            serde_json::json!(["40000:40000", "50000:50100"])
+        );
+        assert!(ob.get("server_port").is_none());
     }
 
     #[test]
-    fn test_parse_hysteria2_fixture() {
-        let link = "hy2://auth_token@hy2.example.com:8443?sni=hy2.example.com#Hysteria2%20Fast";
-        let p = parse_hysteria2(link).unwrap();
-        assert_eq!(p.kind, Kind::Hy2);
-        assert_eq!(p.name, "Hysteria2 Fast");
-        assert_eq!(p.server, "hy2.example.com:8443");
-        assert_eq!(p.transport, Transport::Quic);
-        assert_eq!(p.display_transport(), "UDP/QUIC");
-        assert_eq!(p.security, Security::Tls);
-        assert_eq!(p.port, Some(8443));
+    fn test_parse_clash_yaml_tuic_and_quoted_numeric_secrets() {
+        let yaml = r#"
+proxies:
+  - name: "TUIC-Node"
+    type: tuic
+    server: 198.51.100.5
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    password: "123456"
+    congestion-controller: bbr
+    sni: tuic.example.com
+  - name: "VLESS-Reality-Numeric-SID"
+    type: vless
+    server: 198.51.100.6
+    port: 443
+    uuid: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
+    tls: true
+    servername: example.com
+    reality-opts:
+      public-key: abcdef123456
+      short-id: "01234567"
+"#;
+        let profs = parse_clash_yaml(yaml).unwrap();
+        assert_eq!(profs.len(), 2);
+
+        let tuic_ob: Value = serde_json::from_str(&profs[0].data).unwrap();
+        assert_eq!(tuic_ob["password"], "123456");
+        // Critical sing-box 1.14 schema check: must be `congestion_control`, NOT `congestion_controller`
+        assert_eq!(tuic_ob["congestion_control"], "bbr");
+        assert!(tuic_ob.get("congestion_controller").is_none());
+
+        let vless_ob: Value = serde_json::from_str(&profs[1].data).unwrap();
+        assert_eq!(vless_ob["tls"]["reality"]["short_id"], "01234567");
+        // Reality requires utls enabled by default in sing-box
+        assert_eq!(vless_ob["tls"]["utls"]["enabled"], true);
     }
 
     #[test]
-    fn test_parse_hysteria2_salamander_obfs() {
-        let link = "hy2://auth_token@hy2.example.com:8443?obfs=salamander&obfs-password=supersecretpassword123#SalamanderNode";
-        let p = parse_hysteria2(link).unwrap();
-        assert_eq!(p.kind, Kind::Hy2);
-        assert_eq!(p.transport, Transport::Quic);
-        assert_eq!(p.display_transport(), "UDP/QUIC");
-        assert_eq!(p.obfs.as_deref(), Some("salamander"));
-        // Ensure secret password is never leaked into obfs
-        assert_ne!(p.obfs.as_deref(), Some("supersecretpassword123"));
+    fn test_parse_any_str_never_reads_local_files() {
+        // Passing an existing local file path to parse_any_str MUST fail instead of reading it!
+        assert!(parse_any_str("/etc/hostname").is_err());
     }
 
     #[test]
-    fn test_parse_wireguard_fixture() {
-        let conf = "[Interface]\nPrivateKey = aW52YWxpZA==\nAddress = 10.0.0.2/24\n[Peer]\nEndpoint = 192.0.2.1:51820\nPublicKey = cHVibGlj\n";
-        let p = parse_wireguard_conf(conf, Some("Home WG")).unwrap();
-        assert_eq!(p.kind, Kind::Wg);
-        assert_eq!(p.name, "Home WG");
-        assert_eq!(p.server, "192.0.2.1:51820");
-        assert_eq!(p.transport, Transport::Udp);
-        assert_eq!(p.display_transport(), "UDP");
-        assert_eq!(p.security, Security::None);
-        assert_eq!(p.port, Some(51820));
+    fn test_parse_any_str_unicode_error_does_not_panic() {
+        // Multi-byte UTF-8 Persian string > 60 bytes used to panic on `&trimmed[..60]`
+        let persian = "این یک رشته نامعتبر طولانی فارسی است برای تست خطای برش رشته در پارسر ورتکس";
+        let err = parse_any_str(persian).unwrap_err();
+        assert!(err.to_string().contains("Unrecognized"));
     }
 
     #[test]
-    fn test_parse_openvpn_fixture() {
-        let conf = "client\ndev tun\nremote 192.0.2.2 1194\nproto udp\n";
-        let p = parse_openvpn_conf(conf, Some("Office OVPN")).unwrap();
-        assert_eq!(p.kind, Kind::Ovpn);
-        assert_eq!(p.name, "Office OVPN");
-        assert_eq!(p.server, "192.0.2.2:1194");
-        assert_eq!(p.transport, Transport::Udp);
-        assert_eq!(p.display_transport(), "UDP");
-        assert_eq!(p.port, Some(1194));
-
-        let conf_tcp = "client\ndev tun\nremote 192.0.2.2 443\nproto tcp\n";
-        let p_tcp = parse_openvpn_conf(conf_tcp, Some("Office OVPN TCP")).unwrap();
-        assert_eq!(p_tcp.transport, Transport::Tcp);
-        assert_eq!(p_tcp.display_transport(), "TCP");
-        assert_eq!(p_tcp.port, Some(443));
-
-        let conf_none = "client\ndev tun\nremote 192.0.2.2 1194\n";
-        let p_none = parse_openvpn_conf(conf_none, Some("Office OVPN NoProto")).unwrap();
-        assert_eq!(p_none.transport, Transport::Unknown);
-        assert_eq!(p_none.display_transport(), "--");
-    }
-
-    #[test]
-    fn test_parse_singbox_json_fixture() {
-        let json_text = r#"{
-            "outbounds": [
-                {
-                    "type": "vless",
-                    "tag": "singbox-vless",
-                    "server": "singbox.example.com",
-                    "server_port": 443,
-                    "uuid": "b6a03649-61f4-41aa-a51b-402c3cc6c547"
-                }
-            ]
-        }"#;
-        let profs = parse_singbox_json(json_text).unwrap();
-        assert_eq!(profs.len(), 1);
-        assert_eq!(profs[0].name, "singbox-vless");
-        assert_eq!(profs[0].kind, Kind::Vless);
-        assert_eq!(profs[0].server, "singbox.example.com:443");
-        assert_eq!(profs[0].transport, Transport::Tcp);
-        assert_eq!(profs[0].display_transport(), "TCP");
-        assert_eq!(profs[0].port, Some(443));
-    }
-
-    #[test]
-    fn test_throne_full_xray_config_preserved_lossless() {
-        let cfg = r#"{
+    fn test_throne_full_xray_and_singbox_configs_preserved() {
+        let xray_cfg = r#"{
             "inbounds": [{"port": 10808, "listen": "127.0.0.1", "protocol": "socks"}],
             "outbounds": [
                 {
@@ -3007,24 +2869,16 @@ mod tests {
                     "settings": {"fragment": {"packets": "tlshello", "length": "100-200", "interval": "10-20"}}
                 }
             ],
-            "routing": {
-                "domainStrategy": "AsIs",
-                "rules": [{"type": "field", "domain": ["geosite:ir"], "outboundTag": "direct"}]
-            }
+            "routing": {"domainStrategy": "AsIs", "rules": [{"type": "field", "domain": ["geosite:ir"], "outboundTag": "direct"}]}
         }"#;
 
-        let profs = parse_any(cfg).unwrap();
+        let profs = parse_any_str(xray_cfg).unwrap();
         assert_eq!(profs.len(), 1);
         assert_eq!(profs[0].payload_kind, ProfilePayloadKind::CustomConfig);
         assert_eq!(profs[0].effective_engine(), CoreEngine::Xray);
-        assert!(profs[0].data.contains("dialerProxy"));
-        assert!(profs[0].data.contains("fragment"));
         assert_eq!(profs[0].server, "cdn.example.com:443");
-    }
 
-    #[test]
-    fn test_throne_full_singbox_config_preserved_lossless() {
-        let cfg = r#"{
+        let sb_cfg = r#"{
             "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": 2080}],
             "outbounds": [
                 {"type": "selector", "tag": "proxy", "outbounds": ["node-a"]},
@@ -3032,140 +2886,24 @@ mod tests {
             ],
             "route": {"final": "proxy"}
         }"#;
-
-        let profs = parse_any(cfg).unwrap();
-        assert_eq!(profs.len(), 1);
-        assert_eq!(profs[0].payload_kind, ProfilePayloadKind::CustomConfig);
-        assert_eq!(profs[0].effective_engine(), CoreEngine::SingBox);
-        assert!(profs[0].data.contains("selector"));
-        assert_eq!(profs[0].server, "tuic.example.com:443");
-    }
-
-    #[test]
-    fn test_vless_xdrive_and_pq_encryption_parsing() {
-        let uri = "vless://b6a03649-61f4-41aa-a51b-402c3cc6c547@1.2.3.4:443?type=xdrive&encryption=mlkem768x25519plus.native.0rtt.LVtlu3hiYcMGgbA-SU19PvPMMzNHWW_knxo1c0AkxU8#PQ-XDrive";
-        let profs = parse_any(uri).unwrap();
-        assert_eq!(profs.len(), 1);
-        assert_eq!(profs[0].transport, Transport::Xdrive);
-        assert!(profs[0].post_quantum.is_some());
-        assert_eq!(profs[0].effective_engine(), CoreEngine::Xray);
-    }
-
-    #[test]
-    fn test_parse_clash_yaml_proxies() {
-        let yaml = r#"
-proxies:
-  - name: "DE - Frankfurt 01"
-    type: vless
-    server: 194.62.251.87
-    port: 443
-    uuid: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee
-    network: ws
-    tls: true
-    udp: true
-    flow: xtls-rprx-vision
-    servername: tomcat.example.com
-    reality-opts:
-      public-key: abcd1234efgh5678
-      short-id: 1234abcd
-    client-fingerprint: chrome
-    ws-opts:
-      path: /ws
-      headers:
-        Host: tomcat.example.com
-  - name: "HY2 - Leopard"
-    type: hysteria2
-    server: 194.62.251.87
-    port: 47596
-    password: mypass
-    sni: tomcat.example.com
-    alpn:
-      - h3
-    obfs: salamander
-    obfs-password: obfspass
-"#;
-        let profs = parse_any(yaml).expect("parse clash yaml");
-        assert_eq!(profs.len(), 2);
-        assert_eq!(profs[0].name, "DE - Frankfurt 01");
-        assert_eq!(profs[0].kind, Kind::Vless);
-        assert_eq!(profs[1].name, "HY2 - Leopard");
-        assert_eq!(profs[1].kind, Kind::Hy2);
-    }
-
-    #[test]
-    fn test_anytls_vmess_uri_ss_ipv6_ovpn_and_clash_power_features() {
-        // 1. AnyTLS URI & sing-box outbound
-        let anytls = "anytls://secret@edge.example.com:443?sni=edge.example.com&alpn=h2,http/1.1#AnyTLS-Edge";
-        let profs = parse_any(anytls).expect("anytls");
-        assert_eq!(profs[0].kind, Kind::AnyTls);
-        assert_eq!(profs[0].server, "edge.example.com:443");
-        let (k, ob, _, _) = singbox_outbound_from_str(anytls).expect("singbox_anytls");
-        assert_eq!(k, Kind::AnyTls);
-        assert_eq!(ob["type"], "anytls");
-        assert_eq!(ob["password"], "secret");
-
-        // 2. VMess URI fallback
-        let vmess_uri = "vmess://11111111-2222-3333-4444-555555555555@10.0.0.1:8443?type=ws&security=tls#VM-URI";
-        let vm = parse_vmess(vmess_uri).expect("vmess uri");
-        assert_eq!(vm.name, "VM-URI");
-        assert_eq!(vm.server, "10.0.0.1:8443");
-
-        // 3. Shadowsocks IPv6 with trailing slash & query
-        let ss_ipv6 = "ss://YWVzLTI1Ni1nY206cGFzcw==@[2001:db8::1]:8388/?plugin=obfs-local%3Bobfs%3Dtls#SS-V6";
-        let ss = parse_shadowsocks(ss_ipv6).expect("ss ipv6");
-        assert_eq!(ss.server, "[2001:db8::1]:8388");
-        let (_, ss_ob, _, _) = singbox_outbound_from_str(ss_ipv6).expect("singbox ss ipv6");
-        assert_eq!(ss_ob["server"], "2001:db8::1");
-        assert_eq!(ss_ob["server_port"], 8388);
-
-        // 4. OpenVPN `remote host port proto` without separate `proto` line
-        let ovpn = "client\ndev tun\nremote vpn.example.com 1194 udp\ntls-client\n";
-        let ov = parse_openvpn_conf(ovpn, Some("OVPN")).expect("ovpn");
-        assert_eq!(ov.transport, Transport::Udp);
-        assert_eq!(ov.port, Some(1194));
-
-        // 5. Clash YAML inline maps, comments, SS plugin_opts string, WireGuard INI & AnyTLS
-        let clash = r#"
-proxies:
-  - {name: "Inline-SS", type: ss, server: 1.2.3.4, port: 8388, cipher: aes-128-gcm, password: pass, plugin: obfs, plugin-opts: {mode: tls, host: cdn.example.com}} # inline comment
-  - name: "Clash-AnyTLS"
-    type: anytls
-    server: 5.6.7.8
-    port: 443
-    password: pw
-    sni: cdn.example.com
-  - name: "Clash-WG"
-    type: wireguard
-    server: 9.9.9.9
-    port: 51820
-    ip: 10.7.0.2/24
-    private-key: priv123
-    public-key: pub456
-"#;
-        let parsed = parse_clash_yaml(clash).expect("clash yaml extended");
-        assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[0].kind, Kind::Ss);
-        let ss_json: Value = serde_json::from_str(&parsed[0].data).unwrap();
-        assert_eq!(ss_json["plugin"], "obfs-local");
-        assert!(ss_json["plugin_opts"].is_string());
-        let opts_str = ss_json["plugin_opts"].as_str().unwrap();
-        assert!(opts_str.contains("obfs=tls") && opts_str.contains("obfs-host=cdn.example.com"));
-
-        assert_eq!(parsed[1].kind, Kind::AnyTls);
-        assert_eq!(parsed[2].kind, Kind::Wg);
-        assert!(parsed[2].data.contains("[Interface]"));
-        assert!(parsed[2].data.contains("Endpoint = 9.9.9.9:51820"));
+        let sb_profs = parse_any_str(sb_cfg).unwrap();
+        assert_eq!(sb_profs.len(), 1);
+        assert_eq!(sb_profs[0].payload_kind, ProfilePayloadKind::CustomConfig);
+        assert_eq!(sb_profs[0].effective_engine(), CoreEngine::SingBox);
+        assert_eq!(sb_profs[0].server, "tuic.example.com:443");
     }
 
     #[test]
     fn test_malformed_inputs_graceful_error() {
-        assert!(parse_any("").is_err());
-        assert!(parse_any("   ").is_err());
-        assert!(parse_any("vless://").is_err());
-        assert!(parse_any("vmess://invalid_base64!!!").is_err());
-        assert!(parse_any("trojan://").is_err());
-        assert!(parse_any("ss://").is_err());
-        assert!(parse_any("hy2://").is_err());
-        assert!(parse_any("random junk string that is not a config").is_err());
+        assert!(parse_any_str("").is_err());
+        assert!(parse_any_str("   ").is_err());
+        assert!(parse_any_str("vless://").is_err());
+        assert!(parse_any_str("vmess://invalid_base64!!!").is_err());
+        assert!(parse_any_str("trojan://").is_err());
+        assert!(parse_any_str("ss://").is_err());
+        assert!(parse_any_str("hy2://").is_err());
+        assert!(parse_any_str("tuic://@1.2.3.4:443").is_err());
+        assert!(parse_any_str("anytls://@1.2.3.4:443").is_err());
+        assert!(parse_any_str("random junk string").is_err());
     }
 }

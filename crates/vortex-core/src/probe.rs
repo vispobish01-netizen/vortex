@@ -1,6 +1,10 @@
-use crate::model::{Kind, Profile};
+use crate::model::{format_host_port, parse_host_port, CoreEngine, Profile, ProfilePayloadKind};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
@@ -8,6 +12,9 @@ use tokio::sync::Semaphore;
 
 pub const DEFAULT_PROBE_URL: &str = "http://cp.cloudflare.com/generate_204";
 pub const MAX_ROLLING_SAMPLES: usize = 20;
+
+static BATCH_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+static LB_CURSOR: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SelectionMode {
@@ -42,7 +49,6 @@ pub struct NodeMetrics {
     pub last_tcp_ms: Option<u32>,
     pub last_tls_ms: Option<u32>,
     pub last_real_delay_ms: Option<u32>,
-    pub throughput_sample_kbps: Option<f64>,
 }
 
 impl NodeMetrics {
@@ -53,7 +59,6 @@ impl NodeMetrics {
             last_tcp_ms: None,
             last_tls_ms: None,
             last_real_delay_ms: None,
-            throughput_sample_kbps: None,
         }
     }
 
@@ -68,7 +73,7 @@ impl NodeMetrics {
             .map(|d| d.as_secs());
     }
 
-    /// Calculates median RTT from successful samples.
+    /// Calculates median RTT from successful samples (overflow-safe).
     pub fn median_rtt(&self) -> Option<u32> {
         let mut valid: Vec<u32> = self.rtt_history.iter().filter_map(|&x| x).collect();
         if valid.is_empty() {
@@ -77,7 +82,8 @@ impl NodeMetrics {
         valid.sort_unstable();
         let mid = valid.len() / 2;
         if valid.len().is_multiple_of(2) {
-            Some((valid[mid - 1] + valid[mid]) / 2)
+            let sum = u64::from(valid[mid - 1]) + u64::from(valid[mid]);
+            Some((sum / 2) as u32)
         } else {
             Some(valid[mid])
         }
@@ -99,7 +105,7 @@ impl NodeMetrics {
         variance.sqrt()
     }
 
-    /// Calculates packet loss rate (0.0 = 0%, 1.0 = 100%).
+    /// Calculates packet loss rate (`0.0` = 0%, `1.0` = 100%).
     pub fn packet_loss_rate(&self) -> f64 {
         if self.rtt_history.is_empty() {
             return 0.0;
@@ -108,42 +114,36 @@ impl NodeMetrics {
         lost as f64 / self.rtt_history.len() as f64
     }
 
-    /// Computes overall node quality score (lower is better; penalty for loss).
+    /// Computes overall node quality score (lower is better; heavy penalty for loss).
     pub fn score(&self, weights: &ScoringWeights) -> f64 {
         let rtt = self.median_rtt().unwrap_or(3000) as f64;
         let jitter = self.jitter_stddev();
         let loss = self.packet_loss_rate();
 
-        // Base score with loss heavily penalizing unreachable/unstable nodes
         let base = (rtt * weights.latency_weight) + (jitter * weights.jitter_weight);
         let loss_penalty = (loss * 10_000.0) * weights.loss_weight;
         base + loss_penalty
     }
 }
 
-/// Parses "host:port", "[v6]:port", or defaults to port 443.
-pub fn parse_target_addr(server: &str, default_port: u16) -> (String, u16) {
-    let s = server.trim();
-    if let Some((h, p)) = s.rsplit_once(':') {
-        let host = h.trim_matches(|c| c == '[' || c == ']');
-        let port = p
-            .split('/')
-            .next()
-            .and_then(|x| x.parse::<u16>().ok())
-            .unwrap_or(default_port);
-        (host.to_string(), port)
-    } else {
-        (
-            s.trim_matches(|c| c == '[' || c == ']').to_string(),
-            default_port,
-        )
-    }
+fn is_safe_host_or_sni(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && trimmed.len() <= 255
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_'))
 }
 
-/// Measures TCP handshake latency to the server endpoint with a timeout.
+/// Measures TCP handshake latency to the server endpoint with a timeout (IPv6-safe).
 pub async fn probe_tcp_connect(server: &str, default_port: u16, timeout: Duration) -> Option<u32> {
-    let (host, port) = parse_target_addr(server, default_port);
-    let target = format!("{host}:{port}");
+    let (host, port_opt) = parse_host_port(server);
+    if host.is_empty() {
+        return None;
+    }
+    let port = port_opt.unwrap_or(default_port);
+    let target = format_host_port(&host, port);
 
     let Ok(addrs) = tokio::net::lookup_host(&target).await else {
         return None;
@@ -159,7 +159,7 @@ pub async fn probe_tcp_connect(server: &str, default_port: u16, timeout: Duratio
     None
 }
 
-/// Probes real delay through the local proxy bridge (127.0.0.1:1080) or directly through a tunnel.
+/// Probes real HTTP delay through the specified proxy or directly through the active tunnel.
 pub async fn probe_real_delay(
     proxy_addr: Option<&str>,
     target_url: &str,
@@ -178,7 +178,7 @@ pub async fn probe_real_delay(
     if let Some(proxy) = proxy_addr {
         cmd.args(["-x", proxy]);
     }
-    cmd.arg(target_url);
+    cmd.arg("--").arg(target_url);
 
     let output = tokio::task::spawn_blocking(move || cmd.output())
         .await
@@ -193,16 +193,24 @@ pub async fn probe_real_delay(
     }
 }
 
-/// Measures TLS handshake latency using openssl s_client with timeout.
+/// Measures TLS handshake latency using `openssl s_client` with timeout (IPv6-safe & argument-validated).
 pub async fn probe_tls_handshake(
     server: &str,
     default_port: u16,
     sni: Option<&str>,
     timeout: Duration,
 ) -> Option<u32> {
-    let (host, port) = parse_target_addr(server, default_port);
-    let servername = sni.unwrap_or(&host).to_string();
-    let target = format!("{host}:{port}");
+    let (host, port_opt) = parse_host_port(server);
+    if !is_safe_host_or_sni(&host) {
+        return None;
+    }
+    let port = port_opt.unwrap_or(default_port);
+    let servername = sni
+        .map(str::trim)
+        .filter(|s| is_safe_host_or_sni(s))
+        .unwrap_or(&host)
+        .to_string();
+    let target = format_host_port(&host, port);
     let timeout_secs = timeout.as_secs().max(2).to_string();
 
     let output = tokio::task::spawn_blocking(move || {
@@ -223,7 +231,6 @@ pub async fn probe_tls_handshake(
             .stderr(std::process::Stdio::null())
             .status()
             .or_else(|_| {
-                // Fallback if timeout utility not present
                 std::process::Command::new("openssl")
                     .args([
                         "s_client",
@@ -258,7 +265,7 @@ pub struct MultiLayerProber {
 impl MultiLayerProber {
     pub fn new(concurrency: usize, timeout: Duration, proxy_addr: Option<String>) -> Self {
         Self {
-            semaphore: Arc::new(Semaphore::new(concurrency)),
+            semaphore: Arc::new(Semaphore::new(concurrency.max(1))),
             timeout,
             proxy_addr,
         }
@@ -266,27 +273,24 @@ impl MultiLayerProber {
 
     pub async fn probe_profile(&self, p: &Profile) -> (Option<u32>, Option<u32>, Option<u32>) {
         let _permit = self.semaphore.acquire().await.ok();
-        let default_port = match p.kind {
-            Kind::Wg | Kind::Awg => 51820,
-            Kind::Ovpn => 1194,
-            _ => 443,
-        };
+        let default_port = p.port.unwrap_or(443);
 
-        // 1. TCP connect probe (skipped for pure UDP WireGuard/QUIC? keep short check for TCP-backed nodes)
-        let tcp_ms = probe_tcp_connect(&p.server, default_port, self.timeout).await;
-
-        // 2. TLS handshake probe (for TLS protocols or port 443, using profile SNI when known)
-        let is_tls = default_port == 443 || p.kind.is_singbox();
-        let tls_ms = if is_tls && tcp_ms.is_some() {
-            probe_tls_handshake(&p.server, default_port, p.sni.as_deref(), self.timeout).await
+        // 1 & 2. TCP + TLS probes (skipped for QUIC/UDP-native protocols like Hysteria2 / TUIC)
+        let (tcp_ms, tls_ms) = if p.kind.is_udp_native() {
+            (None, None)
         } else {
-            None
+            let tcp = probe_tcp_connect(&p.server, default_port, self.timeout).await;
+            let is_tls = p.security != crate::model::Security::None;
+            let tls = if is_tls && tcp.is_some() {
+                probe_tls_handshake(&p.server, default_port, p.sni.as_deref(), self.timeout).await
+            } else {
+                None
+            };
+            (tcp, tls)
         };
 
-        // 3. Real HTTP delay probe via active proxy, isolated Xray instance, or ephemeral sing-box
-        let real_delay_ms = if let Some(ref proxy) = self.proxy_addr {
-            probe_real_delay(Some(proxy), DEFAULT_PROBE_URL, self.timeout).await
-        } else if (p.effective_engine() == crate::model::CoreEngine::Xray || p.needs_xray_core())
+        // 3. Real end-to-end HTTP delay probe through this specific profile's core
+        let real_delay_ms = if (p.effective_engine() == CoreEngine::Xray || p.needs_xray_core())
             && crate::xray::resolve_xray_binary().is_ok()
         {
             let p_clone = p.clone();
@@ -299,11 +303,13 @@ impl MultiLayerProber {
             .await
             .ok()
             .flatten()
-        } else if p.kind.is_singbox() && crate::privilege::resolve_singbox_binary().is_some() {
+        } else if crate::privilege::resolve_singbox_binary().is_some() {
             let p_clone = p.clone();
             let to = self.timeout;
             let map = probe_singbox_batch(&[&p_clone], to).await;
             map.get(&p.id).copied().flatten()
+        } else if let Some(ref proxy) = self.proxy_addr {
+            probe_real_delay(Some(proxy), DEFAULT_PROBE_URL, self.timeout).await
         } else {
             None
         };
@@ -312,16 +318,26 @@ impl MultiLayerProber {
     }
 }
 
+struct BatchSingBoxGuard {
+    pid: Option<u32>,
+    tmp_dir: PathBuf,
+}
+
+impl Drop for BatchSingBoxGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            crate::tunnel::kill_pid(pid);
+        }
+        let _ = std::fs::remove_dir_all(&self.tmp_dir);
+    }
+}
+
 /// Probes real HTTP delay for up to N sing-box profiles concurrently through a single ephemeral
-/// `sing-box` instance exposing Clash API `/proxies/<tag>/delay`.
+/// `sing-box` instance exposing authenticated Clash API `/proxies/<tag>/delay`.
 pub async fn probe_singbox_batch(
     profiles: &[&Profile],
     timeout: Duration,
-) -> std::collections::HashMap<String, Option<u32>> {
-    use std::collections::HashMap;
-    use std::io::{Read, Write};
-    use std::net::SocketAddr;
-
+) -> HashMap<String, Option<u32>> {
     let mut results: HashMap<String, Option<u32>> = HashMap::new();
     let Some(singbox_bin) = crate::privilege::resolve_singbox_binary() else {
         return results;
@@ -330,10 +346,7 @@ pub async fn probe_singbox_batch(
     let mut outbounds = Vec::new();
     let mut tag_to_id: Vec<(String, String)> = Vec::new();
     for (idx, p) in profiles.iter().enumerate() {
-        if !p.kind.is_singbox()
-            || p.needs_xray_core()
-            || p.payload_kind == crate::model::ProfilePayloadKind::CustomConfig
-        {
+        if p.needs_xray_core() || p.payload_kind == ProfilePayloadKind::CustomConfig {
             continue;
         }
         if let Ok((_, mut ob, _, _)) = crate::parser::singbox_outbound_from_str(&p.data) {
@@ -353,42 +366,52 @@ pub async fn probe_singbox_batch(
     let clash_port = listener.local_addr().map(|a| a.port()).unwrap_or(19091);
     drop(listener);
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "vortex_sb_batch_{}_{}",
-        std::process::id(),
-        now_secs()
-    ));
+    let seq = BATCH_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("vortex_sb_batch_{}_{}", std::process::id(), seq));
     if std::fs::create_dir_all(&tmp_dir).is_err() {
         return results;
     }
+    let _ = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700));
+
+    let mut guard = BatchSingBoxGuard {
+        pid: None,
+        tmp_dir: tmp_dir.clone(),
+    };
+
+    let secret = crate::crypto::generate_secure_token()
+        .map(|z| z.to_string())
+        .unwrap_or_else(|_| format!("vortex-probe-{seq}"));
     let conf_path = tmp_dir.join("probe.json");
-    let cfg = crate::backends::SingBoxBackend::build_probe_config(outbounds, clash_port);
-    if crate::tunnel::write_secret_path(
+    let cfg = crate::backends::SingBoxBackend::build_probe_config(outbounds, clash_port, &secret);
+    if crate::crypto::atomic_write_mode(
         &conf_path,
-        &serde_json::to_string(&cfg).unwrap_or_default(),
+        serde_json::to_string(&cfg).unwrap_or_default().as_bytes(),
+        0o600,
     )
     .is_err()
     {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return results;
     }
 
     let Ok(child) = std::process::Command::new(&singbox_bin)
-        .args(["run", "-c", &conf_path.to_string_lossy()])
+        .args(["run", "-c"])
+        .arg(&conf_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
     else {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return results;
     };
     let pid = child.id();
+    guard.pid = Some(pid);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], clash_port));
     let mut ready = false;
     for _ in 0..30 {
         if !crate::tunnel::proc_alive(pid) {
+            crate::tunnel::reap_pid(pid);
             break;
         }
         if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
@@ -401,24 +424,28 @@ pub async fn probe_singbox_batch(
     if ready {
         let timeout_ms = (timeout.as_millis() as u64).clamp(1500, 10_000);
         let sem = Arc::new(Semaphore::new(12));
+        let secret_arc = Arc::new(secret);
         let mut handles = Vec::new();
         for (tag, id) in tag_to_id {
             let permit = sem.clone().acquire_owned().await.ok();
+            let secret_cl = secret_arc.clone();
             handles.push(tokio::spawn(async move {
                 let _p = permit;
+                let path = format!(
+                    "/proxies/{tag}/delay?timeout={timeout_ms}&url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204"
+                );
                 let delay = tokio::task::spawn_blocking(move || {
-                    let mut stream =
-                        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200))
-                            .ok()?;
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(timeout_ms + 800)));
-                    let req = format!(
-                        "GET /proxies/{tag}/delay?timeout={timeout_ms}&url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204 HTTP/1.1\r\nHost: 127.0.0.1:{clash_port}\r\nConnection: close\r\n\r\n"
-                    );
-                    stream.write_all(req.as_bytes()).ok()?;
-                    let mut buf = Vec::new();
-                    stream.read_to_end(&mut buf).ok()?;
-                    let body_idx = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
-                    let val: serde_json::Value = serde_json::from_slice(&buf[body_idx..]).ok()?;
+                    let (status, body) = crate::tunnel::clash_http_request_on(
+                        clash_port,
+                        Some(&secret_cl),
+                        "GET",
+                        &path,
+                        timeout_ms + 800,
+                    )?;
+                    if !(200..300).contains(&status) {
+                        return None;
+                    }
+                    let val: serde_json::Value = serde_json::from_slice(&body).ok()?;
                     val["delay"].as_u64().map(|d| d as u32)
                 })
                 .await
@@ -434,39 +461,26 @@ pub async fn probe_singbox_batch(
         }
     }
 
-    crate::tunnel::kill_pid(pid);
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    drop(guard);
     results
 }
 
-pub fn default_metrics_path() -> std::path::PathBuf {
+pub fn default_metrics_path() -> PathBuf {
     crate::crypto::user_data_dir().join("metrics.json")
 }
 
-pub fn load_metrics_map() -> std::collections::HashMap<String, NodeMetrics> {
+pub fn load_metrics_map() -> HashMap<String, NodeMetrics> {
     let p = default_metrics_path();
     let Ok(raw) = std::fs::read_to_string(&p) else {
-        return std::collections::HashMap::new();
+        return HashMap::new();
     };
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-pub fn save_metrics_map(
-    map: &std::collections::HashMap<String, NodeMetrics>,
-) -> anyhow::Result<()> {
+pub fn save_metrics_map(map: &HashMap<String, NodeMetrics>) -> anyhow::Result<()> {
     let p = default_metrics_path();
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
-        crate::crypto::fix_file_ownership(parent);
-    }
-    let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(map)?)?;
-    let _ = std::fs::set_permissions(
-        &tmp,
-        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
-    );
-    crate::crypto::fix_file_ownership(&tmp);
-    std::fs::rename(&tmp, &p)?;
+    let json = serde_json::to_string_pretty(map)?;
+    crate::crypto::atomic_write_mode(&p, json.as_bytes(), 0o600)?;
     crate::crypto::fix_file_ownership(&p);
     Ok(())
 }
@@ -474,7 +488,7 @@ pub fn save_metrics_map(
 /// Chooses the optimal node from a candidate list according to selection mode.
 pub fn select_best_node<'a>(
     profiles: &'a [Profile],
-    metrics_map: &std::collections::HashMap<String, NodeMetrics>,
+    metrics_map: &HashMap<String, NodeMetrics>,
     mode: SelectionMode,
     weights: &ScoringWeights,
 ) -> Option<&'a Profile> {
@@ -484,21 +498,17 @@ pub fn select_best_node<'a>(
 
     match mode {
         SelectionMode::Manual => profiles.first(),
-        SelectionMode::FallbackGroup => {
-            // Pick first node with median RTT and loss < 50%
-            profiles
-                .iter()
-                .find(|p| {
-                    if let Some(m) = metrics_map.get(&p.id) {
-                        m.packet_loss_rate() < 0.50 && m.median_rtt().is_some()
-                    } else {
-                        true
-                    }
-                })
-                .or_else(|| profiles.first())
-        }
-        SelectionMode::AutoBest | SelectionMode::LoadBalanceGroup => {
-            // Sort by score ascending (lowest penalty score is best)
+        SelectionMode::FallbackGroup => profiles
+            .iter()
+            .find(|p| {
+                if let Some(m) = metrics_map.get(&p.id) {
+                    m.packet_loss_rate() < 0.50 && m.median_rtt().is_some()
+                } else {
+                    true
+                }
+            })
+            .or_else(|| profiles.first()),
+        SelectionMode::AutoBest => {
             let mut scored: Vec<(&Profile, f64)> = profiles
                 .iter()
                 .map(|p| {
@@ -512,6 +522,30 @@ pub fn select_best_node<'a>(
             scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
             scored.first().map(|(p, _)| *p)
         }
+        SelectionMode::LoadBalanceGroup => {
+            // Round-robin across the healthy top pool (nodes with < 50% packet loss)
+            let mut healthy: Vec<(&Profile, f64)> = profiles
+                .iter()
+                .filter_map(|p| {
+                    if let Some(m) = metrics_map.get(&p.id) {
+                        if m.packet_loss_rate() < 0.50 {
+                            Some((p, m.score(weights)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some((p, 999.0))
+                    }
+                })
+                .collect();
+            if healthy.is_empty() {
+                return profiles.first();
+            }
+            healthy.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            let pool_size = healthy.len().min(3);
+            let idx = LB_CURSOR.fetch_add(1, Ordering::Relaxed) % pool_size;
+            Some(healthy[idx].0)
+        }
     }
 }
 
@@ -522,17 +556,18 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Computes backoff duration with exponential factor and jitter.
+/// Computes backoff duration with exponential factor and jitter (overflow-safe).
 pub fn exponential_backoff_with_jitter(attempt: u32, base_ms: u64, max_ms: u64) -> Duration {
     let factor = 2u64.saturating_pow(attempt.min(6));
-    let raw = (base_ms * factor).min(max_ms);
+    let raw = base_ms.saturating_mul(factor).min(max_ms);
     let jitter = now_secs() % 250;
-    Duration::from_millis(raw + jitter)
+    Duration::from_millis(raw.saturating_add(jitter))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Kind;
 
     #[test]
     fn test_node_metrics_median_and_jitter() {
@@ -552,6 +587,14 @@ mod tests {
     }
 
     #[test]
+    fn test_median_rtt_no_overflow() {
+        let mut m = NodeMetrics::new();
+        m.record_sample(Some(u32::MAX - 10));
+        m.record_sample(Some(u32::MAX - 2));
+        assert_eq!(m.median_rtt(), Some(u32::MAX - 6));
+    }
+
+    #[test]
     fn test_scoring_prefers_lower_latency_and_loss() {
         let weights = ScoringWeights::default();
 
@@ -565,22 +608,16 @@ mod tests {
         m_lossy.record_sample(None);
         m_lossy.record_sample(None);
 
-        let score_good = m_good.score(&weights);
-        let score_lossy = m_lossy.score(&weights);
-
-        assert!(
-            score_good < score_lossy,
-            "Healthy node must score better than lossy node"
-        );
+        assert!(m_good.score(&weights) < m_lossy.score(&weights));
     }
 
     #[test]
-    fn test_select_best_node_auto_best() {
+    fn test_select_best_node_auto_and_load_balance() {
         let p1 = Profile::new("n1", "Node 1", Kind::Vless, "1.1.1.1:443", "");
         let p2 = Profile::new("n2", "Node 2", Kind::Vless, "2.2.2.2:443", "");
-        let profiles = vec![p1.clone(), p2.clone()];
+        let profiles = vec![p1, p2];
 
-        let mut map = std::collections::HashMap::new();
+        let mut map = HashMap::new();
         let mut m1 = NodeMetrics::new();
         m1.record_sample(Some(120));
         map.insert("n1".into(), m1);
@@ -596,12 +633,34 @@ mod tests {
             &ScoringWeights::default(),
         );
         assert_eq!(best.unwrap().id, "n2");
+
+        // LoadBalanceGroup rotates across healthy candidates
+        let first = select_best_node(
+            &profiles,
+            &map,
+            SelectionMode::LoadBalanceGroup,
+            &ScoringWeights::default(),
+        )
+        .unwrap()
+        .id
+        .clone();
+        let second = select_best_node(
+            &profiles,
+            &map,
+            SelectionMode::LoadBalanceGroup,
+            &ScoringWeights::default(),
+        )
+        .unwrap()
+        .id
+        .clone();
+        assert_ne!(first, second);
     }
 
     #[test]
-    fn test_exponential_backoff() {
+    fn test_exponential_backoff_saturating() {
         let d0 = exponential_backoff_with_jitter(0, 1000, 10000);
         let d3 = exponential_backoff_with_jitter(3, 1000, 10000);
         assert!(d3 > d0);
+        let _ = exponential_backoff_with_jitter(10, u64::MAX, u64::MAX);
     }
 }

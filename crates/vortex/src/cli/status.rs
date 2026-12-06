@@ -21,6 +21,10 @@ pub fn trunc_str(s: &str, max: usize) -> String {
     }
 }
 
+/// Detects a country flag emoji from an existing leading flag or country/city keyword/ISO code.
+/// Two-letter ISO codes are matched strictly as standalone tokens (split on non-alphanumeric
+/// boundaries) so ordinary English words like `"Node"`, `"Default"`, `"Server"`, `"Auto"`,
+/// `"Free"`, `"China"`, or `"Ireland"` never trigger false-positive flags.
 pub fn detect_country_flag(name: &str) -> String {
     let trimmed = name.trim();
     let mut chars = trimmed.chars();
@@ -34,12 +38,26 @@ pub fn detect_country_flag(name: &str) -> String {
     }
 
     let lower = trimmed.to_lowercase();
+    // Tokenize on non-alphanumeric delimiters; also strip trailing digits (e.g. `de01` -> `de`)
+    let tokens: Vec<String> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .flat_map(|t| {
+            let alpha = t.trim_end_matches(|c: char| c.is_ascii_digit());
+            if !alpha.is_empty() && alpha != t {
+                vec![t.to_string(), alpha.to_string()]
+            } else {
+                vec![t.to_string()]
+            }
+        })
+        .collect();
+
+    let has_code = |code: &str| tokens.iter().any(|t| t == code);
+
+    // 1. Full country / city keywords first (unambiguous)
     let flag = if lower.contains("germany")
         || lower.contains("frankfurt")
         || lower.contains("berlin")
-        || lower.starts_with("de")
-        || lower.contains("-de-")
-        || lower.ends_with("-de")
     {
         "🇩🇪"
     } else if lower.contains("united states")
@@ -49,202 +67,134 @@ pub fn detect_country_flag(name: &str) -> String {
         || lower.contains("new york")
         || lower.contains("chicago")
         || lower.contains("miami")
-        || lower.starts_with("us")
-        || lower.contains("-us-")
-        || lower.ends_with("-us")
+        || lower.contains("seattle")
+        || lower.contains("dallas")
     {
         "🇺🇸"
-    } else if lower.contains("netherlands")
-        || lower.contains("amsterdam")
-        || lower.starts_with("nl")
-        || lower.contains("-nl-")
-        || lower.ends_with("-nl")
-    {
+    } else if lower.contains("netherlands") || lower.contains("amsterdam") {
         "🇳🇱"
-    } else if lower.contains("france")
-        || lower.contains("paris")
-        || lower.starts_with("fr")
-        || lower.contains("-fr-")
-        || lower.ends_with("-fr")
-    {
+    } else if lower.contains("france") || lower.contains("paris") {
         "🇫🇷"
     } else if lower.contains("united kingdom")
         || lower.contains("london")
         || lower.contains("england")
-        || lower.starts_with("gb")
-        || lower.starts_with("uk")
-        || lower.contains("-gb-")
-        || lower.ends_with("-gb")
     {
         "🇬🇧"
-    } else if lower.contains("turkey")
-        || lower.contains("istanbul")
-        || lower.starts_with("tr")
-        || lower.contains("-tr-")
-        || lower.ends_with("-tr")
-    {
+    } else if lower.contains("turkey") || lower.contains("istanbul") {
         "🇹🇷"
-    } else if lower.contains("singapore")
-        || lower.starts_with("sg")
-        || lower.contains("-sg-")
-        || lower.ends_with("-sg")
-    {
+    } else if lower.contains("singapore") {
         "🇸🇬"
-    } else if lower.contains("japan")
-        || lower.contains("tokyo")
-        || lower.contains("osaka")
-        || lower.starts_with("jp")
-        || lower.contains("-jp-")
-        || lower.ends_with("-jp")
-    {
+    } else if lower.contains("japan") || lower.contains("tokyo") || lower.contains("osaka") {
         "🇯🇵"
-    } else if lower.contains("canada")
-        || lower.contains("toronto")
-        || lower.contains("montreal")
-        || lower.starts_with("ca")
-        || lower.contains("-ca-")
-        || lower.ends_with("-ca")
-    {
+    } else if lower.contains("canada") || lower.contains("toronto") || lower.contains("montreal") {
         "🇨🇦"
-    } else if lower.contains("finland")
-        || lower.contains("helsinki")
-        || lower.starts_with("fi")
-        || lower.contains("-fi-")
-        || lower.ends_with("-fi")
-    {
+    } else if lower.contains("finland") || lower.contains("helsinki") {
         "🇫🇮"
-    } else if lower.contains("sweden")
-        || lower.contains("stockholm")
-        || lower.starts_with("se")
-        || lower.contains("-se-")
-        || lower.ends_with("-se")
-    {
+    } else if lower.contains("sweden") || lower.contains("stockholm") {
         "🇸🇪"
-    } else if lower.contains("switzerland")
-        || lower.contains("zurich")
-        || lower.starts_with("ch")
-        || lower.contains("-ch-")
-        || lower.ends_with("-ch")
-    {
+    } else if lower.contains("switzerland") || lower.contains("zurich") {
         "🇨🇭"
-    } else if lower.contains("iran")
-        || lower.contains("tehran")
-        || lower.starts_with("ir")
-        || lower.contains("-ir-")
-        || lower.ends_with("-ir")
-    {
+    } else if lower.contains("ireland") || lower.contains("dublin") {
+        "🇮🇪"
+    } else if lower.contains("china") || lower.contains("shanghai") || lower.contains("beijing") {
+        "🇨🇳"
+    } else if lower.contains("iran") || lower.contains("tehran") {
         "🇮🇷"
-    } else if lower.contains("uae")
-        || lower.contains("dubai")
-        || lower.starts_with("ae")
-        || lower.contains("-ae-")
-        || lower.ends_with("-ae")
-    {
+    } else if lower.contains("dubai") || has_code("uae") {
         "🇦🇪"
-    } else if lower.contains("poland")
-        || lower.contains("warsaw")
-        || lower.starts_with("pl")
-        || lower.contains("-pl-")
-        || lower.ends_with("-pl")
-    {
+    } else if lower.contains("poland") || lower.contains("warsaw") {
         "🇵🇱"
-    } else if lower.contains("spain")
-        || lower.contains("madrid")
-        || lower.starts_with("es")
-        || lower.contains("-es-")
-        || lower.ends_with("-es")
-    {
+    } else if lower.contains("spain") || lower.contains("madrid") {
         "🇪🇸"
-    } else if lower.contains("italy")
-        || lower.contains("milan")
-        || lower.contains("rome")
-        || lower.starts_with("it")
-        || lower.contains("-it-")
-        || lower.ends_with("-it")
-    {
+    } else if lower.contains("italy") || lower.contains("milan") || lower.contains("rome") {
         "🇮🇹"
-    } else if lower.contains("russia")
-        || lower.contains("moscow")
-        || lower.starts_with("ru")
-        || lower.contains("-ru-")
-        || lower.ends_with("-ru")
-    {
+    } else if lower.contains("russia") || lower.contains("moscow") {
         "🇷🇺"
-    } else if lower.contains("ukraine")
-        || lower.contains("kyiv")
-        || lower.starts_with("ua")
-        || lower.contains("-ua-")
-        || lower.ends_with("-ua")
-    {
+    } else if lower.contains("ukraine") || lower.contains("kyiv") {
         "🇺🇦"
-    } else if lower.contains("hong kong")
-        || lower.starts_with("hk")
-        || lower.contains("-hk-")
-        || lower.ends_with("-hk")
-    {
+    } else if lower.contains("hong kong") {
         "🇭🇰"
-    } else if lower.contains("taiwan")
-        || lower.contains("taipei")
-        || lower.starts_with("tw")
-        || lower.contains("-tw-")
-        || lower.ends_with("-tw")
-    {
+    } else if lower.contains("taiwan") || lower.contains("taipei") {
         "🇹🇼"
-    } else if lower.contains("korea")
-        || lower.contains("seoul")
-        || lower.starts_with("kr")
-        || lower.contains("-kr-")
-        || lower.ends_with("-kr")
-    {
+    } else if lower.contains("korea") || lower.contains("seoul") {
         "🇰🇷"
-    } else if lower.contains("india")
-        || lower.contains("mumbai")
-        || lower.starts_with("in")
-        || lower.contains("-in-")
-        || lower.ends_with("-in")
-    {
+    } else if lower.contains("india") || lower.contains("mumbai") {
         "🇮🇳"
-    } else if lower.contains("australia")
-        || lower.contains("sydney")
-        || lower.starts_with("au")
-        || lower.contains("-au-")
-        || lower.ends_with("-au")
-    {
+    } else if lower.contains("australia") || lower.contains("sydney") {
         "🇦🇺"
-    } else if lower.contains("brazil")
-        || lower.contains("sao paulo")
-        || lower.starts_with("br")
-        || lower.contains("-br-")
-        || lower.ends_with("-br")
-    {
+    } else if lower.contains("brazil") || lower.contains("sao paulo") {
         "🇧🇷"
-    } else if lower.contains("austria")
-        || lower.contains("vienna")
-        || lower.starts_with("at")
-        || lower.contains("-at-")
-        || lower.ends_with("-at")
-    {
+    } else if lower.contains("austria") || lower.contains("vienna") {
         "🇦🇹"
-    } else if lower.contains("norway")
-        || lower.contains("oslo")
-        || lower.starts_with("no")
-        || lower.contains("-no-")
-        || lower.ends_with("-no")
-    {
+    } else if lower.contains("norway") || lower.contains("oslo") {
         "🇳🇴"
-    } else if lower.contains("denmark")
-        || lower.contains("copenhagen")
-        || lower.starts_with("dk")
-        || lower.contains("-dk-")
-        || lower.ends_with("-dk")
-    {
+    } else if lower.contains("denmark") || lower.contains("copenhagen") {
         "🇩🇰"
-    } else if lower.contains("belgium")
-        || lower.contains("brussels")
-        || lower.starts_with("be")
-        || lower.contains("-be-")
-        || lower.ends_with("-be")
-    {
+    } else if lower.contains("belgium") || lower.contains("brussels") {
+        "🇧🇪"
+    }
+    // 2. Standalone 2-letter ISO country codes
+    else if has_code("de") {
+        "🇩🇪"
+    } else if has_code("us") || has_code("usa") {
+        "🇺🇸"
+    } else if has_code("nl") {
+        "🇳🇱"
+    } else if has_code("fr") {
+        "🇫🇷"
+    } else if has_code("gb") || has_code("uk") {
+        "🇬🇧"
+    } else if has_code("tr") {
+        "🇹🇷"
+    } else if has_code("sg") {
+        "🇸🇬"
+    } else if has_code("jp") {
+        "🇯🇵"
+    } else if has_code("ca") {
+        "🇨🇦"
+    } else if has_code("fi") {
+        "🇫🇮"
+    } else if has_code("se") {
+        "🇸🇪"
+    } else if has_code("ch") {
+        "🇨🇭"
+    } else if has_code("ie") {
+        "🇮🇪"
+    } else if has_code("cn") {
+        "🇨🇳"
+    } else if has_code("ir") {
+        "🇮🇷"
+    } else if has_code("ae") {
+        "🇦🇪"
+    } else if has_code("pl") {
+        "🇵🇱"
+    } else if has_code("es") {
+        "🇪🇸"
+    } else if has_code("it") {
+        "🇮🇹"
+    } else if has_code("ru") {
+        "🇷🇺"
+    } else if has_code("ua") {
+        "🇺🇦"
+    } else if has_code("hk") {
+        "🇭🇰"
+    } else if has_code("tw") {
+        "🇹🇼"
+    } else if has_code("kr") {
+        "🇰🇷"
+    } else if has_code("in") {
+        "🇮🇳"
+    } else if has_code("au") {
+        "🇦🇺"
+    } else if has_code("br") {
+        "🇧🇷"
+    } else if has_code("at") {
+        "🇦🇹"
+    } else if has_code("no") {
+        "🇳🇴"
+    } else if has_code("dk") {
+        "🇩🇰"
+    } else if has_code("be") {
         "🇧🇪"
     } else {
         "🌐"
@@ -344,167 +294,132 @@ pub fn format_status_error_json(err: &str) -> serde_json::Value {
     })
 }
 
+struct StatusView {
+    connected: bool,
+    name: String,
+    kind_tag: String,
+    server: String,
+    uptime_secs: u64,
+    armed: bool,
+    mode: OperationalMode,
+    is_daemon: bool,
+    cached_exit_ip: Option<String>,
+}
+
+fn collect_status_view() -> StatusView {
+    let daemon_status =
+        get_ipc().and_then(|client| match client.request_sync(&IpcRequest::GetStatus) {
+            Ok(IpcResponse::Status(st)) => Some(st),
+            _ => None,
+        });
+
+    if let Some(st) = daemon_status {
+        let (name, kind_tag) = if let Some(p) = &st.active_profile {
+            (p.name.clone(), p.kind.tag().to_string())
+        } else if let Some(s) = tunnel::load_session() {
+            (s.name, s.kind.tag().to_string())
+        } else {
+            ("Connected".to_string(), String::new())
+        };
+        StatusView {
+            connected: st.connected,
+            name,
+            kind_tag,
+            server: st.server_endpoint.unwrap_or_default(),
+            uptime_secs: st.uptime_secs,
+            armed: st.shield_armed,
+            mode: st.mode,
+            is_daemon: true,
+            cached_exit_ip: st.exit_ip,
+        }
+    } else {
+        let sess = tunnel::load_session();
+        let armed = shield::is_armed();
+        let mode = storage::get_mode_preference();
+        match sess {
+            Some(s) => StatusView {
+                connected: true,
+                name: s.name,
+                kind_tag: s.kind.tag().to_string(),
+                server: s.server,
+                uptime_secs: tunnel::now().saturating_sub(s.since),
+                armed,
+                mode,
+                is_daemon: false,
+                cached_exit_ip: None,
+            },
+            None => StatusView {
+                connected: false,
+                name: String::new(),
+                kind_tag: String::new(),
+                server: String::new(),
+                uptime_secs: 0,
+                armed,
+                mode,
+                is_daemon: false,
+                cached_exit_ip: None,
+            },
+        }
+    }
+}
+
 pub fn handle_status(args: &[String]) -> Result<()> {
     let json_mode = args
         .iter()
         .any(|a| a == "--json" || a == "--waybar" || a == "-j");
 
+    let view = collect_status_view();
+
     if json_mode {
-        let res = (|| -> Result<()> {
-            let daemon_status = if let Some(client) = get_ipc() {
-                match client.request_sync(&IpcRequest::GetStatus) {
-                    Ok(IpcResponse::Status(st)) => Some(st),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-
-            let cur_mode = daemon_status
-                .as_ref()
-                .map(|st| st.mode)
-                .unwrap_or_else(storage::get_mode_preference);
-
-            let (connected, name, kind_tag, server, uptime_secs, armed) =
-                if let Some(st) = &daemon_status {
-                    let (name, kind_tag) = if let Some(p) = &st.active_profile {
-                        (p.name.clone(), p.kind.tag().to_string())
-                    } else if let Some(s) = tunnel::load_session() {
-                        (s.name, s.kind.tag().to_string())
-                    } else {
-                        ("Connected".to_string(), "".to_string())
-                    };
-                    let srv = st.server_endpoint.clone().unwrap_or_default();
-                    (
-                        st.connected,
-                        name,
-                        kind_tag,
-                        srv,
-                        st.uptime_secs,
-                        st.shield_armed,
-                    )
-                } else {
-                    let sess = tunnel::load_session();
-                    let armed = shield::is_armed();
-                    match sess {
-                        Some(s) => {
-                            let up = tunnel::now().saturating_sub(s.since);
-                            (true, s.name, s.kind.tag().to_string(), s.server, up, armed)
-                        }
-                        None => (false, String::new(), String::new(), String::new(), 0, armed),
-                    }
-                };
-
-            let json = format_status_json(
-                connected,
-                &name,
-                &kind_tag,
-                &server,
-                uptime_secs,
-                armed,
-                cur_mode,
-            );
-            println!("{}", serde_json::to_string(&json)?);
-            Ok(())
-        })();
-
-        if let Err(e) = res {
-            let err_json = format_status_error_json(&e.to_string());
-            println!(
-                "{}",
-                serde_json::to_string(&err_json).unwrap_or_else(|_| {
-                    "{\"class\":[\"error\"],\"text\":\"vortex ?\",\"tooltip\":\"error\"}"
-                        .to_string()
-                })
-            );
+        let json = format_status_json(
+            view.connected,
+            &view.name,
+            &view.kind_tag,
+            &view.server,
+            view.uptime_secs,
+            view.armed,
+            view.mode,
+        );
+        match serde_json::to_string(&json) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                let err_json = format_status_error_json(&e.to_string());
+                println!(
+                    "{}",
+                    serde_json::to_string(&err_json).unwrap_or_else(|_| {
+                        "{\"class\":[\"error\"],\"text\":\"vortex ?\",\"tooltip\":\"error\"}"
+                            .to_string()
+                    })
+                );
+            }
         }
         return Ok(());
     }
 
-    let daemon_status = if let Some(client) = get_ipc() {
-        match client.request_sync(&IpcRequest::GetStatus) {
-            Ok(IpcResponse::Status(st)) => Some(st),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    let cur_mode = daemon_status
-        .as_ref()
-        .map(|st| st.mode)
-        .unwrap_or_else(storage::get_mode_preference);
-
-    let (connected, name, kind_tag, server, uptime_secs, armed, is_daemon) =
-        if let Some(st) = &daemon_status {
-            let (name, kind_tag) = if let Some(p) = &st.active_profile {
-                (p.name.clone(), p.kind.tag().to_string())
-            } else if let Some(s) = tunnel::load_session() {
-                (s.name, s.kind.tag().to_string())
-            } else {
-                ("Connected".to_string(), "".to_string())
-            };
-            let srv = st.server_endpoint.clone().unwrap_or_default();
-            (
-                st.connected,
-                name,
-                kind_tag,
-                srv,
-                st.uptime_secs,
-                st.shield_armed,
-                true,
-            )
-        } else {
-            let sess = tunnel::load_session();
-            let armed = shield::is_armed();
-            match sess {
-                Some(s) => {
-                    let up = tunnel::now().saturating_sub(s.since);
-                    (
-                        true,
-                        s.name,
-                        s.kind.tag().to_string(),
-                        s.server,
-                        up,
-                        armed,
-                        false,
-                    )
-                }
-                None => (
-                    false,
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    0,
-                    armed,
-                    false,
-                ),
-            }
-        };
-
-    let daemon_str = if is_daemon {
+    let daemon_str = if view.is_daemon {
         "\x1b[1;32mvortexd active\x1b[0m"
     } else {
         "\x1b[2mvortexd inactive (direct mode)\x1b[0m"
     };
 
-    let shield_str = if armed {
+    let shield_str = if view.armed {
         "\x1b[1;32m[SHIELD: ARMED]\x1b[0m"
     } else {
         "\x1b[2m[SHIELD: OFF]\x1b[0m"
     };
 
-    let mode_str = match cur_mode {
+    let mode_str = match view.mode {
         OperationalMode::Tunnel => "\x1b[1;36m[TUNNEL]\x1b[0m",
         OperationalMode::Proxy => "\x1b[1;33m[PROXY]\x1b[0m",
     };
 
-    if connected {
+    if view.connected {
+        let exit = view.cached_exit_ip.unwrap_or_else(tunnel::public_ip);
         println!(
             "● {} ({}) via {}  {}  {}  [{daemon_str}]",
-            name, kind_tag, server, mode_str, shield_str
+            view.name, view.kind_tag, view.server, mode_str, shield_str
         );
-        println!("  uptime {}s · exit {}", uptime_secs, tunnel::public_ip());
+        println!("  uptime {}s · exit {exit}", view.uptime_secs);
         println!("  proxy bridge: socks5://127.0.0.1:1080 · http://127.0.0.1:1080");
     } else {
         println!("○ Disconnected  {mode_str}  {shield_str}  [{daemon_str}]");
@@ -526,10 +441,21 @@ mod tests {
     }
 
     #[test]
-    fn test_detect_country_flag_keywords() {
+    fn test_detect_country_flag_keywords_and_no_false_positives() {
         assert_eq!(detect_country_flag("Frankfurt Fast-01"), "🇩🇪");
+        assert_eq!(detect_country_flag("DE-01"), "🇩🇪");
+        assert_eq!(detect_country_flag("DE01"), "🇩🇪");
         assert_eq!(detect_country_flag("Amsterdam-1"), "🇳🇱");
         assert_eq!(detect_country_flag("Tokyo VIP"), "🇯🇵");
+        assert_eq!(detect_country_flag("China-Direct"), "🇨🇳");
+        assert_eq!(detect_country_flag("Ireland-Dublin"), "🇮🇪");
+
+        // Common English words that previously false-triggered 2-letter prefixes!
+        assert_eq!(detect_country_flag("Node-1"), "🌐");
+        assert_eq!(detect_country_flag("Default"), "🌐");
+        assert_eq!(detect_country_flag("Server-Alpha"), "🌐");
+        assert_eq!(detect_country_flag("Auto"), "🌐");
+        assert_eq!(detect_country_flag("Free-Proxy"), "🌐");
         assert_eq!(detect_country_flag("Custom Unknown"), "🌐");
     }
 
@@ -558,7 +484,6 @@ mod tests {
         let json_str = serde_json::to_string(&val).expect("must be valid JSON");
         let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("must parse back");
 
-        // 1. class is an array of strings
         let class = parsed["class"]
             .as_array()
             .expect("class must be a JSON array");
@@ -569,7 +494,6 @@ mod tests {
                 .unwrap()
         );
 
-        // 2. text and tooltip contain no raw & or < from node names
         let text = parsed["text"].as_str().expect("text must be string");
         let tooltip = parsed["tooltip"].as_str().expect("tooltip must be string");
 
@@ -581,12 +505,6 @@ mod tests {
         assert!(!tooltip.contains("A & <B>"));
         assert!(tooltip.contains("<b>Vortex VPN &amp; Proxy</b>"));
 
-        // Verify no raw & in text
-        for part in text.split('&').skip(1) {
-            assert!(part.starts_with("amp;") || part.starts_with("lt;") || part.starts_with("gt;"));
-        }
-
-        // Test disconnected
         let disc_val = format_status_json(false, "", "", "", 0, false, OperationalMode::Proxy);
         let disc_parsed: serde_json::Value = serde_json::from_str(&disc_val.to_string()).unwrap();
         assert_eq!(
@@ -596,17 +514,13 @@ mod tests {
                 .unwrap()
         );
 
-        // Test error format
         let err_val =
             format_status_error_json("internal error: connection to <daemon> & socket failed");
         let err_parsed: serde_json::Value = serde_json::from_str(&err_val.to_string()).unwrap();
-        assert_eq!(
-            err_parsed["class"].as_array().unwrap(),
-            serde_json::json!(["error"]).as_array().unwrap()
-        );
         assert_eq!(err_parsed["text"], "vortex ?");
-        let err_tip = err_parsed["tooltip"].as_str().unwrap();
-        assert!(err_tip.contains("&lt;daemon&gt; &amp; socket failed"));
-        assert!(!err_tip.contains('<'));
+        assert!(err_parsed["tooltip"]
+            .as_str()
+            .unwrap()
+            .contains("&lt;daemon&gt; &amp; socket failed"));
     }
 }

@@ -4,8 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
-description = "Background daemon service for Vortex VPN/proxy manager"
+description = "Lightweight background daemon service for Vortex (Xray-core & sing-box)"
 
 [[bin]]
 name = "vortexd"
@@ -13,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 vortex-core = { path = "../vortex-core" }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 anyhow = "1"

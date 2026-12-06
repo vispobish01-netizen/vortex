@@ -10,9 +10,16 @@ use std::process::Command;
 pub const DEFAULT_XRAY_TUN_IFACE: &str = "vx0";
 pub const DEFAULT_XRAY_PROXY_PORT: u16 = 1080;
 
-/// Extracts server host/IP strings embedded in an Xray JSON config or outbound.
+/// Extracts all server host/IP strings embedded in an Xray JSON config or outbound.
 pub fn extract_xray_outbound_hosts(val: &Value) -> Vec<String> {
     let mut hosts = Vec::new();
+    let mut push_host = |addr: &str| {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() && !hosts.iter().any(|h| h == trimmed) {
+            hosts.push(trimmed.to_string());
+        }
+    };
+
     let mut collect_ob = |ob: &Value| {
         let proto = ob
             .get("protocol")
@@ -21,22 +28,22 @@ pub fn extract_xray_outbound_hosts(val: &Value) -> Vec<String> {
         if matches!(proto, "freedom" | "blackhole" | "dns" | "loopback") {
             return;
         }
-        if let Some(addr) = ob["settings"]["vnext"]
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|v| v["address"].as_str())
-            .or_else(|| {
-                ob["settings"]["servers"]
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(|s| s["address"].as_str())
-            })
-            .or_else(|| ob["settings"]["address"].as_str())
-        {
-            let trimmed = addr.trim();
-            if !trimmed.is_empty() && !hosts.iter().any(|h| h == trimmed) {
-                hosts.push(trimmed.to_string());
+        if let Some(arr) = ob["settings"]["vnext"].as_array() {
+            for v in arr {
+                if let Some(addr) = v["address"].as_str() {
+                    push_host(addr);
+                }
             }
+        }
+        if let Some(arr) = ob["settings"]["servers"].as_array() {
+            for s in arr {
+                if let Some(addr) = s["address"].as_str() {
+                    push_host(addr);
+                }
+            }
+        }
+        if let Some(addr) = ob["settings"]["address"].as_str() {
+            push_host(addr);
         }
     };
 
@@ -71,7 +78,29 @@ fn extract_primary_xray_outbound(val: &Value) -> Option<Value> {
     None
 }
 
-/// Generates valid Xray outbound settings for a Profile
+fn decode_vmess_json(uri: &str) -> Option<Value> {
+    let body = uri.trim().strip_prefix("vmess://")?;
+    let body = body.split('#').next().unwrap_or(body).trim();
+    if body.contains('@') {
+        return None;
+    }
+    let decoded = crate::parser::decode_base64_flexible(body).ok()?;
+    let val: Value = serde_json::from_slice(&decoded).ok()?;
+    if val.is_object() {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn vmess_str<'a>(val: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    val.and_then(|v| v.get(key))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Generates valid Xray outbound settings for a Profile.
 pub fn generate_xray_outbound(p: &Profile) -> Result<Value> {
     let trimmed_data = p.data.trim();
     // Preserve custom Xray outbound / config JSON losslessly when present
@@ -87,15 +116,30 @@ pub fn generate_xray_outbound(p: &Profile) -> Result<Value> {
     let (host, port_opt) = parse_endpoint(&p.server);
     let port = p.port.or(port_opt).unwrap_or(443);
 
+    let vmess_json = if p.kind == Kind::Vmess {
+        decode_vmess_json(&p.data)
+    } else {
+        None
+    };
+
     // Stream settings (transport and security)
-    let stream_settings = generate_stream_settings(p)?;
+    let stream_settings = generate_stream_settings(p, vmess_json.as_ref())?;
 
     let outbound = match p.kind {
         Kind::Vless => {
-            let uuid = extract_credential_from_uri(&p.data).unwrap_or_else(|| p.id.clone());
+            let uuid = extract_credential_from_uri(&p.data)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("VLESS profile '{}' is missing UUID", p.name))?;
             let encryption = extract_query_param(&p.data, "encryption")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    p.post_quantum
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| s.starts_with("mlkem768") || s.contains('.'))
+                        .map(String::from)
+                })
                 .unwrap_or_else(|| "none".to_string());
             let allow_vision = matches!(p.transport, Transport::Tcp | Transport::Unknown)
                 && matches!(
@@ -133,7 +177,21 @@ pub fn generate_xray_outbound(p: &Profile) -> Result<Value> {
             })
         }
         Kind::Vmess => {
-            let uuid = extract_credential_from_uri(&p.data).unwrap_or_else(|| p.id.clone());
+            let uuid = vmess_str(vmess_json.as_ref(), "id")
+                .map(String::from)
+                .or_else(|| extract_credential_from_uri(&p.data))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("VMess profile '{}' is missing UUID", p.name))?;
+            let alter_id = vmess_json
+                .as_ref()
+                .and_then(|v| v.get("aid"))
+                .and_then(|a| {
+                    a.as_u64()
+                        .or_else(|| a.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                })
+                .unwrap_or(0);
+            let security = vmess_str(vmess_json.as_ref(), "scy").unwrap_or("auto");
+
             json!({
                 "tag": "proxy",
                 "protocol": "vmess",
@@ -143,8 +201,8 @@ pub fn generate_xray_outbound(p: &Profile) -> Result<Value> {
                         "port": port,
                         "users": [{
                             "id": uuid,
-                            "alterId": 0,
-                            "security": "auto"
+                            "alterId": alter_id,
+                            "security": security
                         }]
                     }]
                 },
@@ -152,7 +210,11 @@ pub fn generate_xray_outbound(p: &Profile) -> Result<Value> {
             })
         }
         Kind::Trojan => {
-            let password = extract_credential_from_uri(&p.data).unwrap_or_else(|| p.id.clone());
+            let password = extract_full_userinfo_from_uri(&p.data)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Trojan profile '{}' is missing password", p.name)
+                })?;
             json!({
                 "tag": "proxy",
                 "protocol": "trojan",
@@ -167,28 +229,38 @@ pub fn generate_xray_outbound(p: &Profile) -> Result<Value> {
             })
         }
         Kind::Ss => {
-            let (method, password) = extract_shadowsocks_auth(&p.data)
-                .unwrap_or_else(|| ("chacha20-ietf-poly1305".to_string(), p.id.clone()));
+            let (method, password) = extract_shadowsocks_auth(&p.data).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Shadowsocks profile '{}' is missing method or password",
+                    p.name
+                )
+            })?;
+            let mut srv = json!({
+                "address": host,
+                "port": port,
+                "method": method,
+                "password": password
+            });
+            if matches!(
+                extract_query_param(&p.data, "uot").as_deref(),
+                Some("1") | Some("true")
+            ) {
+                srv["uot"] = json!(true);
+            }
             json!({
                 "tag": "proxy",
                 "protocol": "shadowsocks",
                 "settings": {
-                    "servers": [{
-                        "address": host,
-                        "port": port,
-                        "method": method,
-                        "password": password,
-                        "uot": true
-                    }]
+                    "servers": [srv]
                 },
                 "streamSettings": stream_settings
             })
         }
-        Kind::Hy2 => {
-            bail!("Hysteria2 is handled by sing-box or native hysteria2, not Xray-core");
+        Kind::Hy2 | Kind::Tuic | Kind::AnyTls => {
+            bail!("{} is handled by sing-box, not Xray-core", p.kind.tag());
         }
         Kind::Xray => {
-            if let Ok(mut val) = serde_json::from_str::<Value>(&p.data) {
+            if let Ok(mut val) = serde_json::from_str::<Value>(trimmed_data) {
                 if val.get("tag").is_none() {
                     val["tag"] = json!("proxy");
                 }
@@ -197,7 +269,6 @@ pub fn generate_xray_outbound(p: &Profile) -> Result<Value> {
                 bail!("Xray profile data must be valid JSON or standard proxy URI");
             }
         }
-        _ => bail!("Unsupported protocol {:?} for Xray backend", p.kind),
     };
 
     Ok(outbound)
@@ -250,8 +321,67 @@ fn resolve_fragment_settings(p: &Profile) -> Option<Value> {
     }))
 }
 
-/// Generates Xray streamSettings (network, security, TLS/REALITY settings)
-fn generate_stream_settings(p: &Profile) -> Result<Value> {
+/// Builds the full Xray outbounds array, attaching a proper `fragment` freedom outbound
+/// + `sockopt.dialerProxy = "fragment"` chain whenever TLS fragmentation is active.
+fn build_xray_outbounds(p: &Profile, egress_iface: Option<&str>) -> Result<Vec<Value>> {
+    let mut proxy_ob = generate_xray_outbound(p)?;
+    let mut outbounds = Vec::new();
+
+    let sec = proxy_ob
+        .get("streamSettings")
+        .and_then(|s| s.get("security"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("none");
+
+    let mut frag_outbound = None;
+    if (sec == "tls" || sec == "reality") && !has_dialer_proxy(&proxy_ob) {
+        if let Some(frag) = resolve_fragment_settings(p) {
+            if let Some(ob_obj) = proxy_ob.as_object_mut() {
+                let stream = ob_obj
+                    .entry("streamSettings")
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if let Some(stream_obj) = stream.as_object_mut() {
+                    let sockopt = stream_obj
+                        .entry("sockopt")
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if let Some(so) = sockopt.as_object_mut() {
+                        so.insert("dialerProxy".to_string(), json!("fragment"));
+                    }
+                }
+            }
+            frag_outbound = Some(json!({
+                "tag": "fragment",
+                "protocol": "freedom",
+                "settings": {
+                    "domainStrategy": "UseIP",
+                    "fragment": frag
+                }
+            }));
+        }
+    }
+
+    outbounds.push(proxy_ob);
+    if let Some(frag_ob) = frag_outbound {
+        outbounds.push(frag_ob);
+    }
+    outbounds.push(json!({
+        "tag": "direct",
+        "protocol": "freedom",
+        "settings": {
+            "domainStrategy": "UseIP"
+        }
+    }));
+    outbounds.push(json!({
+        "tag": "block",
+        "protocol": "blackhole"
+    }));
+
+    apply_sockopt_interface(&mut outbounds, egress_iface);
+    Ok(outbounds)
+}
+
+/// Generates Xray streamSettings (network, security, TLS/REALITY settings).
+fn generate_stream_settings(p: &Profile, vmess_json: Option<&Value>) -> Result<Value> {
     let mut stream = json!({});
 
     // Network / Transport
@@ -262,21 +392,39 @@ fn generate_stream_settings(p: &Profile) -> Result<Value> {
         Transport::Grpc => "grpc",
         Transport::H2 => "h2",
         Transport::HttpUpgrade => "httpupgrade",
-        Transport::Tcp | Transport::Unknown => "tcp",
+        Transport::Tcp | Transport::Unknown => match vmess_str(vmess_json, "net") {
+            Some("ws") => "ws",
+            Some("grpc") => "grpc",
+            Some("h2") => "h2",
+            Some("httpupgrade") => "httpupgrade",
+            Some("xhttp") | Some("splithttp") => "xhttp",
+            Some("quic") => "quic",
+            _ => "tcp",
+        },
         Transport::Quic | Transport::Udp => "quic",
     };
     stream["network"] = json!(network);
 
+    let get_path = || {
+        extract_query_param(&p.data, "path")
+            .or_else(|| vmess_str(vmess_json, "path").map(String::from))
+            .unwrap_or_else(|| "/".to_string())
+    };
+    let get_host = || {
+        extract_query_param(&p.data, "host")
+            .or_else(|| vmess_str(vmess_json, "host").map(String::from))
+            .or_else(|| p.sni.clone())
+    };
+
     // Transport specific settings
-    match p.transport {
-        Transport::Xhttp => {
+    match network {
+        "xhttp" => {
             let mode = extract_query_param(&p.data, "mode").unwrap_or_else(|| "auto".to_string());
             let mut xhttp_settings = json!({
-                "mode": mode
+                "mode": mode,
+                "path": get_path(),
             });
-            let path = extract_query_param(&p.data, "path").unwrap_or_else(|| "/".to_string());
-            xhttp_settings["path"] = json!(path);
-            if let Some(host) = extract_query_param(&p.data, "host").or_else(|| p.sni.clone()) {
+            if let Some(host) = get_host() {
                 xhttp_settings["host"] = json!(host);
             }
             if let Some(extra) = extract_query_param(&p.data, "extra") {
@@ -286,45 +434,41 @@ fn generate_stream_settings(p: &Profile) -> Result<Value> {
             }
             stream["xhttpSettings"] = xhttp_settings;
         }
-        Transport::Xdrive => {
+        "xdrive" => {
             if let Some(extra) = extract_query_param(&p.data, "extra") {
                 if let Ok(extra_val) = serde_json::from_str::<Value>(&extra) {
                     stream["xdriveSettings"] = extra_val;
                 }
             }
         }
-        Transport::HttpUpgrade => {
-            let path = extract_query_param(&p.data, "path").unwrap_or_else(|| "/".to_string());
-            let host = extract_query_param(&p.data, "host").or_else(|| p.sni.clone());
-            let mut hu = json!({ "path": path });
-            if let Some(h) = host {
+        "httpupgrade" => {
+            let mut hu = json!({ "path": get_path() });
+            if let Some(h) = get_host() {
                 hu["host"] = json!(h);
             }
             stream["httpupgradeSettings"] = hu;
         }
-        Transport::Ws => {
-            let path = extract_query_param(&p.data, "path").unwrap_or_else(|| "/".to_string());
-            let host = extract_query_param(&p.data, "host").or_else(|| p.sni.clone());
-            let mut ws_settings = json!({ "path": path });
-            if let Some(h) = host {
+        "ws" => {
+            let mut ws_settings = json!({ "path": get_path() });
+            if let Some(h) = get_host() {
                 ws_settings["headers"] = json!({ "Host": h });
             }
             stream["wsSettings"] = ws_settings;
         }
-        Transport::Grpc => {
+        "grpc" => {
             let service_name = extract_query_param(&p.data, "serviceName")
                 .or_else(|| extract_query_param(&p.data, "path"))
+                .or_else(|| vmess_str(vmess_json, "path").map(String::from))
                 .unwrap_or_default();
             stream["grpcSettings"] = json!({
                 "serviceName": service_name,
                 "multiMode": false
             });
         }
-        Transport::H2 => {
-            let path = extract_query_param(&p.data, "path").unwrap_or_else(|| "/".to_string());
-            let host = extract_query_param(&p.data, "host").or_else(|| p.sni.clone());
+        "h2" => {
+            let host = get_host();
             stream["httpSettings"] = json!({
-                "path": path,
+                "path": get_path(),
                 "host": host.map(|h| vec![h]).unwrap_or_default()
             });
         }
@@ -339,7 +483,11 @@ fn generate_stream_settings(p: &Profile) -> Result<Value> {
         Security::Unknown => {
             if p.data.contains("security=reality") {
                 "reality"
-            } else if p.data.contains("security=tls") || p.data.contains("tls=1") {
+            } else if p.data.contains("security=tls")
+                || p.data.contains("tls=1")
+                || vmess_str(vmess_json, "tls")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("tls") || t == "1")
+            {
                 "tls"
             } else {
                 "none"
@@ -399,19 +547,33 @@ fn generate_stream_settings(p: &Profile) -> Result<Value> {
             .sni
             .clone()
             .or_else(|| extract_query_param(&p.data, "sni"))
+            .or_else(|| vmess_str(vmess_json, "sni").map(String::from))
+            .or_else(|| vmess_str(vmess_json, "host").map(String::from))
             .unwrap_or(host);
         let fp = p
             .fingerprint
             .clone()
             .or_else(|| extract_query_param(&p.data, "fp"))
+            .or_else(|| vmess_str(vmess_json, "fp").map(String::from))
             .unwrap_or_else(|| "chrome".to_string());
 
-        let mut alpn = Vec::new();
+        let mut alpn: Vec<String> = Vec::new();
         if let Some(a) = &p.alpn {
-            alpn.extend(a.split(',').map(|s| s.trim().to_string()));
-        } else if let Some(a) = extract_query_param(&p.data, "alpn") {
-            alpn.extend(a.split(',').map(|s| s.trim().to_string()));
-        } else {
+            alpn.extend(
+                a.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            );
+        } else if let Some(a) = extract_query_param(&p.data, "alpn")
+            .or_else(|| vmess_str(vmess_json, "alpn").map(String::from))
+        {
+            alpn.extend(
+                a.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            );
+        }
+        if alpn.is_empty() {
             alpn.push("h2".to_string());
             alpn.push("http/1.1".to_string());
         }
@@ -422,61 +584,60 @@ fn generate_stream_settings(p: &Profile) -> Result<Value> {
             "fingerprint": fp
         });
 
-        // ECH support
+        // AllowInsecure when explicitly requested in URI/VMess JSON
+        let insecure = matches!(
+            extract_query_param(&p.data, "allowInsecure")
+                .or_else(|| extract_query_param(&p.data, "insecure"))
+                .as_deref(),
+            Some("1") | Some("true") | Some("TRUE")
+        ) || vmess_json
+            .as_ref()
+            .and_then(|v| v.get("allowInsecure").or_else(|| v.get("skip-cert-verify")))
+            .and_then(|x| {
+                x.as_bool()
+                    .or_else(|| x.as_u64().map(|n| n != 0))
+                    .or_else(|| {
+                        x.as_str()
+                            .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+                    })
+            })
+            .unwrap_or(false);
+        if insecure {
+            tls_settings["allowInsecure"] = json!(true);
+        }
+
+        // ECH support (Xray-core field name is `echConfigList`)
         if let Some(ech) = p
             .ech
             .clone()
             .or_else(|| extract_query_param(&p.data, "ech"))
+            .filter(|s| !s.trim().is_empty())
         {
-            tls_settings["echConfig"] = json!(ech);
+            tls_settings["echConfigList"] = json!(ech);
         }
 
-        // Certificate Pinning
+        // Certificate Pinning (Xray-core field name is `pinnedPeerCertSha256`)
         if let Some(pin) = p
             .pinned_peer_cert
             .clone()
+            .or_else(|| extract_query_param(&p.data, "pinnedPeerCertSha256"))
             .or_else(|| extract_query_param(&p.data, "pinnedPeerCertificateChainSha256"))
+            .filter(|s| !s.trim().is_empty())
         {
-            tls_settings["pinnedPeerCertificateChainSha256"] = json!([pin]);
+            tls_settings["pinnedPeerCertSha256"] = json!(pin);
         }
 
-        // Post-quantum / TLS 1.3 cipher suite selection
-        if let Some(pq) = p
+        // Only pass explicit TLS cipher suite specifications (never VLESS ML-KEM tokens)
+        if let Some(cs) = p
             .post_quantum
-            .clone()
-            .or_else(|| extract_query_param(&p.data, "pq"))
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with("TLS_"))
         {
-            if pq.contains(".native.") || pq.contains(".0rtt.") || pq.contains(".xorpub.") {
-                tls_settings["cipherSuites"] = json!(
-                    "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"
-                );
-            } else {
-                tls_settings["cipherSuites"] = json!(pq);
-            }
-        } else if p.data.contains("mlkem768x25519plus") {
-            tls_settings["cipherSuites"] =
-                json!("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256");
+            tls_settings["cipherSuites"] = json!(cs);
         }
 
         stream["tlsSettings"] = tls_settings;
-    }
-
-    if (security == "reality" || security == "tls")
-        && stream
-            .get("sockopt")
-            .and_then(|s| s.get("fragment"))
-            .is_none()
-    {
-        if let Some(frag) = resolve_fragment_settings(p) {
-            if let Some(stream_obj) = stream.as_object_mut() {
-                let sockopt = stream_obj
-                    .entry("sockopt".to_string())
-                    .or_insert_with(|| json!({}));
-                if let Some(so) = sockopt.as_object_mut() {
-                    so.insert("fragment".to_string(), frag);
-                }
-            }
-        }
     }
 
     Ok(stream)
@@ -507,7 +668,7 @@ fn resolve_profile_server_ip_strings(profile: &Profile) -> Vec<String> {
     let port = profile.port.or(port_opt).unwrap_or(443);
     push_host_ips(&host, port, &mut ips_out);
 
-    if ips_out.is_empty() && profile.data.trim().starts_with('{') {
+    if profile.data.trim().starts_with('{') {
         if let Ok(val) = serde_json::from_str::<Value>(profile.data.trim()) {
             for h in extract_xray_outbound_hosts(&val) {
                 push_host_ips(&h, port, &mut ips_out);
@@ -680,7 +841,11 @@ fn patch_custom_xray_config(
     Ok(cfg)
 }
 
-fn build_xray_routing_rules(server_ip_strings: &[String], include_user_rules: bool) -> Vec<Value> {
+fn build_xray_routing_rules(
+    server_ip_strings: &[String],
+    include_user_rules: bool,
+    rules_cfg: &RulesConfig,
+) -> Vec<Value> {
     let mut routing_rules = Vec::new();
     let has_geo_assets = crate::xray::install::geo_assets_dir().is_some();
 
@@ -700,124 +865,131 @@ fn build_xray_routing_rules(server_ip_strings: &[String], include_user_rules: bo
         }));
     }
 
-    if include_user_rules {
-        let rules_cfg = RulesConfig::load();
-
-        // 3. DNS server exemption
+    if !include_user_rules {
+        // Bridge / ephemeral mode: sing-box already applied all routing rules.
+        // Always forward inbound bridge/ephemeral traffic to the proxy outbound.
         routing_rules.push(json!({
             "type": "field",
-            "ip": ["1.1.1.1", "8.8.8.8"],
-            "port": "53,853",
+            "network": "tcp,udp",
+            "outboundTag": "proxy"
+        }));
+        return routing_rules;
+    }
+
+    // 3. LAN bypass
+    if rules_cfg.presets.bypass_lan {
+        let lan_ips = if has_geo_assets {
+            vec!["geoip:private"]
+        } else {
+            vec![
+                "127.0.0.0/8",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "fc00::/7",
+                "::1/128",
+            ]
+        };
+        routing_rules.push(json!({
+            "type": "field",
+            "ip": lan_ips,
             "outboundTag": "direct"
         }));
+    }
 
-        // 4. LAN bypass
-        if rules_cfg.presets.bypass_lan {
-            let lan_ips = if has_geo_assets {
-                vec!["geoip:private"]
-            } else {
-                vec![
-                    "127.0.0.0/8",
-                    "10.0.0.0/8",
-                    "172.16.0.0/12",
-                    "192.168.0.0/16",
-                    "fc00::/7",
-                    "::1/128",
-                ]
+    // 4. Block ads preset
+    if rules_cfg.presets.block_ads && has_geo_assets {
+        routing_rules.push(json!({
+            "type": "field",
+            "domain": ["geosite:category-ads-all"],
+            "outboundTag": "block"
+        }));
+    }
+
+    // 5. Direct domestic preset
+    if rules_cfg.presets.direct_domestic && has_geo_assets {
+        routing_rules.push(json!({
+            "type": "field",
+            "domain": ["geosite:ir"],
+            "outboundTag": "direct"
+        }));
+        routing_rules.push(json!({
+            "type": "field",
+            "ip": ["geoip:cn", "geoip:ir"],
+            "outboundTag": "direct"
+        }));
+    }
+
+    // 6. Custom User Rules from RulesConfig
+    for r in &rules_cfg.custom_rules {
+        if !r.enabled {
+            continue;
+        }
+        let tag = match r.action {
+            crate::routing::RuleAction::Direct => "direct",
+            crate::routing::RuleAction::Block => "block",
+            crate::routing::RuleAction::Proxy | crate::routing::RuleAction::ProxyGroup => "proxy",
+        };
+        let mut domains = Vec::new();
+        for d in &r.domains {
+            match d {
+                crate::routing::DomainMatcher::Exact(e) => domains.push(format!("full:{e}")),
+                crate::routing::DomainMatcher::Suffix(s) => domains.push(format!("domain:{s}")),
+                crate::routing::DomainMatcher::Keyword(k) => domains.push(format!("keyword:{k}")),
+                crate::routing::DomainMatcher::Regex(rx) => domains.push(format!("regexp:{rx}")),
+            }
+        }
+        if has_geo_assets {
+            for gs in &r.geosite {
+                domains.push(format!("geosite:{gs}"));
+            }
+        }
+        let mut ips = r.ip_cidrs.clone();
+        if has_geo_assets {
+            for gi in &r.geoip {
+                ips.push(format!("geoip:{gi}"));
+            }
+        }
+
+        let push_rule =
+            |rules_vec: &mut Vec<Value>, dom: Option<&[String]>, ip: Option<&[String]>| {
+                let mut rule_obj = serde_json::Map::new();
+                rule_obj.insert("type".into(), json!("field"));
+                rule_obj.insert("outboundTag".into(), json!(tag));
+                if let Some(d) = dom {
+                    rule_obj.insert("domain".into(), json!(d));
+                }
+                if let Some(i) = ip {
+                    rule_obj.insert("ip".into(), json!(i));
+                }
+                if !r.ports.is_empty() {
+                    rule_obj.insert("port".into(), json!(r.ports.join(",")));
+                }
+                if !r.protocols.is_empty() {
+                    rule_obj.insert("network".into(), json!(r.protocols.join(",")));
+                }
+                rules_vec.push(Value::Object(rule_obj));
             };
-            routing_rules.push(json!({
-                "type": "field",
-                "ip": lan_ips,
-                "outboundTag": "direct"
-            }));
-        }
 
-        // 5. Block ads preset
-        if rules_cfg.presets.block_ads && has_geo_assets {
-            routing_rules.push(json!({
-                "type": "field",
-                "domain": ["geosite:category-ads-all"],
-                "outboundTag": "block"
-            }));
-        }
-
-        // 6. Direct domestic preset
-        if rules_cfg.presets.direct_domestic && has_geo_assets {
-            routing_rules.push(json!({
-                "type": "field",
-                "ip": ["geoip:cn", "geoip:ir"],
-                "outboundTag": "direct"
-            }));
-        }
-
-        // 7. Custom User Rules from RulesConfig
-        for r in &rules_cfg.custom_rules {
-            if !r.enabled {
-                continue;
-            }
-            let tag = match r.action {
-                crate::routing::RuleAction::Direct => "direct",
-                crate::routing::RuleAction::Block => "block",
-                crate::routing::RuleAction::Proxy | crate::routing::RuleAction::ProxyGroup => {
-                    "proxy"
-                }
-            };
-            let mut domains = Vec::new();
-            for d in &r.domains {
-                match d {
-                    crate::routing::DomainMatcher::Exact(e) => domains.push(format!("full:{e}")),
-                    crate::routing::DomainMatcher::Suffix(s) => domains.push(format!("domain:{s}")),
-                    crate::routing::DomainMatcher::Keyword(k) => {
-                        domains.push(format!("keyword:{k}"))
-                    }
-                    crate::routing::DomainMatcher::Regex(rx) => {
-                        domains.push(format!("regexp:{rx}"))
-                    }
-                }
-            }
-            if has_geo_assets {
-                for gs in &r.geosite {
-                    domains.push(format!("geosite:{gs}"));
-                }
-            }
-            let mut ips = r.ip_cidrs.clone();
-            if has_geo_assets {
-                for gi in &r.geoip {
-                    ips.push(format!("geoip:{gi}"));
-                }
-            }
-
-            let mut rule_obj = serde_json::Map::new();
-            rule_obj.insert("type".into(), json!("field"));
-            rule_obj.insert("outboundTag".into(), json!(tag));
-            if !domains.is_empty() {
-                rule_obj.insert("domain".into(), json!(domains));
-            }
-            if !ips.is_empty() {
-                rule_obj.insert("ip".into(), json!(ips));
-            }
-            if !r.ports.is_empty() {
-                rule_obj.insert("port".into(), json!(r.ports.join(",")));
-            }
-            if !r.protocols.is_empty() {
-                rule_obj.insert("network".into(), json!(r.protocols.join(",")));
-            }
-            if !domains.is_empty()
-                || !ips.is_empty()
-                || !r.ports.is_empty()
-                || !r.protocols.is_empty()
-            {
-                routing_rules.push(Value::Object(rule_obj));
-            }
+        // Xray ANDs `domain` and `ip` within the same rule object. Split into two
+        // rules when both are specified so semantics stay consistent with sing-box.
+        if !domains.is_empty() && !ips.is_empty() {
+            push_rule(&mut routing_rules, Some(&domains), None);
+            push_rule(&mut routing_rules, None, Some(&ips));
+        } else if !domains.is_empty() {
+            push_rule(&mut routing_rules, Some(&domains), None);
+        } else if !ips.is_empty() {
+            push_rule(&mut routing_rules, None, Some(&ips));
+        } else if !r.ports.is_empty() || !r.protocols.is_empty() {
+            push_rule(&mut routing_rules, None, None);
         }
     }
 
-    // Default fallback rule honoring presets.proxy_all
-    let global_proxy_all = RulesConfig::load().presets.proxy_all;
+    // 7. Default fallback rule honoring presets.proxy_all (tag is "direct", never "freedom")
     routing_rules.push(json!({
         "type": "field",
         "network": "tcp,udp",
-        "outboundTag": if global_proxy_all { "proxy" } else { "freedom" }
+        "outboundTag": if rules_cfg.presets.proxy_all { "proxy" } else { "direct" }
     }));
 
     routing_rules
@@ -863,24 +1035,10 @@ pub fn generate_xray_bridge_config(
         return patch_custom_xray_config(cfg, inbounds, log_path, egress_iface);
     }
 
-    let outbound = generate_xray_outbound(profile)?;
+    let rules_cfg = RulesConfig::load();
+    let outbounds = build_xray_outbounds(profile, egress_iface)?;
     let server_ip_strings = resolve_profile_server_ip_strings(profile);
-    let routing_rules = build_xray_routing_rules(&server_ip_strings, false);
-    let mut outbounds = vec![
-        outbound,
-        json!({
-            "tag": "direct",
-            "protocol": "freedom",
-            "settings": {
-                "domainStrategy": "UseIP"
-            }
-        }),
-        json!({
-            "tag": "block",
-            "protocol": "blackhole"
-        }),
-    ];
-    apply_sockopt_interface(&mut outbounds, egress_iface);
+    let routing_rules = build_xray_routing_rules(&server_ip_strings, false, &rules_cfg);
 
     Ok(json!({
         "log": build_xray_log_config(log_path),
@@ -906,7 +1064,75 @@ pub fn generate_xray_bridge_config(
     }))
 }
 
-/// Generates a complete standalone Xray JSON configuration (TUN fallback / Proxy-only)
+/// Generates an ephemeral local Xray config exposing BOTH SOCKS5 (`socks_port`) and HTTP (`http_port`)
+/// inbounds for `vortex exec` so `ALL_PROXY` and `HTTP_PROXY`/`HTTPS_PROXY` both work cleanly.
+pub fn generate_xray_ephemeral_config(
+    profile: &Profile,
+    socks_port: u16,
+    http_port: u16,
+    api_port: u16,
+    log_path: Option<&Path>,
+) -> Result<Value> {
+    let inbounds = vec![
+        json!({
+            "tag": "socks-in",
+            "listen": "127.0.0.1",
+            "port": socks_port,
+            "protocol": "socks",
+            "settings": { "udp": true },
+            "sniffing": { "enabled": false }
+        }),
+        json!({
+            "tag": "http-in",
+            "listen": "127.0.0.1",
+            "port": http_port,
+            "protocol": "http"
+        }),
+        json!({
+            "tag": "api-in",
+            "listen": "127.0.0.1",
+            "port": api_port,
+            "protocol": "dokodemo-door",
+            "settings": { "address": "127.0.0.1" }
+        }),
+    ];
+
+    if profile.payload_kind == ProfilePayloadKind::CustomConfig {
+        let cfg: Value = serde_json::from_str(profile.data.trim())
+            .context("Failed to parse custom Xray JSON config")?;
+        return patch_custom_xray_config(cfg, inbounds, log_path, None);
+    }
+
+    let rules_cfg = RulesConfig::load();
+    let outbounds = build_xray_outbounds(profile, None)?;
+    let server_ip_strings = resolve_profile_server_ip_strings(profile);
+    let routing_rules = build_xray_routing_rules(&server_ip_strings, false, &rules_cfg);
+
+    Ok(json!({
+        "log": build_xray_log_config(log_path),
+        "stats": {},
+        "api": {
+            "tag": "api",
+            "services": ["StatsService"]
+        },
+        "policy": {
+            "system": {
+                "statsInboundUplink": true,
+                "statsInboundDownlink": true,
+                "statsOutboundUplink": true,
+                "statsOutboundDownlink": true
+            }
+        },
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing": {
+            "domainStrategy": "AsIs",
+            "rules": routing_rules
+        }
+    }))
+}
+
+/// Generates a complete standalone Xray JSON configuration (TUN fallback / Proxy-only).
 pub fn generate_xray_config(
     profile: &Profile,
     tun_interface: &str,
@@ -915,16 +1141,28 @@ pub fn generate_xray_config(
     log_path: Option<&Path>,
     is_proxy_only: bool,
 ) -> Result<Value> {
+    let http_port = mixed_proxy_port
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("mixed proxy port {mixed_proxy_port} overflow"))?;
+    let rules_cfg = RulesConfig::load();
+    let enable_ipv6 = rules_cfg.presets.ipv6 && crate::tunnel::ipv6_supported();
+
     let mut inbounds = Vec::new();
     if !is_proxy_only {
+        let mut gateways = vec!["172.28.0.1/30"];
+        let mut routes = vec!["0.0.0.0/0"];
+        if enable_ipv6 {
+            gateways.push("fdfe:dcba:9876::1/126");
+            routes.push("::/0");
+        }
         inbounds.push(json!({
             "tag": "tun-in",
             "protocol": "tun",
             "settings": {
                 "name": tun_interface,
-                "mtu": 1500,
-                "gateway": ["172.28.0.1/30"],
-                "autoSystemRoutingTable": ["0.0.0.0/0"],
+                "mtu": rules_cfg.presets.tun_mtu.clamp(1280, 9000),
+                "gateway": gateways,
+                "autoSystemRoutingTable": routes,
                 "autoOutboundsInterface": "auto"
             },
             "sniffing": {
@@ -945,7 +1183,7 @@ pub fn generate_xray_config(
     inbounds.push(json!({
         "tag": "http-in",
         "listen": "127.0.0.1",
-        "port": mixed_proxy_port + 1,
+        "port": http_port,
         "protocol": "http"
     }));
     inbounds.push(json!({
@@ -964,11 +1202,12 @@ pub fn generate_xray_config(
         return patch_custom_xray_config(cfg, inbounds, log_path, None);
     }
 
-    let outbound = generate_xray_outbound(profile)?;
+    let outbounds = build_xray_outbounds(profile, None)?;
     let server_ip_strings = resolve_profile_server_ip_strings(profile);
-    let routing_rules = build_xray_routing_rules(&server_ip_strings, true);
+    let routing_rules = build_xray_routing_rules(&server_ip_strings, true, &rules_cfg);
 
     let has_geo_assets = crate::xray::install::geo_assets_dir().is_some();
+    let query_strategy = if enable_ipv6 { "UseIP" } else { "UseIPv4" };
     let dns_config = if has_geo_assets {
         json!({
             "servers": [
@@ -976,16 +1215,15 @@ pub fn generate_xray_config(
                     "address": "https://1.1.1.1/dns-query",
                     "domains": ["geosite:geolocation-!cn"]
                 },
-                "1.1.1.1",
-                "8.8.8.8",
-                "localhost"
+                "https://1.1.1.1/dns-query",
+                "https://8.8.8.8/dns-query"
             ],
-            "queryStrategy": "UseIPv4"
+            "queryStrategy": query_strategy
         })
     } else {
         json!({
-            "servers": ["1.1.1.1", "8.8.8.8", "localhost"],
-            "queryStrategy": "UseIPv4"
+            "servers": ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
+            "queryStrategy": query_strategy
         })
     };
 
@@ -1006,20 +1244,7 @@ pub fn generate_xray_config(
         },
         "dns": dns_config,
         "inbounds": inbounds,
-        "outbounds": [
-            outbound,
-            {
-                "tag": "direct",
-                "protocol": "freedom",
-                "settings": {
-                    "domainStrategy": "UseIP"
-                }
-            },
-            {
-                "tag": "block",
-                "protocol": "blackhole"
-            }
-        ],
+        "outbounds": outbounds,
         "routing": {
             "domainStrategy": "IPIfNonMatch",
             "rules": routing_rules
@@ -1029,28 +1254,25 @@ pub fn generate_xray_config(
     Ok(config)
 }
 
-/// Validates raw Xray JSON or generated config file via `xray run -test -config <file>`
+/// Validates raw Xray JSON or generated config file via `xray run -test -config <file>`.
 pub fn validate_xray_config_file(xray_bin: &Path, config_path: &Path) -> Result<()> {
     let geo_dir = crate::xray::install::geo_assets_dir();
-    let run_test = |args: [&str; 4]| {
-        let mut cmd = Command::new(xray_bin);
-        cmd.args(args);
-        if let Some(ref dir) = geo_dir {
-            cmd.env("XRAY_LOCATION_ASSET", dir);
-        }
-        cmd.output()
-    };
 
-    let cfg_str = config_path.to_string_lossy().to_string();
-    let out = run_test(["run", "-test", "-config", &cfg_str])
+    let mut cmd = Command::new(xray_bin);
+    cmd.args(["run", "-test", "-config"]).arg(config_path);
+    if let Some(ref dir) = geo_dir {
+        cmd.env("XRAY_LOCATION_ASSET", dir);
+    }
+
+    let out = cmd
+        .output()
         .or_else(|_| {
-            // Fallback syntax for older versions: `xray -test -config <path>`
-            let mut cmd = Command::new(xray_bin);
-            cmd.args(["-test", "-config", &cfg_str]);
+            let mut fallback = Command::new(xray_bin);
+            fallback.args(["-test", "-config"]).arg(config_path);
             if let Some(ref dir) = geo_dir {
-                cmd.env("XRAY_LOCATION_ASSET", dir);
+                fallback.env("XRAY_LOCATION_ASSET", dir);
             }
-            cmd.output()
+            fallback.output()
         })
         .context("Failed to execute Xray test command")?;
 
@@ -1063,7 +1285,6 @@ pub fn validate_xray_config_file(xray_bin: &Path, config_path: &Path) -> Result<
             stdout
         };
 
-        // Extract most meaningful error message
         let lines: Vec<&str> = error_msg.lines().filter(|l| !l.trim().is_empty()).collect();
         let last_err = lines
             .last()
@@ -1101,28 +1322,53 @@ fn extract_credential_from_uri(uri: &str) -> Option<String> {
     None
 }
 
+fn extract_full_userinfo_from_uri(uri: &str) -> Option<String> {
+    let u = url::Url::parse(uri).ok()?;
+    let user = percent_encoding::percent_decode_str(u.username())
+        .decode_utf8_lossy()
+        .into_owned();
+    let pass = u.password().map(|p| {
+        percent_encoding::percent_decode_str(p)
+            .decode_utf8_lossy()
+            .into_owned()
+    });
+    match (user.is_empty(), pass) {
+        (false, Some(p)) => Some(format!("{user}:{p}")),
+        (false, None) => Some(user),
+        (true, Some(p)) if !p.is_empty() => Some(format!(":{p}")),
+        _ => None,
+    }
+}
+
 fn extract_shadowsocks_auth(uri: &str) -> Option<(String, String)> {
-    let clean = uri.strip_prefix("ss://").unwrap_or(uri);
+    let clean = uri.trim().strip_prefix("ss://").unwrap_or(uri.trim());
     let (body, _) = clean.split_once('#').unwrap_or((clean, ""));
     let (body, _) = body.split_once('?').unwrap_or((body, ""));
 
-    if let Some((user_info, _)) = body.split_once('@') {
-        if let Ok(decoded) = crate::parser::decode_base64_flexible(user_info) {
+    if let Some((user_info_raw, _)) = body.rsplit_once('@') {
+        let user_info = percent_encoding::percent_decode_str(user_info_raw)
+            .decode_utf8_lossy()
+            .into_owned();
+        if let Some((m, p)) = user_info.split_once(':') {
+            if !m.is_empty() && !p.is_empty() {
+                return Some((m.to_string(), p.to_string()));
+            }
+        }
+        if let Ok(decoded) = crate::parser::decode_base64_flexible(&user_info) {
             if let Ok(s) = String::from_utf8(decoded) {
                 if let Some((m, p)) = s.split_once(':') {
-                    return Some((m.to_string(), p.to_string()));
+                    if !m.is_empty() && !p.is_empty() {
+                        return Some((m.to_string(), p.to_string()));
+                    }
                 }
             }
         }
-        if let Some((m, p)) = user_info.split_once(':') {
-            return Some((m.to_string(), p.to_string()));
-        }
-    } else {
-        // Classic base64 payload: base64(method:password@host:port)
-        if let Ok(decoded) = crate::parser::decode_base64_flexible(body) {
-            if let Ok(s) = String::from_utf8(decoded) {
-                if let Some((user_info, _)) = s.rsplit_once('@') {
-                    if let Some((m, p)) = user_info.split_once(':') {
+    } else if let Ok(decoded) = crate::parser::decode_base64_flexible(body) {
+        if let Ok(s) = String::from_utf8(decoded) {
+            let (s_no_query, _) = s.split_once('?').unwrap_or((&s, ""));
+            if let Some((user_info, _)) = s_no_query.rsplit_once('@') {
+                if let Some((m, p)) = user_info.split_once(':') {
+                    if !m.is_empty() && !p.is_empty() {
                         return Some((m.to_string(), p.to_string()));
                     }
                 }
@@ -1135,6 +1381,8 @@ fn extract_shadowsocks_auth(uri: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
 
     #[test]
     fn test_vless_reality_xray_config_generation() {
@@ -1157,7 +1405,6 @@ mod tests {
         assert!(inbounds.iter().any(|i| i["tag"] == "socks-in"));
         assert!(inbounds.iter().any(|i| i["tag"] == "api-in"));
 
-        // Test proxy mode generation
         let proxy_cfg = generate_xray_config(&p, "vx0", 1080, 54321, None, true).unwrap();
         let proxy_inbounds = proxy_cfg["inbounds"].as_array().unwrap();
         assert!(!proxy_inbounds.iter().any(|i| i["tag"] == "tun-in"));
@@ -1176,20 +1423,26 @@ mod tests {
 
     #[test]
     fn test_vless_post_quantum_and_ech() {
-        let uri = "vless://b6a03649-61f4-41aa-a51b-402c3cc6c547@example.com:443?security=tls&sni=example.com&ech=AEX123&pq=mlkem768x25519plus#test-pq";
+        let uri = "vless://b6a03649-61f4-41aa-a51b-402c3cc6c547@example.com:443?security=tls&sni=example.com&ech=AEX123&encryption=mlkem768x25519plus.native.0rtt.abc#test-pq";
         let mut p = Profile::new("test-pq", "test-pq", Kind::Vless, "example.com:443", uri);
         p.security = Security::Tls;
         p.ech = Some("AEX123".into());
-        p.post_quantum = Some("mlkem768x25519plus".into());
+        p.post_quantum = Some("mlkem768x25519plus.native.0rtt.abc".into());
+        p.pinned_peer_cert = Some("deadbeef".into());
 
         let ob = generate_xray_outbound(&p).unwrap();
         let tls = &ob["streamSettings"]["tlsSettings"];
-        assert_eq!(tls["echConfig"], "AEX123");
-        assert_eq!(tls["cipherSuites"], "mlkem768x25519plus");
+        assert_eq!(tls["echConfigList"], "AEX123");
+        assert_eq!(tls["pinnedPeerCertSha256"], "deadbeef");
+        assert!(tls.get("cipherSuites").is_none());
+        assert_eq!(
+            ob["settings"]["vnext"][0]["users"][0]["encryption"],
+            "mlkem768x25519plus.native.0rtt.abc"
+        );
     }
 
     #[test]
-    fn test_vless_fragmentation_settings() {
+    fn test_vless_fragmentation_uses_freedom_dialer_proxy() {
         let uri = "vless://b6a03649-61f4-41aa-a51b-402c3cc6c547@example.com:443?security=tls&sni=example.com&fragment=10-30,2-6,tlshello#test-frag";
         let mut p = Profile::new(
             "test-frag",
@@ -1201,10 +1454,96 @@ mod tests {
         p.security = Security::Tls;
         p.fragment = Some("10-30,2-6,tlshello".into());
 
+        let cfg = generate_xray_bridge_config(&p, 20808, 20809, None, Some("eth0")).unwrap();
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        let proxy_ob = outbounds.iter().find(|o| o["tag"] == "proxy").unwrap();
+        let frag_ob = outbounds.iter().find(|o| o["tag"] == "fragment").unwrap();
+
+        assert_eq!(
+            proxy_ob["streamSettings"]["sockopt"]["dialerProxy"],
+            "fragment"
+        );
+        assert!(proxy_ob["streamSettings"]["sockopt"]
+            .get("interface")
+            .is_none());
+        assert_eq!(frag_ob["protocol"], "freedom");
+        assert_eq!(frag_ob["settings"]["fragment"]["packets"], "tlshello");
+        assert_eq!(frag_ob["settings"]["fragment"]["length"], "10-30");
+        assert_eq!(frag_ob["settings"]["fragment"]["interval"], "2-6");
+        assert_eq!(frag_ob["streamSettings"]["sockopt"]["interface"], "eth0");
+    }
+
+    #[test]
+    fn test_vmess_base64_decodes_uuid_and_transport() {
+        let payload = json!({
+            "v": "2",
+            "ps": "VMess-Node",
+            "add": "vmess.example.com",
+            "port": "443",
+            "id": "11111111-2222-3333-4444-555555555555",
+            "aid": "0",
+            "scy": "chacha20-poly1305",
+            "net": "ws",
+            "path": "/v2ws",
+            "host": "cdn.example.com",
+            "tls": "tls",
+            "sni": "cdn.example.com"
+        });
+        let uri = format!("vmess://{}", STANDARD.encode(payload.to_string()));
+        let mut p = Profile::new(
+            "vmess-1",
+            "VMess-Node",
+            Kind::Vmess,
+            "vmess.example.com:443",
+            &uri,
+        );
+        p.transport = Transport::Ws;
+        p.security = Security::Tls;
+
         let ob = generate_xray_outbound(&p).unwrap();
-        let frag = &ob["streamSettings"]["sockopt"]["fragment"];
-        assert_eq!(frag["packets"], "tlshello");
-        assert_eq!(frag["length"], "10-30");
-        assert_eq!(frag["interval"], "2-6");
+        assert_eq!(ob["protocol"], "vmess");
+        assert_eq!(
+            ob["settings"]["vnext"][0]["users"][0]["id"],
+            "11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(
+            ob["settings"]["vnext"][0]["users"][0]["security"],
+            "chacha20-poly1305"
+        );
+        assert_eq!(ob["streamSettings"]["wsSettings"]["path"], "/v2ws");
+        assert_eq!(
+            ob["streamSettings"]["wsSettings"]["headers"]["Host"],
+            "cdn.example.com"
+        );
+    }
+
+    #[test]
+    fn test_routing_rules_fallback_uses_direct_not_freedom() {
+        let mut rules_cfg = RulesConfig::default();
+        rules_cfg.presets.proxy_all = false;
+        let rules = build_xray_routing_rules(&["1.2.3.4".into()], true, &rules_cfg);
+        let last = rules.last().unwrap();
+        assert_eq!(last["outboundTag"], "direct");
+
+        // Bridge mode always proxies regardless of proxy_all
+        let bridge_rules = build_xray_routing_rules(&["1.2.3.4".into()], false, &rules_cfg);
+        assert_eq!(bridge_rules.last().unwrap()["outboundTag"], "proxy");
+    }
+
+    #[test]
+    fn test_extract_xray_outbound_hosts_collects_all_entries() {
+        let val = json!({
+            "outbounds": [{
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [
+                        {"address": "1.1.1.1", "port": 443},
+                        {"address": "2.2.2.2", "port": 443}
+                    ]
+                }
+            }]
+        });
+        let hosts = extract_xray_outbound_hosts(&val);
+        assert_eq!(hosts, vec!["1.1.1.1", "2.2.2.2"]);
     }
 }

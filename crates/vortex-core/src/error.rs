@@ -8,12 +8,6 @@ pub enum VortexError {
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("TOML error: {0}")]
-    TomlDe(#[from] toml::de::Error),
-
-    #[error("TOML serialization error: {0}")]
-    TomlSer(#[from] toml::ser::Error),
-
     #[error("Network error: {0}")]
     Network(String),
 
@@ -23,12 +17,6 @@ pub enum VortexError {
     #[error("IPC error: {0}")]
     Ipc(String),
 
-    #[error("Tunnel error: {0}")]
-    Tunnel(String),
-
-    #[error("Firewall error: {0}")]
-    Firewall(String),
-
     #[error("Cryptographic error: {0}")]
     Crypto(String),
 
@@ -37,9 +25,6 @@ pub enum VortexError {
 
     #[error("Profile not found: {0}")]
     NotFound(String),
-
-    #[error("Command execution error: {0}")]
-    Command(String),
 
     #[error("Generic error: {0}")]
     Other(String),

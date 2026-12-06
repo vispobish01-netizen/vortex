@@ -1,35 +1,31 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+use tracing::info;
 
-pub const MANAGED_SINGBOX_DIR: &str = ".local/share/vortex/bin";
 pub const MANAGED_SINGBOX_BIN: &str = "sing-box";
 
-/// Linux capability constants
-#[allow(dead_code)]
-const CAP_NET_BIND_SERVICE: u64 = 10;
+/// Linux `CAP_NET_ADMIN` bit index in `/proc/self/status` `CapEff`.
 const CAP_NET_ADMIN: u64 = 12;
-#[allow(dead_code)]
-const CAP_NET_RAW: u64 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrivilegeStrategy {
     /// Already running as effective UID 0 (root)
     DirectRoot,
-    /// Binary has ambient/file capabilities (cap_net_admin, etc.)
+    /// Binary has effective+permitted file capabilities (`cap_net_admin`, etc.)
     FileCapabilities,
-    /// Cached or passwordless sudo available (sudo -n)
+    /// Cached or passwordless sudo available (`sudo -n`)
     SudoPasswordless,
     /// Sudo available but requires interactive password prompt
     SudoInteractive,
     /// Polkit pkexec available
     Pkexec,
-    /// Unprivileged user-space mode (Proxy only on 127.0.0.1:1080, no TUN)
-    UnprivilegedProxyOnly,
     /// No privilege escalation mechanism found
     Unavailable,
 }
@@ -61,7 +57,7 @@ pub struct PreflightReport {
     pub recommendation: Option<String>,
 }
 
-/// Returns the path to the Vortex-managed sing-box binary (~/.local/share/vortex/bin/sing-box).
+/// Returns the path to the Vortex-managed sing-box binary (`~/.local/share/vortex/bin/sing-box`).
 pub fn managed_singbox_path() -> PathBuf {
     crate::crypto::user_data_dir()
         .join("bin")
@@ -69,7 +65,7 @@ pub fn managed_singbox_path() -> PathBuf {
 }
 
 /// Checks if a sing-box binary can actually load and execute `sing-box version`.
-/// Guards against stale dynamically-linked copies after distro library upgrades (e.g. libsimdutf).
+/// Guards against stale dynamically-linked copies after distro library upgrades.
 pub fn is_singbox_runnable(binary: &Path) -> bool {
     if !binary.is_file() {
         return false;
@@ -96,16 +92,53 @@ pub fn get_singbox_version(binary: &Path) -> Option<String> {
         .map(|v| format!("v{}", v.trim_start_matches('v')))
 }
 
+fn is_root_owned_safe_binary(path: &Path) -> bool {
+    let Ok(canon) = path.canonicalize() else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&canon) else {
+        return false;
+    };
+    meta.is_file()
+        && (meta.permissions().mode() & 0o111 != 0)
+        && meta.uid() == 0
+        && (meta.permissions().mode() & 0o022 == 0)
+}
+
 /// Resolves the preferred sing-box binary:
-/// 1. Prefer a runnable managed binary (~/.local/share/vortex/bin/sing-box or managed release)
-///    when it has capabilities (or system binary is absent/older).
-/// 2. Otherwise prefer a runnable system sing-box in PATH.
-///
-/// Never returns a broken dynamically-linked copy whose shared libs fail to load.
+/// - When running as root (`geteuid() == 0`), NEVER executes a user-writable `$HOME` binary
+///   (prevents local privilege escalation). Uses only root-owned system or `/var/lib/vortex` binaries.
+/// - When unprivileged, prefers a runnable managed binary when it has capabilities (or system is absent/older),
+///   otherwise prefers a runnable system sing-box in `PATH`.
 pub fn resolve_singbox_binary() -> Option<PathBuf> {
+    let is_root = unsafe { libc::geteuid() == 0 };
+    let sys_bin = crate::xray::install::which_in_path("sing-box")
+        .filter(|p| (!is_root || is_root_owned_safe_binary(p)) && is_singbox_runnable(p));
+
+    if is_root {
+        let root_managed = PathBuf::from("/var/lib/vortex/cores/sing-box/current/sing-box");
+        let root_cand = (is_root_owned_safe_binary(&root_managed)
+            && is_singbox_runnable(&root_managed))
+        .then_some(root_managed);
+        return match (root_cand, sys_bin) {
+            (Some(man), Some(sys)) => {
+                let man_ver =
+                    get_singbox_version(&man).and_then(|v| crate::xray::install::SemVer::parse(&v));
+                let sys_ver =
+                    get_singbox_version(&sys).and_then(|v| crate::xray::install::SemVer::parse(&v));
+                match (man_ver, sys_ver) {
+                    (Some(mv), Some(sv)) if mv > sv => Some(man),
+                    _ => Some(sys),
+                }
+            }
+            (Some(man), None) => Some(man),
+            (None, Some(sys)) => Some(sys),
+            (None, None) => None,
+        };
+    }
+
     let managed = managed_singbox_path();
     let release_bin = crate::core_mgr::managed_singbox_release_binary();
-    let sys_bin = crate::xray::install::which_in_path("sing-box");
 
     let managed_candidate = if is_singbox_runnable(&managed) {
         Some(managed)
@@ -115,9 +148,7 @@ pub fn resolve_singbox_binary() -> Option<PathBuf> {
         None
     };
 
-    let sys_candidate = sys_bin.filter(|p| is_singbox_runnable(p));
-
-    match (managed_candidate, sys_candidate) {
+    match (managed_candidate, sys_bin) {
         (Some(man), Some(sys)) => {
             let man_caps = check_file_caps(&man).0;
             let sys_caps = check_file_caps(&sys).0;
@@ -143,7 +174,7 @@ pub fn resolve_singbox_binary() -> Option<PathBuf> {
     }
 }
 
-/// Checks effective process capabilities via /proc/self/status.
+/// Checks effective process capabilities via `/proc/self/status`.
 pub fn check_process_caps() -> bool {
     if unsafe { libc::geteuid() == 0 } {
         return true;
@@ -158,8 +189,7 @@ pub fn check_process_caps() -> bool {
         if let Some(rest) = line.strip_prefix("CapEff:") {
             let hex = rest.trim();
             if let Ok(mask) = u64::from_str_radix(hex, 16) {
-                let has_admin = (mask & (1 << CAP_NET_ADMIN)) != 0;
-                return has_admin;
+                return (mask & (1 << CAP_NET_ADMIN)) != 0;
             }
         }
     }
@@ -167,26 +197,67 @@ pub fn check_process_caps() -> bool {
     false
 }
 
-/// Checks whether a binary has the necessary file capabilities:
+/// Parses `getcap` stdout and returns the set of capabilities with BOTH effective (`e`)
+/// and permitted (`p`) flags assigned (`=ep`, `+ep`, `=eip`, `+eip`, etc.).
+fn parse_getcap_effective_caps(output: &str) -> HashSet<String> {
+    let mut active = HashSet::new();
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        for token in lower.split_whitespace() {
+            // Skip path and standalone "=" separator
+            if token == "=" || token.starts_with('/') {
+                continue;
+            }
+            // Clauses look like `cap_net_admin,cap_net_raw=ep` or `cap_net_admin+ep`
+            let split = token.split_once('=').or_else(|| token.split_once('+'));
+            if let Some((caps_part, flags_part)) = split {
+                // Stop before any `-` removal modifier if chained
+                let assigned_flags = flags_part.split('-').next().unwrap_or(flags_part);
+                if assigned_flags.contains('e') && assigned_flags.contains('p') {
+                    for cap in caps_part.split(',') {
+                        let c = cap.trim();
+                        if c.starts_with("cap_") {
+                            active.insert(c.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    active
+}
+
+fn run_getcap(canonical: &Path) -> Option<HashSet<String>> {
+    if !canonical.is_absolute() || !canonical.is_file() {
+        return None;
+    }
+    let getcap_bin = crate::xray::install::which_in_path("getcap")?;
+    let out = Command::new(getcap_bin).arg(canonical).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_getcap_effective_caps(&String::from_utf8_lossy(
+        &out.stdout,
+    )))
+}
+
+/// Checks whether a binary has the necessary effective+permitted file capabilities:
 /// `cap_net_admin`, `cap_net_raw`, `cap_net_bind_service`.
-/// Returns (has_all_required, missing_caps).
+/// Returns `(has_cap_net_admin_ep, missing_caps)`.
 pub fn check_file_caps(binary: &Path) -> (bool, Vec<String>) {
     let mut missing = Vec::new();
-    let canonical = binary
-        .canonicalize()
-        .unwrap_or_else(|_| binary.to_path_buf());
-    if !canonical.exists() {
-        return (false, vec!["file not found".into()]);
-    }
-
-    let out = match Command::new("getcap").arg(&canonical).output() {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_lowercase(),
-        _ => return (false, vec!["unable to run getcap".into()]),
+    let canonical = match binary.canonicalize() {
+        Ok(c) if c.is_file() => c,
+        _ => return (false, vec!["file not found".into()]),
     };
 
-    let has_admin = out.contains("cap_net_admin");
-    let has_raw = out.contains("cap_net_raw");
-    let has_bind = out.contains("cap_net_bind_service");
+    let Some(active) = run_getcap(&canonical) else {
+        return (false, vec!["unable to run getcap".into()]);
+    };
+
+    let has_admin = active.contains("cap_net_admin");
+    let has_raw = active.contains("cap_net_raw");
+    let has_bind = active.contains("cap_net_bind_service");
 
     if !has_admin {
         missing.push("cap_net_admin".into());
@@ -198,36 +269,24 @@ pub fn check_file_caps(binary: &Path) -> (bool, Vec<String>) {
         missing.push("cap_net_bind_service".into());
     }
 
-    let ok = has_admin; // cap_net_admin is the strict essential for TUN
-    (ok, missing)
+    (has_admin, missing)
 }
 
-/// Returns true if the process runs as root or `binary` holds `cap_net_raw`
+/// Returns true if the process runs as root or `binary` holds `cap_net_raw+ep`
 /// (required for `SO_BINDTODEVICE` / Xray `sockopt.interface` loop protection).
 pub fn check_file_cap_raw(binary: &Path) -> bool {
     if unsafe { libc::geteuid() == 0 } {
         return true;
     }
-    let canonical = binary
-        .canonicalize()
-        .unwrap_or_else(|_| binary.to_path_buf());
-    if !canonical.exists() {
+    let Ok(canonical) = binary.canonicalize() else {
         return false;
-    }
-    Command::new("getcap")
-        .arg(&canonical)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .to_lowercase()
-                .contains("cap_net_raw")
-        })
+    };
+    run_getcap(&canonical)
+        .map(|caps| caps.contains("cap_net_raw"))
         .unwrap_or(false)
 }
 
-/// Checks whether /dev/net/tun exists and is accessible.
+/// Checks whether `/dev/net/tun` exists and is accessible.
 pub fn check_tun_device() -> (bool, bool) {
     let path = Path::new("/dev/net/tun");
     let exists = path.exists();
@@ -248,6 +307,7 @@ pub fn check_tun_device() -> (bool, bool) {
 pub fn check_sudo_passwordless() -> bool {
     Command::new("sudo")
         .args(["-n", "true"])
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -255,7 +315,7 @@ pub fn check_sudo_passwordless() -> bool {
         .unwrap_or(false)
 }
 
-/// Checks if pkexec is available.
+/// Checks if `pkexec` is available.
 pub fn check_pkexec() -> bool {
     crate::xray::install::which_in_path("pkexec").is_some()
 }
@@ -289,8 +349,9 @@ pub fn run_preflight_check() -> PreflightReport {
     let has_pkexec = check_pkexec();
 
     let mut issues = Vec::new();
+    let any_core_found = singbox_found || xray_found;
 
-    if !singbox_found && !xray_found {
+    if !any_core_found {
         issues.push("neither sing-box nor Xray-core binary is installed".into());
     }
 
@@ -300,7 +361,6 @@ pub fn run_preflight_check() -> PreflightReport {
         issues.push("/dev/net/tun cannot be opened with read/write permissions".into());
     }
 
-    // Determine privilege strategy (sing-box is the primary TUN router; Xray-only caps do not cover sing-box)
     let has_effective_caps = singbox_has_caps || (!singbox_found && xray_has_caps);
     let strategy = if is_root {
         PrivilegeStrategy::DirectRoot
@@ -318,15 +378,17 @@ pub fn run_preflight_check() -> PreflightReport {
         PrivilegeStrategy::Unavailable
     };
 
-    let ready_for_tun = is_root
-        || has_effective_caps
-        || can_sudo_passwordless
-        || strategy == PrivilegeStrategy::SudoInteractive
-        || strategy == PrivilegeStrategy::Pkexec;
+    let ready_for_tun = any_core_found
+        && tun_device_exists
+        && (is_root
+            || has_effective_caps
+            || can_sudo_passwordless
+            || strategy == PrivilegeStrategy::SudoInteractive
+            || strategy == PrivilegeStrategy::Pkexec);
 
     let recommendation = if !tun_device_exists {
         Some("Run `sudo modprobe tun` to load the Linux virtual network TUN driver.".into())
-    } else if !singbox_found && !xray_found {
+    } else if !any_core_found {
         Some("Install sing-box (`sudo pacman -S sing-box`) or Xray (`vortex xray install`).".into())
     } else if is_root || has_effective_caps || can_sudo_passwordless {
         None
@@ -351,7 +413,7 @@ pub fn run_preflight_check() -> PreflightReport {
         can_sudo_passwordless,
         has_pkexec,
         strategy,
-        ready_for_tun: ready_for_tun && tun_device_exists,
+        ready_for_tun,
         issues,
         recommendation,
     }
@@ -359,31 +421,38 @@ pub fn run_preflight_check() -> PreflightReport {
 
 /// Applies required network capabilities to a binary via direct root, sudo, or pkexec.
 pub fn apply_caps_to_binary(binary: &Path) -> Result<()> {
-    let canonical = binary
-        .canonicalize()
-        .unwrap_or_else(|_| binary.to_path_buf());
+    let canonical = binary.canonicalize()?;
+    if !canonical.is_absolute() || !canonical.is_file() {
+        bail!("Target binary {:?} is not a regular file", binary);
+    }
+    let setcap_bin = crate::xray::install::which_in_path("setcap")
+        .ok_or_else(|| anyhow::anyhow!("`setcap` binary not found in PATH (install libcap)"))?;
     let cap_spec = "cap_net_admin,cap_net_bind_service,cap_net_raw+ep";
-    let target_str = canonical.to_string_lossy().to_string();
 
     let status = if unsafe { libc::geteuid() == 0 } {
-        Command::new("setcap")
-            .args([cap_spec, &target_str])
+        Command::new(&setcap_bin)
+            .arg(cap_spec)
+            .arg(&canonical)
             .status()?
     } else if check_sudo_passwordless() {
         Command::new("sudo")
-            .args(["-n", "setcap", cap_spec, &target_str])
+            .arg("-n")
+            .arg(&setcap_bin)
+            .arg(cap_spec)
+            .arg(&canonical)
             .status()?
     } else if crate::xray::install::which_in_path("sudo").is_some() {
-        println!(
-            "Prompting for sudo to assign capabilities to {:?}...",
-            canonical
-        );
+        info!("Requesting sudo to assign capabilities to {:?}", canonical);
         Command::new("sudo")
-            .args(["setcap", cap_spec, &target_str])
+            .arg(&setcap_bin)
+            .arg(cap_spec)
+            .arg(&canonical)
             .status()?
     } else if check_pkexec() {
         Command::new("pkexec")
-            .args(["setcap", cap_spec, &target_str])
+            .arg(&setcap_bin)
+            .arg(cap_spec)
+            .arg(&canonical)
             .status()?
     } else {
         bail!("Neither sudo nor pkexec found to run setcap");
@@ -408,8 +477,23 @@ pub fn apply_caps_to_binary(binary: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Sets up dedicated copies of the sing-box and/or Xray binaries owned by Vortex and sets capabilities on them.
-/// `setcap cap_net_admin,cap_net_bind_service,cap_net_raw+ep ...`
+fn atomic_copy_executable(src: &Path, dst: &Path) -> Result<()> {
+    let Some(parent) = dst.parent() else {
+        bail!("Invalid destination path {:?}", dst);
+    };
+    fs::create_dir_all(parent)?;
+    crate::crypto::fix_file_ownership(parent);
+    let tmp = parent.join(format!(".bin.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    fs::copy(src, &tmp)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    crate::crypto::fix_file_ownership(&tmp);
+    fs::rename(&tmp, dst)?;
+    crate::crypto::fix_file_ownership(dst);
+    Ok(())
+}
+
+/// Sets up dedicated copies of sing-box and/or Xray binaries owned by Vortex and sets capabilities on them.
 pub fn setup_managed_caps() -> Result<Vec<PathBuf>> {
     let mut configured = Vec::new();
 
@@ -417,30 +501,16 @@ pub fn setup_managed_caps() -> Result<Vec<PathBuf>> {
     let target_path = managed_singbox_path();
     let static_rel = crate::core_mgr::managed_singbox_release_binary();
     if is_singbox_runnable(&static_rel) {
-        if let Some(parent) = target_path.parent() {
-            let _ = fs::create_dir_all(parent);
-            crate::crypto::fix_file_ownership(parent);
-        }
-        if fs::copy(&static_rel, &target_path).is_ok() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(0o755));
-            crate::crypto::fix_file_ownership(&target_path);
-            if apply_caps_to_binary(&target_path).is_ok() {
-                configured.push(target_path);
-            }
+        if atomic_copy_executable(&static_rel, &target_path).is_ok()
+            && apply_caps_to_binary(&target_path).is_ok()
+        {
+            configured.push(target_path);
         }
     } else if let Some(system_bin) = crate::xray::install::which_in_path("sing-box") {
-        if let Some(parent) = target_path.parent() {
-            let _ = fs::create_dir_all(parent);
-            crate::crypto::fix_file_ownership(parent);
-        }
-        if fs::copy(&system_bin, &target_path).is_ok() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&target_path, fs::Permissions::from_mode(0o755));
-            crate::crypto::fix_file_ownership(&target_path);
-            if apply_caps_to_binary(&target_path).is_ok() {
-                configured.push(target_path);
-            }
+        if atomic_copy_executable(&system_bin, &target_path).is_ok()
+            && apply_caps_to_binary(&target_path).is_ok()
+        {
+            configured.push(target_path);
         }
     } else if is_singbox_runnable(&target_path) && apply_caps_to_binary(&target_path).is_ok() {
         configured.push(target_path);
@@ -456,12 +526,12 @@ pub fn setup_managed_caps() -> Result<Vec<PathBuf>> {
 
     // 3. vortexd daemon setup
     let vortexd_candidates = [
-        crate::crypto::user_home_dir().join(".local/bin/vortexd"),
         PathBuf::from("/usr/local/bin/vortexd"),
         PathBuf::from("/usr/bin/vortexd"),
+        crate::crypto::user_home_dir().join(".local/bin/vortexd"),
     ];
     for vd in &vortexd_candidates {
-        if vd.exists() {
+        if vd.is_file() {
             if apply_caps_to_binary(vd).is_ok() {
                 configured.push(vd.clone());
             }
@@ -474,32 +544,6 @@ pub fn setup_managed_caps() -> Result<Vec<PathBuf>> {
     }
 
     Ok(configured)
-}
-
-/// When running as root (`sudo vortex`), refreshes a stale/broken Vortex-managed `sing-box` copy
-/// (e.g. after distro `libsimdutf` updates) without prompting.
-pub fn repair_broken_managed_singbox() {
-    if unsafe { libc::geteuid() != 0 } {
-        return;
-    }
-    let managed = managed_singbox_path();
-    if !managed.exists() || is_singbox_runnable(&managed) {
-        return;
-    }
-    let static_rel = crate::core_mgr::managed_singbox_release_binary();
-    let replacement = if is_singbox_runnable(&static_rel) {
-        Some(static_rel)
-    } else {
-        crate::xray::install::which_in_path("sing-box").filter(|p| is_singbox_runnable(p))
-    };
-    if let Some(src) = replacement {
-        if fs::copy(&src, &managed).is_ok() {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&managed, fs::Permissions::from_mode(0o755));
-            crate::crypto::fix_file_ownership(&managed);
-            let _ = apply_caps_to_binary(&managed);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -518,5 +562,27 @@ mod tests {
     fn test_preflight_check_runs_without_panic() {
         let rep = run_preflight_check();
         assert!(rep.strategy != PrivilegeStrategy::Unavailable || !rep.ready_for_tun);
+        if !rep.singbox_found && !rep.xray_found {
+            assert!(!rep.ready_for_tun);
+        }
+    }
+
+    #[test]
+    fn test_parse_getcap_effective_caps() {
+        let modern = "/usr/bin/sing-box cap_net_admin,cap_net_raw=ep\n";
+        let caps = parse_getcap_effective_caps(modern);
+        assert!(caps.contains("cap_net_admin"));
+        assert!(caps.contains("cap_net_raw"));
+        assert!(!caps.contains("cap_net_bind_service"));
+
+        let legacy = "/usr/bin/sing-box = cap_net_admin,cap_net_bind_service+eip\n";
+        let caps2 = parse_getcap_effective_caps(legacy);
+        assert!(caps2.contains("cap_net_admin"));
+        assert!(caps2.contains("cap_net_bind_service"));
+
+        // Inheritable-only capability must NOT pass as effective+permitted!
+        let inh_only = "/usr/bin/sing-box cap_net_admin=i\n";
+        let caps3 = parse_getcap_effective_caps(inh_only);
+        assert!(!caps3.contains("cap_net_admin"));
     }
 }

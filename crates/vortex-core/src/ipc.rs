@@ -1,17 +1,20 @@
 use crate::error::VortexError;
+use crate::history::TrafficHistory;
 use crate::model::{
-    ActiveFlow, LeakReport, ProbeResult, Profile, ReconReport, RoutingConfig, SpeedResult,
+    ActiveFlow, LeakReport, OperationalMode, ProbeResult, Profile, ReconReport, SpeedResult,
     Subscription,
 };
+use crate::probe::{NodeMetrics, SelectionMode};
+use crate::routing::{ExplainResult, RulesConfig};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 1;
-pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MB
-
+pub const PROTOCOL_VERSION: u32 = 2;
+pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 pub const SYSTEM_SOCKET_PATH: &str = "/run/vortex/vortex.sock";
 
 pub fn default_socket_path() -> PathBuf {
@@ -29,7 +32,7 @@ pub fn default_socket_path() -> PathBuf {
         }
     }
     let uid = unsafe { libc::getuid() };
-    PathBuf::from(format!("/tmp/vortex-{uid}.sock"))
+    PathBuf::from(format!("/run/user/{uid}/vortex.sock"))
 }
 
 pub fn active_socket_path() -> PathBuf {
@@ -43,9 +46,14 @@ pub fn active_socket_path() -> PathBuf {
         if sys.exists() {
             return sys;
         }
-        let root_tmp = PathBuf::from("/tmp/vortex-0.sock");
-        if root_tmp.exists() {
-            return root_tmp;
+        // When invoked via `sudo vortex`, allow finding the invoking user's systemd user daemon socket
+        if let Ok(sudo_uid) = std::env::var("SUDO_UID") {
+            if let Ok(uid) = sudo_uid.trim().parse::<u32>() {
+                let user_sock = PathBuf::from(format!("/run/user/{uid}/vortex.sock"));
+                if user_sock.exists() {
+                    return user_sock;
+                }
+            }
         }
         return default_socket_path();
     }
@@ -57,25 +65,12 @@ pub fn active_socket_path() -> PathBuf {
             }
         }
     }
-    let sys = PathBuf::from("/run/vortex/vortex.sock");
+    let sys = PathBuf::from(SYSTEM_SOCKET_PATH);
     if sys.exists() {
         return sys;
     }
-    let uid = unsafe { libc::getuid() };
-    let user_tmp = PathBuf::from(format!("/tmp/vortex-{uid}.sock"));
-    if user_tmp.exists() {
-        return user_tmp;
-    }
-    let root_tmp = PathBuf::from("/tmp/vortex-0.sock");
-    if root_tmp.exists() {
-        return root_tmp;
-    }
     default_socket_path()
 }
-
-use crate::history::TrafficHistory;
-use crate::probe::{NodeMetrics, SelectionMode};
-use crate::routing::{ExplainResult, RulesConfig};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "action", content = "payload")]
@@ -86,11 +81,6 @@ pub enum IpcRequest {
     GetProfiles,
     Connect {
         profile_id: String,
-    },
-    ConnectWithCredentials {
-        profile_id: String,
-        username: String,
-        password: String,
     },
     Disconnect,
     ToggleShield {
@@ -105,14 +95,6 @@ pub enum IpcRequest {
     RenameProfile {
         id: String,
         new_name: String,
-    },
-    SetAuth {
-        profile_id: String,
-        username: String,
-        password: String,
-    },
-    ClearAuth {
-        profile_id: String,
     },
     GetSubs,
     AddSub {
@@ -141,8 +123,6 @@ pub enum IpcRequest {
     GetLogs {
         lines: usize,
     },
-    GetRouting,
-    SetRouting(RoutingConfig),
     GetRulesConfig,
     SetRulesConfig(RulesConfig),
     ExplainRoute {
@@ -163,13 +143,9 @@ pub enum IpcRequest {
     GetSelectionMode,
     GetNodeMetrics,
     SubscribeEvents,
-    XrayInstall,
-    XrayUpdate,
-    XrayVersion,
-    XrayDoctor,
     GetMode,
     SetMode {
-        mode: crate::model::OperationalMode,
+        mode: OperationalMode,
     },
     SetBaselineIp {
         ip: Option<String>,
@@ -184,6 +160,7 @@ pub enum IpcRequest {
         target: String,
     },
     CoreVersion,
+    CoreDoctor,
     CoreRulesUpdate,
 }
 
@@ -193,7 +170,7 @@ pub enum IpcRequest {
 pub enum IpcResponse {
     Ok,
     Error(String),
-    Mode(crate::model::OperationalMode),
+    Mode(OperationalMode),
     Version {
         version: u32,
         app_version: String,
@@ -208,36 +185,25 @@ pub enum IpcResponse {
         sub: Subscription,
         count: usize,
     },
+    SubUpdated {
+        synced_nodes: usize,
+        errors: Vec<String>,
+    },
+    SubRemoved {
+        removed_profiles: usize,
+    },
     Flows(Vec<ActiveFlow>),
     Logs(Vec<String>),
     Speed(SpeedResult),
     Probe(Vec<ProbeResult>),
     Leak(LeakReport),
     Recon(ReconReport),
-    Routing(RoutingConfig),
     RulesConfig(RulesConfig),
     ExplainRoute(ExplainResult),
     SelectionMode(SelectionMode),
-    NodeMetrics(std::collections::HashMap<String, NodeMetrics>),
+    NodeMetrics(HashMap<String, NodeMetrics>),
     History(TrafficHistory),
     Export(String),
-    XrayInstalled {
-        version: String,
-    },
-    XrayUpdated {
-        version: String,
-    },
-    XrayVersion {
-        version: Option<String>,
-        path: Option<String>,
-        is_managed: bool,
-    },
-    XrayDoctor {
-        healthy: bool,
-        binary: Option<String>,
-        version: Option<String>,
-        issues: Vec<String>,
-    },
     CoreInfo {
         singbox_version: Option<String>,
         singbox_path: Option<String>,
@@ -246,6 +212,14 @@ pub enum IpcResponse {
         xray_path: Option<String>,
         xray_managed: bool,
         cached_rules: Vec<String>,
+    },
+    CoreDoctor {
+        healthy: bool,
+        singbox_path: Option<String>,
+        singbox_version: Option<String>,
+        xray_path: Option<String>,
+        xray_version: Option<String>,
+        issues: Vec<String>,
     },
     CoreAction {
         ok: bool,
@@ -298,7 +272,7 @@ pub struct DaemonStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     #[serde(default)]
-    pub mode: crate::model::OperationalMode,
+    pub mode: OperationalMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_ip: Option<String>,
     #[serde(default)]
@@ -312,6 +286,12 @@ pub async fn write_frame_async<W: AsyncWrite + Unpin, T: Serialize>(
     msg: &T,
 ) -> Result<(), VortexError> {
     let bytes = serde_json::to_vec(msg)?;
+    if bytes.is_empty() || bytes.len() > MAX_FRAME_SIZE {
+        return Err(VortexError::Ipc(format!(
+            "outgoing frame size {} outside allowed range 1..={MAX_FRAME_SIZE}",
+            bytes.len()
+        )));
+    }
     let len = bytes.len() as u32;
     writer.write_all(&len.to_be_bytes()).await?;
     writer.write_all(&bytes).await?;
@@ -325,9 +305,9 @@ pub async fn read_frame_async<R: AsyncRead + Unpin, T: DeserializeOwned>(
     let mut len_bytes = [0u8; 4];
     reader.read_exact(&mut len_bytes).await?;
     let len = u32::from_be_bytes(len_bytes) as usize;
-    if len > MAX_FRAME_SIZE {
+    if len == 0 || len > MAX_FRAME_SIZE {
         return Err(VortexError::Ipc(format!(
-            "frame size {len} exceeds limit of {MAX_FRAME_SIZE} bytes"
+            "frame size {len} outside allowed range 1..={MAX_FRAME_SIZE}"
         )));
     }
     let mut buf = vec![0u8; len];
@@ -343,6 +323,12 @@ pub fn write_frame_sync<W: Write, T: Serialize>(
     msg: &T,
 ) -> Result<(), VortexError> {
     let bytes = serde_json::to_vec(msg)?;
+    if bytes.is_empty() || bytes.len() > MAX_FRAME_SIZE {
+        return Err(VortexError::Ipc(format!(
+            "outgoing frame size {} outside allowed range 1..={MAX_FRAME_SIZE}",
+            bytes.len()
+        )));
+    }
     let len = bytes.len() as u32;
     writer.write_all(&len.to_be_bytes())?;
     writer.write_all(&bytes)?;
@@ -354,21 +340,15 @@ pub fn read_frame_sync<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T
     let mut len_bytes = [0u8; 4];
     reader.read_exact(&mut len_bytes)?;
     let len = u32::from_be_bytes(len_bytes) as usize;
-    if len > MAX_FRAME_SIZE {
+    if len == 0 || len > MAX_FRAME_SIZE {
         return Err(VortexError::Ipc(format!(
-            "frame size {len} exceeds limit of {MAX_FRAME_SIZE} bytes"
+            "frame size {len} outside allowed range 1..={MAX_FRAME_SIZE}"
         )));
     }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     let msg: T = serde_json::from_slice(&buf)?;
     Ok(msg)
-}
-
-/// Set socket file permissions to 0600 (owner read/write only)
-pub fn secure_socket_file(path: &std::path::Path) -> Result<(), VortexError> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -379,6 +359,18 @@ pub struct IpcClient {
 impl Default for IpcClient {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn default_timeout_for_request(req: &IpcRequest) -> u64 {
+    match req {
+        IpcRequest::RunSpeedTest
+        | IpcRequest::RunProbe { .. }
+        | IpcRequest::UpdateSubscriptions { .. }
+        | IpcRequest::CoreInstall { .. }
+        | IpcRequest::CoreUpdate { .. }
+        | IpcRequest::CoreRulesUpdate => 120,
+        _ => 30,
     }
 }
 
@@ -397,22 +389,14 @@ impl IpcClient {
         if !self.sock_path.exists() {
             return false;
         }
-        std::os::unix::net::UnixStream::connect(&self.sock_path).is_ok()
+        matches!(
+            self.request_sync_with_timeout(&IpcRequest::Ping, 1),
+            Ok(IpcResponse::Ok)
+        )
     }
 
     pub fn request_sync(&self, req: &IpcRequest) -> Result<IpcResponse, VortexError> {
-        let timeout_secs = match req {
-            IpcRequest::RunSpeedTest
-            | IpcRequest::RunProbe { .. }
-            | IpcRequest::UpdateSubscriptions { .. }
-            | IpcRequest::CoreInstall { .. }
-            | IpcRequest::CoreUpdate { .. }
-            | IpcRequest::CoreRulesUpdate
-            | IpcRequest::XrayInstall
-            | IpcRequest::XrayUpdate => 120,
-            _ => 30,
-        };
-        self.request_sync_with_timeout(req, timeout_secs)
+        self.request_sync_with_timeout(req, default_timeout_for_request(req))
     }
 
     pub fn request_sync_with_timeout(
@@ -426,7 +410,7 @@ impl IpcClient {
                 self.sock_path
             ))
         })?;
-        let dur = Some(std::time::Duration::from_secs(timeout_secs.max(1)));
+        let dur = Some(Duration::from_secs(timeout_secs.max(1)));
         stream.set_read_timeout(dur).ok();
         stream.set_write_timeout(dur).ok();
         write_frame_sync(&mut stream, req)?;
@@ -434,16 +418,22 @@ impl IpcClient {
     }
 
     pub async fn request(&self, req: &IpcRequest) -> Result<IpcResponse, VortexError> {
-        let mut stream = tokio::net::UnixStream::connect(&self.sock_path)
+        let timeout_dur = Duration::from_secs(default_timeout_for_request(req));
+        let fut = async {
+            let mut stream = tokio::net::UnixStream::connect(&self.sock_path)
+                .await
+                .map_err(|e| {
+                    VortexError::Ipc(format!(
+                        "Cannot connect to vortexd at {:?}: {e}",
+                        self.sock_path
+                    ))
+                })?;
+            write_frame_async(&mut stream, req).await?;
+            read_frame_async::<_, IpcResponse>(&mut stream).await
+        };
+        tokio::time::timeout(timeout_dur, fut)
             .await
-            .map_err(|e| {
-                VortexError::Ipc(format!(
-                    "Cannot connect to vortexd at {:?}: {e}",
-                    self.sock_path
-                ))
-            })?;
-        write_frame_async(&mut stream, req).await?;
-        read_frame_async::<_, IpcResponse>(&mut stream).await
+            .map_err(|_| VortexError::Ipc("IPC request timed out".into()))?
     }
 
     pub async fn subscribe_events(&self) -> Result<tokio::net::UnixStream, VortexError> {
@@ -500,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sync_frame_roundtrip() {
+    fn test_sync_frame_roundtrip_and_zero_len_rejected() {
         let mut buffer = Vec::new();
         let req = IpcRequest::Ping;
         write_frame_sync(&mut buffer, &req).unwrap();
@@ -508,10 +498,14 @@ mod tests {
         let mut slice = &buffer[..];
         let decoded: IpcRequest = read_frame_sync(&mut slice).unwrap();
         assert_eq!(decoded, IpcRequest::Ping);
+
+        let zero_frame = [0u8; 4];
+        let mut zslice = &zero_frame[..];
+        assert!(read_frame_sync::<_, IpcRequest>(&mut zslice).is_err());
     }
 
     #[test]
-    fn test_new_ipc_variants_roundtrip() {
+    fn test_ipc_variants_roundtrip() {
         let requests = vec![
             IpcRequest::GetSubs,
             IpcRequest::AddSub {
@@ -525,16 +519,7 @@ mod tests {
             IpcRequest::RunRecon {
                 profile_id: "node-1".into(),
             },
-            IpcRequest::SetAuth {
-                profile_id: "ovpn-1".into(),
-                username: "alice".into(),
-                password: "secret".into(),
-            },
-            IpcRequest::ConnectWithCredentials {
-                profile_id: "ovpn-1".into(),
-                username: "alice".into(),
-                password: "secret".into(),
-            },
+            IpcRequest::CoreDoctor,
         ];
 
         for req in requests {

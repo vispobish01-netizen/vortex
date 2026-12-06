@@ -1,17 +1,23 @@
-use crate::crypto::{decrypt_auto, encrypt_fast, user_config_dir};
+use crate::crypto::{
+    acquire_file_lock, atomic_write_mode, decrypt_auto, encrypt_fast, user_config_dir,
+    validate_safe_id,
+};
 use crate::error::VortexError;
-use crate::model::{Auth, Kind, OperationalMode, Profile, Subscription};
-use crate::parser::parse_any;
+use crate::model::{Kind, OperationalMode, Profile, Subscription};
+use crate::parser::{parse_any, parse_any_str};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::net::IpAddr;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type CachedProfileEntry = (Option<SystemTime>, u64, Profile);
+static SUB_HDR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn profile_cache() -> &'static Mutex<HashMap<PathBuf, CachedProfileEntry>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedProfileEntry>>> = OnceLock::new();
@@ -51,6 +57,10 @@ pub fn mode_file() -> PathBuf {
     config_dir().join("mode")
 }
 
+fn store_lock_path() -> PathBuf {
+    config_dir().join(".store.lock")
+}
+
 pub fn get_mode_preference() -> OperationalMode {
     if let Ok(m) = std::env::var("VORTEX_MODE") {
         let m = m.trim().to_ascii_lowercase();
@@ -85,9 +95,6 @@ pub fn set_mode_preference(mode: OperationalMode) -> Result<(), VortexError> {
     let _ = ensure_dirs();
     let path = mode_file();
     atomic_write(&path, mode.as_str().as_bytes())?;
-    if unsafe { libc::geteuid() == 0 } {
-        let _ = fs::write("/etc/vortex/mode", mode.as_str());
-    }
     Ok(())
 }
 
@@ -105,26 +112,12 @@ pub fn ensure_dirs() -> Result<(), VortexError> {
     Ok(())
 }
 
-/// Performs an atomic file write with strict 0600 permissions.
+/// Performs an atomic file write with strict 0600 permissions from creation (no TOCTOU window).
 pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), VortexError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        crate::crypto::fix_file_ownership(parent);
-    }
-
-    let nonce = now_secs() ^ (std::process::id() as u64);
-    let tmp_path = path.with_extension(format!("tmp.{nonce}"));
-
-    fs::write(&tmp_path, content)?;
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-    crate::crypto::fix_file_ownership(&tmp_path);
-    fs::rename(&tmp_path, path)?;
-    crate::crypto::fix_file_ownership(path);
-    Ok(())
+    atomic_write_mode(path, content, 0o600)
 }
 
-/// Stored representation of a Profile on disk (sensitive data encrypted).
+/// Stored representation of a Profile on disk (sensitive data encrypted via age X25519).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct StoredProfile {
     pub id: String,
@@ -133,22 +126,25 @@ struct StoredProfile {
     pub server: String,
     pub encrypted_data: Option<String>,
     pub plaintext_data: Option<String>,
-    pub auth: Option<Auth>,
     pub sub_id: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     pub group: Option<String>,
     pub created_at: Option<u64>,
     pub updated_at: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backend_type: Option<String>,
     #[serde(default)]
     pub engine: crate::model::CoreEngine,
     #[serde(default)]
     pub payload_kind: crate::model::ProfilePayloadKind,
 }
 
+#[derive(Serialize, Deserialize)]
+struct EncryptedSubsEnvelope {
+    encrypted_subs: String,
+}
+
 pub fn save_profile_to_dir(p: &Profile, dir: &Path) -> Result<(), VortexError> {
+    validate_safe_id(&p.id)?;
     fs::create_dir_all(dir)?;
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     crate::crypto::fix_file_ownership(dir);
@@ -162,14 +158,12 @@ pub fn save_profile_to_dir(p: &Profile, dir: &Path) -> Result<(), VortexError> {
         kind: p.kind,
         server: p.server.clone(),
         encrypted_data: Some(enc_b64),
-        plaintext_data: None, // sensitive data kept encrypted at rest
-        auth: p.auth.clone(),
+        plaintext_data: None,
         sub_id: p.sub_id.clone(),
         tags: p.tags.clone(),
         group: p.group.clone(),
         created_at: p.created_at.or(Some(now_secs())),
         updated_at: Some(now_secs()),
-        backend_type: p.backend_type.clone(),
         engine: p.engine,
         payload_kind: p.payload_kind,
     };
@@ -201,7 +195,6 @@ pub fn load_profile_from_path(path: &Path) -> Result<Profile, VortexError> {
 
     let content = fs::read_to_string(path)?;
 
-    // 1. Prefer encrypted StoredProfile format (x25519 fast or legacy scrypt fallback)
     if let Ok(stored) = serde_json::from_str::<StoredProfile>(&content) {
         let data_opt = if let Some(enc_b64) = stored.encrypted_data {
             let enc_bytes = base64::engine::general_purpose::STANDARD
@@ -215,23 +208,14 @@ pub fn load_profile_from_path(path: &Path) -> Result<Profile, VortexError> {
         };
 
         if let Some(data) = data_opt {
-            let mut p = Profile {
-                id: stored.id,
-                name: stored.name,
-                kind: stored.kind,
-                server: stored.server,
-                data,
-                auth: stored.auth,
-                sub_id: stored.sub_id,
-                tags: stored.tags,
-                group: stored.group,
-                created_at: stored.created_at,
-                updated_at: stored.updated_at,
-                backend_type: stored.backend_type,
-                engine: stored.engine,
-                payload_kind: stored.payload_kind,
-                ..Default::default()
-            };
+            let mut p = Profile::new(stored.id, stored.name, stored.kind, stored.server, data);
+            p.sub_id = stored.sub_id;
+            p.tags = stored.tags;
+            p.group = stored.group;
+            p.created_at = stored.created_at;
+            p.updated_at = stored.updated_at;
+            p.engine = stored.engine;
+            p.payload_kind = stored.payload_kind;
             p.populate_metadata();
             if let Ok(mut guard) = profile_cache().lock() {
                 guard.insert(path.to_path_buf(), (mtime, size, p.clone()));
@@ -240,7 +224,6 @@ pub fn load_profile_from_path(path: &Path) -> Result<Profile, VortexError> {
         }
     }
 
-    // 2. Fallback: legacy plaintext Profile JSON (e.g. older /etc/vortex/profiles/*.json)
     let mut legacy: Profile = serde_json::from_str(&content)?;
     legacy.populate_metadata();
     if let Ok(mut guard) = profile_cache().lock() {
@@ -253,42 +236,31 @@ pub fn load_all() -> Vec<Profile> {
     let _ = ensure_dirs();
     let mut profiles = vec![];
     let mut seen_ids = HashSet::new();
+    let mut live_paths = HashSet::new();
 
     let user_dir = profiles_dir();
     if let Ok(entries) = fs::read_dir(&user_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|x| x.to_str()) == Some("json") {
-                if let Ok(p) = load_profile_from_path(&path) {
-                    if seen_ids.insert(p.id.clone()) {
-                        profiles.push(p);
+                live_paths.insert(path.clone());
+                match load_profile_from_path(&path) {
+                    Ok(p) => {
+                        if seen_ids.insert(p.id.clone()) {
+                            profiles.push(p);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("Skipping unreadable profile {}: {e}", path.display());
                     }
                 }
             }
         }
     }
 
-    // Read-only backward compatibility with legacy /etc/vortex/profiles (when VORTEX_CONFIG_DIR isn't isolated)
-    if std::env::var("VORTEX_CONFIG_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        let sys_dir = Path::new("/etc/vortex/profiles");
-        if sys_dir != user_dir.as_path() {
-            if let Ok(entries) = fs::read_dir(sys_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|x| x.to_str()) == Some("json") {
-                        if let Ok(p) = load_profile_from_path(&path) {
-                            if seen_ids.insert(p.id.clone()) {
-                                profiles.push(p);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    // Prune deleted paths from in-memory cache
+    if let Ok(mut guard) = profile_cache().lock() {
+        guard.retain(|k, _| live_paths.contains(k));
     }
 
     profiles.sort_by(|a, b| {
@@ -301,30 +273,23 @@ pub fn load_all() -> Vec<Profile> {
 }
 
 pub fn remove(id: &str) -> Result<(), VortexError> {
+    validate_safe_id(id)?;
+    let _lock = acquire_file_lock(&store_lock_path())?;
     let path = profiles_dir().join(format!("{id}.json"));
     invalidate_profile_cache(&path);
     if path.exists() {
         fs::remove_file(path)?;
     }
-    if std::env::var("VORTEX_CONFIG_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        let sys_path = Path::new("/etc/vortex/profiles").join(format!("{id}.json"));
-        invalidate_profile_cache(&sys_path);
-        if sys_path.exists() {
-            let _ = fs::remove_file(sys_path);
-        }
-    }
     Ok(())
 }
 
 pub fn rename(id: &str, new_name: &str) -> Result<(), VortexError> {
+    validate_safe_id(id)?;
     let new_name = new_name.trim();
     if new_name.is_empty() {
         return Err(VortexError::Config("Profile name cannot be empty".into()));
     }
+    let _lock = acquire_file_lock(&store_lock_path())?;
     let mut p = load_all()
         .into_iter()
         .find(|p| p.id == id)
@@ -335,49 +300,17 @@ pub fn rename(id: &str, new_name: &str) -> Result<(), VortexError> {
     Ok(())
 }
 
-pub fn set_auth(id: &str, username: String, password: String) -> Result<(), VortexError> {
-    let mut p = load_all()
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| VortexError::NotFound(format!("Profile '{id}' not found")))?;
-    p.auth = Some(Auth {
-        username,
-        password,
-        save: true,
-    });
-    save_profile(&p)
-}
-
-pub fn clear_auth(id: &str) -> Result<(), VortexError> {
-    let mut p = load_all()
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| VortexError::NotFound(format!("Profile '{id}' not found")))?;
-    p.auth = None;
-    save_profile(&p)
-}
-
 pub fn set_last(id: &str) {
-    let _ = atomic_write(&last_file(), id.as_bytes());
+    if validate_safe_id(id).is_ok() {
+        let _ = atomic_write(&last_file(), id.as_bytes());
+    }
 }
 
 pub fn last() -> Option<String> {
     if let Ok(s) = fs::read_to_string(last_file()) {
         let t = s.trim().to_string();
-        if !t.is_empty() {
+        if !t.is_empty() && validate_safe_id(&t).is_ok() {
             return Some(t);
-        }
-    }
-    if std::env::var("VORTEX_CONFIG_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        if let Ok(s) = fs::read_to_string("/etc/vortex/last") {
-            let t = s.trim().to_string();
-            if !t.is_empty() {
-                return Some(t);
-            }
         }
     }
     None
@@ -386,32 +319,30 @@ pub fn last() -> Option<String> {
 // ───────────────────────── Subscriptions ─────────────────────────
 
 pub fn load_subs() -> Vec<Subscription> {
-    let mut subs: Vec<Subscription> = fs::read_to_string(subs_file())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-
-    if std::env::var("VORTEX_CONFIG_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        if let Ok(sys_raw) = fs::read_to_string("/etc/vortex/subscriptions.json") {
-            if let Ok(sys_subs) = serde_json::from_str::<Vec<Subscription>>(&sys_raw) {
-                for s in sys_subs {
-                    if !subs.iter().any(|existing| existing.id == s.id) {
-                        subs.push(s);
-                    }
+    let Ok(raw) = fs::read_to_string(subs_file()) else {
+        return Vec::new();
+    };
+    if let Ok(env) = serde_json::from_str::<EncryptedSubsEnvelope>(&raw) {
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&env.encrypted_subs) {
+            if let Ok(plain) = decrypt_auto(&bytes) {
+                if let Ok(subs) = serde_json::from_str::<Vec<Subscription>>(&plain) {
+                    return subs;
                 }
             }
         }
     }
-    subs
+    serde_json::from_str::<Vec<Subscription>>(&raw).unwrap_or_default()
 }
 
 pub fn save_subs(subs: &[Subscription]) -> Result<(), VortexError> {
+    ensure_dirs()?;
     let path = subs_file();
-    let json = serde_json::to_string_pretty(subs)?;
+    let plain_json = serde_json::to_string_pretty(subs)?;
+    let enc_bytes = encrypt_fast(&plain_json)?;
+    let envelope = EncryptedSubsEnvelope {
+        encrypted_subs: base64::engine::general_purpose::STANDARD.encode(enc_bytes),
+    };
+    let json = serde_json::to_string_pretty(&envelope)?;
     atomic_write(&path, json.as_bytes())?;
     Ok(())
 }
@@ -436,7 +367,12 @@ pub fn slug(name: &str) -> String {
         out = "node".into();
     }
     out.truncate(32);
-    out
+    out = out.trim_matches('-').to_string();
+    if out.is_empty() {
+        "node".into()
+    } else {
+        out
+    }
 }
 
 pub fn sub_name_from_url(url_str: &str) -> (String, String) {
@@ -463,17 +399,62 @@ pub fn sub_name_from_url(url_str: &str) -> (String, String) {
     (base_id, name)
 }
 
-pub fn import(raw: &str) -> Result<usize, VortexError> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let (_, count) = add_sub(trimmed, None)?;
-        return Ok(count);
+/// Validates a remote subscription URL strictly (HTTP/HTTPS only, rejects option injection
+/// and local SSRF targets unless `VORTEX_ALLOW_LOCAL_SUB=1` is explicitly set).
+pub fn validate_subscription_url(raw_url: &str) -> Result<url::Url, VortexError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(VortexError::Config(
+            "Invalid subscription URL (must start with http:// or https://)".into(),
+        ));
     }
-    let imported = parse_any(trimmed)?;
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| VortexError::Config(format!("Invalid subscription URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(VortexError::Config(format!(
+            "Unsupported subscription URL scheme '{}' (only http/https allowed)",
+            parsed.scheme()
+        )));
+    }
+    let allow_local = std::env::var("VORTEX_ALLOW_LOCAL_SUB")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !allow_local {
+        if let Some(host) = parsed.host_str() {
+            let hl = host
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_ascii_lowercase();
+            if hl == "localhost" || hl.ends_with(".localhost") {
+                return Err(VortexError::Config(
+                    "Refusing loopback subscription URL (set VORTEX_ALLOW_LOCAL_SUB=1 to override)"
+                        .into(),
+                ));
+            }
+            if let Ok(ip) = hl.parse::<IpAddr>() {
+                let is_blocked = match ip {
+                    IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+                    IpAddr::V6(v6) => {
+                        v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unspecified()
+                    }
+                };
+                if is_blocked {
+                    return Err(VortexError::Config(format!(
+                        "Refusing local/link-local subscription host '{host}'"
+                    )));
+                }
+            }
+        } else {
+            return Err(VortexError::Config("Subscription URL has no host".into()));
+        }
+    }
+    Ok(parsed)
+}
+
+fn import_profiles_locked(imported: Vec<Profile>) -> Result<usize, VortexError> {
     if imported.is_empty() {
         return Ok(0);
     }
-
+    let _lock = acquire_file_lock(&store_lock_path())?;
     let existing = load_all();
     let mut ids: HashSet<String> = existing.iter().map(|p| p.id.clone()).collect();
     let mut data_set: HashSet<String> = existing.iter().map(|p| p.data.clone()).collect();
@@ -503,6 +484,29 @@ pub fn import(raw: &str) -> Result<usize, VortexError> {
     }
 
     Ok(count)
+}
+
+/// Imports profiles from raw text / share links / subscription URL **without reading arbitrary
+/// local filesystem paths** (safe for IPC `vortexd` handlers).
+pub fn import_str(raw: &str) -> Result<usize, VortexError> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let (_, count) = add_sub(trimmed, None)?;
+        return Ok(count);
+    }
+    let imported = parse_any_str(trimmed)?;
+    import_profiles_locked(imported)
+}
+
+/// Local CLI/TUI import supporting share links, subscription URLs, JSON/YAML files, or QR images.
+pub fn import(raw: &str) -> Result<usize, VortexError> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let (_, count) = add_sub(trimmed, None)?;
+        return Ok(count);
+    }
+    let imported = parse_any(trimmed)?;
+    import_profiles_locked(imported)
 }
 
 #[derive(Default, Debug, Clone)]
@@ -554,17 +558,29 @@ fn parse_subscription_headers(raw_headers: &str) -> SubFetchMeta {
 }
 
 fn fetch_subscription_nodes(url: &str) -> Result<(Vec<Profile>, SubFetchMeta), VortexError> {
-    let hdr_path = std::env::temp_dir().join(format!(
-        "vortex_sub_hdr_{}_{}.txt",
-        std::process::id(),
-        now_secs()
-    ));
+    let validated = validate_subscription_url(url)?;
+    let url_str = validated.as_str();
+
+    let seq = SUB_HDR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let hdr_path =
+        std::env::temp_dir().join(format!("vortex_sub_hdr_{}_{seq}.txt", std::process::id()));
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&hdr_path);
     let hdr_str = hdr_path.to_string_lossy().to_string();
 
     let run_curl = |proxy: Option<&str>| {
         let mut cmd = std::process::Command::new("curl");
         cmd.args([
             "-fsSL",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-filesize",
+            "16777216",
             "--max-time",
             "20",
             "-A",
@@ -575,19 +591,13 @@ fn fetch_subscription_nodes(url: &str) -> Result<(Vec<Profile>, SubFetchMeta), V
         if let Some(p) = proxy {
             cmd.args(["-x", p]);
         }
-        cmd.arg(url).output()
+        cmd.arg("--").arg(url_str).output()
     };
 
     let mut output = run_curl(None)
         .map_err(|e| VortexError::Network(format!("Failed to fetch subscription: {e}")))?;
 
-    if !output.status.success()
-        && std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], crate::tunnel::PROXY_PORT)),
-            std::time::Duration::from_millis(80),
-        )
-        .is_ok()
-    {
+    if !output.status.success() && crate::tunnel::is_local_proxy_listening() {
         let proxy_url = format!("socks5h://127.0.0.1:{}", crate::tunnel::PROXY_PORT);
         if let Ok(retry_out) = run_curl(Some(&proxy_url)) {
             if retry_out.status.success() {
@@ -609,11 +619,12 @@ fn fetch_subscription_nodes(url: &str) -> Result<(Vec<Profile>, SubFetchMeta), V
 
     let meta = parse_subscription_headers(&raw_hdr);
     let body = String::from_utf8_lossy(&output.stdout).to_string();
-    let nodes = parse_any(&body)?;
+    // Never treat remote subscription body as local filesystem paths!
+    let nodes = parse_any_str(&body)?;
     Ok((nodes, meta))
 }
 
-fn replace_sub_profiles(sub_id: &str, nodes: Vec<Profile>) -> Result<usize, VortexError> {
+fn replace_sub_profiles_locked(sub_id: &str, nodes: Vec<Profile>) -> Result<usize, VortexError> {
     let existing = load_all();
     let active_id = crate::tunnel::load_session().map(|s| s.id);
 
@@ -640,7 +651,6 @@ fn replace_sub_profiles(sub_id: &str, nodes: Vec<Profile>) -> Result<usize, Vort
         }
         p.sub_id = Some(sub_id.to_string());
 
-        // Match an existing profile from this subscription to preserve stable ID, auth, tags, created_at
         let matched_pos = old_sub_profiles
             .iter()
             .position(|old| !kept_ids.contains(&old.id) && old.data == p.data)
@@ -658,9 +668,6 @@ fn replace_sub_profiles(sub_id: &str, nodes: Vec<Profile>) -> Result<usize, Vort
             p.id = old.id.clone();
             p.created_at = old.created_at.or(Some(now_secs()));
             p.updated_at = Some(now_secs());
-            if p.auth.is_none() {
-                p.auth = old.auth.clone();
-            }
             if p.tags.is_empty() {
                 p.tags = old.tags.clone();
             }
@@ -709,7 +716,9 @@ fn replace_sub_profiles(sub_id: &str, nodes: Vec<Profile>) -> Result<usize, Vort
 
     for old in old_sub_profiles {
         if !kept_ids.contains(&old.id) && active_id.as_deref() != Some(&old.id) {
-            let _ = remove(&old.id);
+            let path = profiles_dir().join(format!("{}.json", old.id));
+            invalidate_profile_cache(&path);
+            let _ = fs::remove_file(path);
         }
     }
 
@@ -717,11 +726,46 @@ fn replace_sub_profiles(sub_id: &str, nodes: Vec<Profile>) -> Result<usize, Vort
 }
 
 pub fn add_sub(url: &str, name: Option<&str>) -> Result<(Subscription, usize), VortexError> {
+    validate_subscription_url(url)?;
+    let (nodes, meta) = match fetch_subscription_nodes(url) {
+        Ok(n) => n,
+        Err(e) => {
+            let _lock = acquire_file_lock(&store_lock_path())?;
+            let mut subs = load_subs();
+            if let Some(pos) = subs.iter().position(|s| s.url == url) {
+                subs[pos].updated = Some(now_secs());
+                subs[pos].error = Some(e.to_string());
+                let _ = save_subs(&subs);
+            } else {
+                let (mut id, mut sub_name) = sub_name_from_url(url);
+                if let Some(h) = name.filter(|s| !s.trim().is_empty()) {
+                    sub_name = h.trim().to_string();
+                    id = slug(&sub_name);
+                }
+                let base = id.clone();
+                let mut idx = 2;
+                while subs.iter().any(|s| s.id == id) {
+                    id = format!("{base}-{idx}");
+                    idx += 1;
+                }
+                let mut failed = Subscription::new(id, sub_name, url.to_string());
+                failed.updated = Some(now_secs());
+                failed.error = Some(e.to_string());
+                subs.push(failed);
+                let _ = save_subs(&subs);
+            }
+            return Err(e);
+        }
+    };
+
+    let _lock = acquire_file_lock(&store_lock_path())?;
     let mut subs = load_subs();
     let (mut id, mut sub_name) = sub_name_from_url(url);
     if let Some(h) = name.filter(|s| !s.trim().is_empty()) {
         sub_name = h.trim().to_string();
         id = slug(&sub_name);
+    } else if let Some(title) = meta.title {
+        sub_name = title;
     }
 
     let existing_pos = subs.iter().position(|s| s.url == url);
@@ -737,29 +781,7 @@ pub fn add_sub(url: &str, name: Option<&str>) -> Result<(Subscription, usize), V
         id
     };
 
-    let (nodes, meta) = match fetch_subscription_nodes(url) {
-        Ok(n) => n,
-        Err(e) => {
-            let mut failed_sub = Subscription::new(sub_id.clone(), sub_name, url.to_string());
-            failed_sub.updated = Some(now_secs());
-            failed_sub.error = Some(e.to_string());
-            if let Some(pos) = existing_pos {
-                subs[pos] = failed_sub;
-            } else {
-                subs.push(failed_sub);
-            }
-            let _ = save_subs(&subs);
-            return Err(e);
-        }
-    };
-
-    if name.filter(|s| !s.trim().is_empty()).is_none() {
-        if let Some(title) = meta.title {
-            sub_name = title;
-        }
-    }
-
-    let imported_count = replace_sub_profiles(&sub_id, nodes)?;
+    let imported_count = replace_sub_profiles_locked(&sub_id, nodes)?;
 
     let mut sub = Subscription::new(sub_id, sub_name, url.to_string());
     sub.count = imported_count;
@@ -791,6 +813,7 @@ pub fn update_sub(id_or_url: &str) -> Result<(Subscription, usize), VortexError>
     let (nodes, meta) = match fetch_subscription_nodes(&sub.url) {
         Ok(res) => res,
         Err(e) => {
+            let _lock = acquire_file_lock(&store_lock_path())?;
             let mut all_subs = load_subs();
             if let Some(pos) = all_subs.iter().position(|s| s.id == sub.id) {
                 all_subs[pos].updated = Some(now_secs());
@@ -800,7 +823,9 @@ pub fn update_sub(id_or_url: &str) -> Result<(Subscription, usize), VortexError>
             return Err(e);
         }
     };
-    let count = replace_sub_profiles(&sub.id, nodes)?;
+
+    let _lock = acquire_file_lock(&store_lock_path())?;
+    let count = replace_sub_profiles_locked(&sub.id, nodes)?;
 
     let mut subs = load_subs();
     let mut updated_sub = sub;
@@ -837,47 +862,17 @@ pub fn update_all_subs() -> Result<SubUpdateResults, VortexError> {
     }
     let mut results = Vec::new();
     for sub in subs {
-        match fetch_subscription_nodes(&sub.url).and_then(|(nodes, meta)| {
-            let count = replace_sub_profiles(&sub.id, nodes)?;
-            Ok((count, meta))
-        }) {
-            Ok((count, meta)) => {
-                let mut all_subs = load_subs();
-                if let Some(pos) = all_subs.iter().position(|s| s.id == sub.id) {
-                    all_subs[pos].count = count;
-                    all_subs[pos].updated = Some(now_secs());
-                    all_subs[pos].error = None;
-                    if meta.upload_bytes.is_some() {
-                        all_subs[pos].upload_bytes = meta.upload_bytes;
-                    }
-                    if meta.download_bytes.is_some() {
-                        all_subs[pos].download_bytes = meta.download_bytes;
-                    }
-                    if meta.total_bytes.is_some() {
-                        all_subs[pos].total_bytes = meta.total_bytes;
-                    }
-                    if meta.expire_at.is_some() {
-                        all_subs[pos].expire_at = meta.expire_at;
-                    }
-                    let _ = save_subs(&all_subs);
-                }
-                results.push((sub.name, Ok(count)));
-            }
-            Err(e) => {
-                let mut all_subs = load_subs();
-                if let Some(pos) = all_subs.iter().position(|s| s.id == sub.id) {
-                    all_subs[pos].updated = Some(now_secs());
-                    all_subs[pos].error = Some(e.to_string());
-                    let _ = save_subs(&all_subs);
-                }
-                results.push((sub.name, Err(e)));
-            }
+        let name = sub.name.clone();
+        match update_sub(&sub.id) {
+            Ok((_, count)) => results.push((name, Ok(count))),
+            Err(e) => results.push((name, Err(e))),
         }
     }
     Ok(results)
 }
 
 pub fn remove_sub(id_or_url: &str, cleanup_nodes: bool) -> Result<usize, VortexError> {
+    let _lock = acquire_file_lock(&store_lock_path())?;
     let mut subs = load_subs();
     let pos = subs
         .iter()
@@ -894,7 +889,9 @@ pub fn remove_sub(id_or_url: &str, cleanup_nodes: bool) -> Result<usize, VortexE
                 if active_id.as_deref() == Some(&p.id) {
                     continue;
                 }
-                remove(&p.id)?;
+                let path = profiles_dir().join(format!("{}.json", p.id));
+                invalidate_profile_cache(&path);
+                let _ = fs::remove_file(path);
                 removed_count += 1;
             }
         }
@@ -907,11 +904,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_secure_storage_roundtrip() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("vortex_test_storage_{}", std::process::id()));
+    fn test_validate_subscription_url_security() {
+        assert!(validate_subscription_url("https://sub.example.com/feed?t=1").is_ok());
+        assert!(validate_subscription_url("-K/etc/passwd").is_err());
+        assert!(validate_subscription_url("file:///etc/shadow").is_err());
+        assert!(validate_subscription_url("http://127.0.0.1:9090/connections").is_err());
+        assert!(validate_subscription_url("http://169.254.169.254/latest/meta-data").is_err());
+    }
+
+    #[test]
+    fn test_secure_storage_dir_roundtrip() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "vortex_test_storage_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
         let _ = fs::remove_dir_all(&temp_dir);
-        std::env::set_var("VORTEX_CONFIG_DIR", temp_dir.to_str().unwrap());
+        fs::create_dir_all(&temp_dir).unwrap();
 
         let mut p = Profile::new(
             "test-secure-node",
@@ -922,20 +931,24 @@ mod tests {
         );
         p.populate_metadata();
 
-        save_profile(&p).unwrap();
-        let loaded = load_profile_from_path(&profiles_dir().join("test-secure-node.json")).unwrap();
+        save_profile_to_dir(&p, &temp_dir).unwrap();
+        let file = temp_dir.join("test-secure-node.json");
+        let loaded = load_profile_from_path(&file).unwrap();
         assert_eq!(loaded.id, p.id);
         assert_eq!(loaded.data, p.data);
         assert_eq!(loaded.engine, crate::model::CoreEngine::Xray);
 
-        // Verify the file on disk does NOT contain the plaintext UUID!
-        let raw_disk = fs::read_to_string(profiles_dir().join("test-secure-node.json")).unwrap();
+        let raw_disk = fs::read_to_string(&file).unwrap();
         assert!(!raw_disk.contains("secret-uuid"));
         assert!(raw_disk.contains("encrypted_data"));
 
-        remove("test-secure-node").unwrap();
-        std::env::remove_var("VORTEX_CONFIG_DIR");
-        let _ = fs::remove_dir_all(temp_dir);
+        // Path traversal rejected
+        let mut bad = p.clone();
+        bad.id = "../escape".into();
+        assert!(save_profile_to_dir(&bad, &temp_dir).is_err());
+        assert!(remove("../escape").is_err());
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

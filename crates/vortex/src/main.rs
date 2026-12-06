@@ -8,12 +8,13 @@ mod ui;
 use cli::*;
 
 const HELP: &str = "\
-vortex — elite cyber warfare VPN & proxy manager for Omarchy
+vortex — lightweight Xray-core & sing-box VPN / proxy manager for Linux
 
-  vortex                         open the cyber warfare TUI
+  vortex                         open the interactive TUI
+  vortex status [--json|--waybar] inspect active tunnel, mode & kill-switch status
   vortex mode [tunnel|proxy|toggle] inspect or set operational mode (VPN vs SOCKS5/HTTP)
-  vortex add <x>                 import share link, sub URL, QR image (.png), or .conf/.ovpn
-  vortex list [--json]           list profiles
+  vortex add <x>                 import share link, sub URL, QR image, Clash YAML, or Xray/sing-box JSON
+  vortex list [--json]           list profiles (redacted in JSON output)
   vortex up|connect [n|name]     connect (number from `list`, or part of name; no arg = last used)
   vortex down                    disconnect active tunnel
   vortex toggle                  toggle connection (disconnect if up, connect best/last if down)
@@ -24,19 +25,18 @@ vortex — elite cyber warfare VPN & proxy manager for Omarchy
   vortex qr [n|name]             render compact terminal QR code for mobile scanning
   vortex conf [n|name]           show full config text (--copy to clipboard, --export to file)
   vortex proxy [env|unset|test]  manage local SOCKS5/HTTP proxy bridge (:1080) (--fish supported)
-  vortex shield [on|off]         stealth kill switch & anti-leak shield (alias: killswitch)
+  vortex shield [on|off|toggle]  stealth kill switch & anti-leak shield (alias: killswitch)
   vortex failover [mode]         configure daemon failover (manual|auto|fallback|load_balance)
   vortex leaks [--json]          comprehensive leak audit (IP, DNS, IPv6, WebRTC/STUN)
   vortex recon [n|name]          deep node reconnaissance (ASN, GeoIP, TLS cert, jitter)
   vortex speed [--json]          measure live download, upload & loaded latency
   vortex flows [--kill ID|--json] live socket & traffic sniffer (active connections)
-  vortex logs [-f] [-n N]        stream or tail tunnel core logs
-  vortex watch                   stream real-time daemon events & throughput
+  vortex logs [-f] [-n N]        stream or tail tunnel core logs (--json supported)
+  vortex watch                   stream real-time daemon events as JSONL
   vortex route                   split tunneling (list|explain|bypass|block|app|rm|preset|clear)
-  vortex history [--json]        inspect cumulative traffic accounting & usage metrics
+  vortex history [--json|--csv]  inspect or export cumulative traffic accounting (--since 24h|7d)
   vortex sub list|add|update|rm  manage tracked subscriptions & quota tracking
   vortex update                  sync all subscriptions
-  vortex auth <n|name> [--clear] manage OpenVPN username & password (with save mode)
   vortex rename <n|name> <new>   rename a profile
   vortex rm <n|name>             delete a profile
   vortex core [cmd]              manage cores & rule-sets (status|install|update|rollback|rules-update)
@@ -46,8 +46,9 @@ vortex — elite cyber warfare VPN & proxy manager for Omarchy
   vortex setup                   grant network capabilities to Vortex managed binaries
   vortex completion <shell>      generate shell autocompletions (bash, zsh, fish)
 
-protocols: VLESS · VMess · Trojan · Shadowsocks · Hysteria2 · TUIC · AnyTLS · REALITY · XHTTP
-           WireGuard · AmneziaWG · OpenVPN · Clash/Mihomo YAML · Amnezia vpn:// links
+cores:     sing-box (primary TUN/proxy router) + Xray-core (v2ray / REALITY / XHTTP / XDrive bridge)
+protocols: VLESS · VMess · Trojan · Shadowsocks · Hysteria2 · TUIC · AnyTLS
+           Clash/Mihomo YAML · Raw Xray & sing-box JSON · Base64 Subscriptions
 ";
 
 fn main() -> Result<()> {
@@ -67,7 +68,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Diagnostic, proxy, status, inspection, and desktop commands that do not require root:
     match args.first().map(String::as_str) {
         Some("doctor") => return handle_doctor(&args),
         Some("check") | Some("--check") => return handle_check(),
@@ -103,10 +103,13 @@ fn main() -> Result<()> {
         Some("xray") => return handle_xray(&args),
         Some("best") => return handle_best(),
         Some("up") | Some("connect") => {
+            if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) {
+                println!("usage: vortex up [number|name]");
+                return Ok(());
+            }
             let p = find(&args[1..].join(" "))?;
             return connect_profile(&p);
         }
-        Some("auth") => return handle_auth(&args),
         _ => {}
     }
 
@@ -120,7 +123,7 @@ fn main() -> Result<()> {
                 let caps_ok = preflight.singbox_has_caps
                     || (!preflight.singbox_found && preflight.xray_has_caps);
                 if !caps_ok {
-                    return reexec_sudo(&args);
+                    return reexec_sudo(&args, false);
                 }
             }
             store::ensure_dirs()?;

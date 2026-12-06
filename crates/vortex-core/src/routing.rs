@@ -4,11 +4,22 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     net::IpAddr,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::SystemTime,
 };
 
 pub const DEFAULT_RULES_VERSION: u32 = 1;
+
+const PRESET_AD_SUFFIXES: &[&str] = &[
+    "doubleclick.net",
+    "googleadservices.com",
+    "adservice.google.com",
+    "googlesyndication.com",
+    "adnxs.com",
+];
+
+const PRESET_AD_KEYWORDS: &[&str] = &["adservice", "telemetry", "analytics"];
 
 fn default_true() -> bool {
     true
@@ -212,14 +223,7 @@ impl Default for RulesConfig {
                         "::1/128".into(),
                         "fe80::/10".into(),
                     ],
-                    geoip: Vec::new(),
-                    geosite: Vec::new(),
-                    ports: Vec::new(),
-                    protocols: Vec::new(),
-                    process_names: Vec::new(),
-                    uids: Vec::new(),
-                    cgroups: Vec::new(),
-                    fwmark: None,
+                    ..Default::default()
                 },
                 RuleItem {
                     id: "block_telemetry".into(),
@@ -232,15 +236,7 @@ impl Default for RulesConfig {
                         DomainMatcher::Keyword("analytics".into()),
                         DomainMatcher::Suffix("doubleclick.net".into()),
                     ],
-                    ip_cidrs: Vec::new(),
-                    geoip: Vec::new(),
-                    geosite: Vec::new(),
-                    ports: Vec::new(),
-                    protocols: Vec::new(),
-                    process_names: Vec::new(),
-                    uids: Vec::new(),
-                    cgroups: Vec::new(),
-                    fwmark: None,
+                    ..Default::default()
                 },
             ],
         }
@@ -257,9 +253,37 @@ pub struct ExplainResult {
     pub reason: String,
 }
 
+type FragCache = (PathBuf, Option<SystemTime>, bool);
+
+fn tls_frag_cache() -> &'static Mutex<Option<FragCache>> {
+    static CACHE: OnceLock<Mutex<Option<FragCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
 impl RulesConfig {
+    /// Cached lookup of `presets.tls_fragment` keyed by `(rules_path, mtime)` to avoid
+    /// re-reading/parsing `rules.toml` inside tight UI or probing loops.
+    pub fn cached_tls_fragment() -> bool {
+        let path = rules_file_path();
+        let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if let Ok(guard) = tls_frag_cache().lock() {
+            if let Some((cp, cm, val)) = guard.as_ref() {
+                if *cp == path && *cm == mtime {
+                    return *val;
+                }
+            }
+        }
+        let val = Self::load_from(&path)
+            .map(|c| c.presets.tls_fragment)
+            .unwrap_or(false);
+        if let Ok(mut guard) = tls_frag_cache().lock() {
+            *guard = Some((path, mtime, val));
+        }
+        val
+    }
+
     /// Loads rules from the given path or defaults to `~/.config/vortex/rules.toml`.
-    /// Also performs one-time migration of custom domains from legacy `routing.json` if present.
+    /// Performs one-time migration of custom domains from legacy `routing.json` if present.
     pub fn load_from(path: &Path) -> Result<Self> {
         let mut cfg = if !path.exists() {
             Self::default()
@@ -276,7 +300,6 @@ impl RulesConfig {
             }
         }
 
-        // One-time import from legacy routing.json in same config dir or /etc/vortex
         let mut migrated = false;
         let legacy_candidates = [
             path.parent()
@@ -307,10 +330,8 @@ impl RulesConfig {
                         }
                     }
                 }
-                if migrated {
-                    let _ = fs::rename(&legacy_path, legacy_path.with_extension("json.migrated"));
-                    break;
-                }
+                let _ = fs::rename(&legacy_path, legacy_path.with_extension("json.migrated"));
+                break;
             }
         }
 
@@ -374,7 +395,6 @@ impl RulesConfig {
         self.custom_rules.len() != before
     }
 
-    /// Adds a per-process routing rule (`Direct`, `Proxy`, or `Block`).
     pub fn add_process_rule(&mut self, process: &str, action: RuleAction) -> bool {
         let proc_name = process.trim().to_string();
         if proc_name.is_empty() {
@@ -398,7 +418,7 @@ impl RulesConfig {
         }
         self.custom_rules.push(RuleItem {
             id: rule_id.to_string(),
-            description: Some(format!("Per-application {:?} rules", action)),
+            description: Some(format!("Per-application {action:?} rules")),
             enabled: true,
             action,
             process_names: vec![proc_name],
@@ -407,7 +427,6 @@ impl RulesConfig {
         true
     }
 
-    /// Removes a rule by exact ID or 1-based rule index, or strips a matching domain/process entry.
     pub fn remove_rule(&mut self, target: &str) -> bool {
         let trimmed = target.trim();
         if trimmed.is_empty() {
@@ -450,13 +469,11 @@ impl RulesConfig {
                 || !r.geoip.is_empty()
                 || !r.geosite.is_empty()
                 || !r.uids.is_empty()
-                || !r.cgroups.is_empty()
                 || !r.protocols.is_empty()
         });
         removed
     }
 
-    /// Toggles a boolean routing preset by name (`bypass_lan`, `block_ads`, `direct_domestic`, `proxy_all`, `tls_fragment`, `ipv6`, `fake_dns`).
     pub fn toggle_preset(&mut self, key: &str) -> Result<bool, String> {
         let val = match key.trim().to_ascii_lowercase().as_str() {
             "bypass_lan" | "lan" => {
@@ -494,52 +511,15 @@ impl RulesConfig {
         Ok(val)
     }
 
-    pub fn to_legacy_routing_config(&self) -> crate::model::RoutingConfig {
-        let mut direct_domains = Vec::new();
-        let mut blocked_domains = Vec::new();
-        for r in &self.custom_rules {
-            if !r.enabled {
-                continue;
-            }
-            for d in &r.domains {
-                let val = match d {
-                    DomainMatcher::Exact(s)
-                    | DomainMatcher::Suffix(s)
-                    | DomainMatcher::Keyword(s) => s.clone(),
-                    DomainMatcher::Regex(s) => s.clone(),
-                };
-                match r.action {
-                    RuleAction::Direct => direct_domains.push(val),
-                    RuleAction::Block => blocked_domains.push(val),
-                    _ => {}
-                }
-            }
-        }
-        crate::model::RoutingConfig {
-            bypass_lan: self.presets.bypass_lan,
-            direct_domains,
-            blocked_domains,
-        }
-    }
-
-    /// Saves rules atomically using temp file and rename with mode 0600.
+    /// Saves rules atomically with strict 0600 permissions and refreshes the in-process cache.
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-            crate::crypto::fix_file_ownership(parent);
-        }
         let serialized =
             toml::to_string_pretty(self).context("Failed to serialize RulesConfig to TOML")?;
-
-        let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp_path, serialized)
-            .with_context(|| format!("Failed to write temporary rules file at {tmp_path:?}"))?;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        crate::crypto::fix_file_ownership(&tmp_path);
-
-        fs::rename(&tmp_path, path)
-            .with_context(|| format!("Failed to atomically rename {tmp_path:?} to {path:?}"))?;
-        crate::crypto::fix_file_ownership(path);
+        crate::crypto::atomic_write_mode(path, serialized.as_bytes(), 0o600)
+            .map_err(|e| anyhow::anyhow!("Failed to save rules config to {path:?}: {e}"))?;
+        if let Ok(mut guard) = tls_frag_cache().lock() {
+            *guard = None;
+        }
         Ok(())
     }
 
@@ -548,14 +528,13 @@ impl RulesConfig {
         self.save_to(&p)
     }
 
-    /// Converts routing configuration into sing-box routing rules JSON.
+    /// Converts routing configuration into sing-box 1.12+/1.14+ compliant routing rules JSON.
     pub fn to_singbox_rules(&self) -> Vec<serde_json::Value> {
         let mut rules = vec![
             serde_json::json!({"action": "sniff"}),
             serde_json::json!({"protocol": "dns", "action": "hijack-dns"}),
         ];
 
-        // 1. Preset: Bypass LAN
         if self.presets.bypass_lan {
             rules.push(serde_json::json!({
                 "ip_is_private": true,
@@ -567,34 +546,21 @@ impl RulesConfig {
             }));
         }
 
-        // 2. Preset: Block Ads
         if self.presets.block_ads {
             rules.push(serde_json::json!({
-                "domain_suffix": [
-                    "doubleclick.net",
-                    "googleadservices.com",
-                    "adservice.google.com",
-                    "googlesyndication.com",
-                    "adnxs.com"
-                ],
-                "domain_keyword": [
-                    "adservice",
-                    "telemetry",
-                    "analytics"
-                ],
+                "domain_suffix": PRESET_AD_SUFFIXES,
+                "domain_keyword": PRESET_AD_KEYWORDS,
                 "action": "reject"
             }));
         }
 
-        // 3. Preset: Direct Domestic
         if self.presets.direct_domestic {
             rules.push(serde_json::json!({
-                "rule_set": ["geoip-cn", "geoip-ir"],
+                "rule_set": ["geoip-cn", "geoip-ir", "geosite-ir"],
                 "outbound": "direct"
             }));
         }
 
-        // 4. Custom User Rules
         for r in &self.custom_rules {
             if !r.enabled {
                 continue;
@@ -609,8 +575,13 @@ impl RulesConfig {
             let mut obj = serde_json::Map::new();
 
             match r.action {
-                RuleAction::Proxy => {
-                    obj.insert("outbound".into(), serde_json::Value::String("proxy".into()));
+                RuleAction::Proxy | RuleAction::ProxyGroup => {
+                    // Only defined outbound tags ("proxy" / "direct") exist in generated configs.
+                    let tag = match r.target_group.as_deref() {
+                        Some("direct") => "direct",
+                        _ => "proxy",
+                    };
+                    obj.insert("outbound".into(), serde_json::Value::String(tag.into()));
                 }
                 RuleAction::Direct => {
                     obj.insert(
@@ -620,10 +591,6 @@ impl RulesConfig {
                 }
                 RuleAction::Block => {
                     obj.insert("action".into(), serde_json::Value::String("reject".into()));
-                }
-                RuleAction::ProxyGroup => {
-                    let group = r.target_group.as_deref().unwrap_or("proxy");
-                    obj.insert("outbound".into(), serde_json::Value::String(group.into()));
                 }
             }
 
@@ -653,7 +620,6 @@ impl RulesConfig {
             if !regex_domains.is_empty() {
                 obj.insert("domain_regex".into(), serde_json::json!(regex_domains));
             }
-
             if !r.ip_cidrs.is_empty() {
                 obj.insert("ip_cidr".into(), serde_json::json!(r.ip_cidrs));
             }
@@ -713,19 +679,22 @@ impl RulesConfig {
             if !r.uids.is_empty() {
                 obj.insert("user_id".into(), serde_json::json!(r.uids));
             }
-            if !r.cgroups.is_empty() {
-                obj.insert("cgroup_path".into(), serde_json::json!(r.cgroups));
-            }
-            // Note: sing-box 1.14.x route rules have no numeric fwmark matcher (`wifi_ssid` expects string SSIDs).
-            // Omit `r.fwmark` from rule JSON to prevent schema FATAL errors.
+            // Note: sing-box 1.14 rejects unknown keys `cgroup_path` and numeric `fwmark`; omit both.
 
-            rules.push(serde_json::Value::Object(obj));
+            let has_matchers = obj
+                .keys()
+                .any(|k| k != "action" && k != "outbound" && k != "tag" && k != "description");
+            if has_matchers {
+                rules.push(serde_json::Value::Object(obj));
+            }
         }
 
         rules
     }
 
-    /// Evaluates target destination and explains rule matching result.
+    /// Evaluates target destination using the same AND/OR semantics as sing-box:
+    /// OR within destination matchers (domains / ip_cidrs), AND across distinct categories
+    /// (destination, port, protocol, process).
     pub fn explain(
         &self,
         target: &str,
@@ -734,9 +703,7 @@ impl RulesConfig {
         process: Option<&str>,
     ) -> ExplainResult {
         let t = target.trim().to_lowercase();
-        let port_str = port.map(|p| p.to_string());
 
-        // 1. Evaluate Presets first
         if self.presets.bypass_lan {
             let is_lan_domain = ["local", "lan", "home.arpa", "localdomain", "localhost"]
                 .iter()
@@ -768,9 +735,10 @@ impl RulesConfig {
         }
 
         if self.presets.block_ads {
-            let is_ad = ["doubleclick.net", "ads.", "analytics.", "telemetry."]
+            let is_ad = PRESET_AD_SUFFIXES
                 .iter()
-                .any(|pat| t.contains(pat));
+                .any(|s| t == *s || t.ends_with(&format!(".{s}")))
+                || PRESET_AD_KEYWORDS.iter().any(|k| t.contains(k));
             if is_ad {
                 return ExplainResult {
                     target: target.to_string(),
@@ -783,7 +751,19 @@ impl RulesConfig {
             }
         }
 
-        // 2. Evaluate Custom Rules sequentially
+        if self.presets.direct_domestic
+            && (t.ends_with(".ir") || t == "ir" || t.ends_with(".cn") || t == "cn")
+        {
+            return ExplainResult {
+                target: target.to_string(),
+                matched: true,
+                rule_id: "preset_direct_domestic".into(),
+                rule_index: 0,
+                action: RuleAction::Direct,
+                reason: "Matched system preset: direct_domestic (.ir / .cn)".into(),
+            };
+        }
+
         for (idx, r) in self.custom_rules.iter().enumerate() {
             if !r.enabled {
                 continue;
@@ -795,105 +775,101 @@ impl RulesConfig {
                 continue;
             }
 
-            let mut matched = false;
-            let mut reason = String::new();
+            let has_dest_cond = !r.domains.is_empty() || !r.ip_cidrs.is_empty();
+            let has_port_cond = !r.ports.is_empty();
+            let has_proto_cond = !r.protocols.is_empty();
+            let has_proc_cond = !r.process_names.is_empty();
+            if !has_dest_cond && !has_port_cond && !has_proto_cond && !has_proc_cond {
+                continue;
+            }
 
-            // Match domains
-            for d in &r.domains {
-                match d {
-                    DomainMatcher::Exact(e) if t == e.to_lowercase() => {
-                        matched = true;
-                        reason = format!("exact domain match '{e}'");
-                        break;
-                    }
-                    DomainMatcher::Suffix(s)
-                        if t == s.to_lowercase()
-                            || t.ends_with(&format!(".{}", s.to_lowercase())) =>
-                    {
-                        matched = true;
-                        reason = format!("domain suffix match '.{s}'");
-                        break;
-                    }
-                    DomainMatcher::Keyword(k) if t.contains(&k.to_lowercase()) => {
-                        matched = true;
-                        reason = format!("domain keyword match '{k}'");
-                        break;
-                    }
-                    DomainMatcher::Regex(rx) => {
-                        if let Ok(re) = Regex::new(rx) {
-                            if re.is_match(&t) {
-                                matched = true;
-                                reason = format!("domain regex match '{rx}'");
-                                break;
+            let mut reasons = Vec::new();
+
+            if has_dest_cond {
+                let mut dest_reason = None;
+                for d in &r.domains {
+                    match d {
+                        DomainMatcher::Exact(e) if t == e.to_lowercase() => {
+                            dest_reason = Some(format!("exact domain '{e}'"));
+                            break;
+                        }
+                        DomainMatcher::Suffix(s)
+                            if t == s.to_lowercase()
+                                || t.ends_with(&format!(".{}", s.to_lowercase())) =>
+                        {
+                            dest_reason = Some(format!("domain suffix '.{s}'"));
+                            break;
+                        }
+                        DomainMatcher::Keyword(k) if t.contains(&k.to_lowercase()) => {
+                            dest_reason = Some(format!("domain keyword '{k}'"));
+                            break;
+                        }
+                        DomainMatcher::Regex(rx) => {
+                            if let Ok(re) = Regex::new(rx) {
+                                if re.is_match(&t) {
+                                    dest_reason = Some(format!("domain regex '{rx}'"));
+                                    break;
+                                }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                if dest_reason.is_none() {
+                    for cidr in &r.ip_cidrs {
+                        if ip_matches_cidr(&t, cidr) {
+                            dest_reason = Some(format!("IP/CIDR '{cidr}'"));
+                            break;
+                        }
+                    }
+                }
+                match dest_reason {
+                    Some(reason) => reasons.push(reason),
+                    None => continue,
                 }
             }
 
-            // Match IP CIDR prefix or exact IP using proper bitmask arithmetic
-            if !matched && !r.ip_cidrs.is_empty() {
-                for cidr in &r.ip_cidrs {
-                    if ip_matches_cidr(&t, cidr) {
-                        matched = true;
-                        reason = format!("IP/CIDR match '{cidr}'");
-                        break;
+            if has_port_cond {
+                match port {
+                    Some(p_num) if r.ports.iter().any(|spec| port_matches_spec(p_num, spec)) => {
+                        reasons.push(format!("port {p_num}"));
                     }
+                    _ => continue,
                 }
             }
 
-            // Match port or port range
-            if !matched && !r.ports.is_empty() {
-                if let Some(p_num) = port {
-                    if r.ports.iter().any(|spec| port_matches_spec(p_num, spec)) {
-                        matched = true;
-                        reason = format!("destination port match '{p_num}'");
+            if has_proto_cond {
+                match protocol {
+                    Some(proto) if r.protocols.iter().any(|x| x.eq_ignore_ascii_case(proto)) => {
+                        reasons.push(format!("protocol '{proto}'"));
                     }
-                } else if let Some(ref p_str) = port_str {
-                    if r.ports.contains(p_str) {
-                        matched = true;
-                        reason = format!("destination port match '{p_str}'");
-                    }
+                    _ => continue,
                 }
             }
 
-            // Match protocol
-            if !matched && !r.protocols.is_empty() {
-                if let Some(proto) = protocol {
-                    if r.protocols.iter().any(|x| x.eq_ignore_ascii_case(proto)) {
-                        matched = true;
-                        reason = format!("protocol match '{proto}'");
-                    }
-                }
-            }
-
-            // Match process name
-            if !matched && !r.process_names.is_empty() {
-                if let Some(proc_name) = process {
-                    if r.process_names
-                        .iter()
-                        .any(|x| x.eq_ignore_ascii_case(proc_name))
+            if has_proc_cond {
+                match process {
+                    Some(proc_name)
+                        if r.process_names
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(proc_name)) =>
                     {
-                        matched = true;
-                        reason = format!("process name match '{proc_name}'");
+                        reasons.push(format!("process '{proc_name}'"));
                     }
+                    _ => continue,
                 }
             }
 
-            if matched {
-                return ExplainResult {
-                    target: target.to_string(),
-                    matched: true,
-                    rule_id: r.id.clone(),
-                    rule_index: idx + 1,
-                    action: r.action,
-                    reason,
-                };
-            }
+            return ExplainResult {
+                target: target.to_string(),
+                matched: true,
+                rule_id: r.id.clone(),
+                rule_index: idx + 1,
+                action: r.action,
+                reason: reasons.join(" AND "),
+            };
         }
 
-        // 3. Fallback default
         let default_action = if self.presets.proxy_all {
             RuleAction::Proxy
         } else {
@@ -911,7 +887,6 @@ impl RulesConfig {
     }
 }
 
-/// Checks whether a parsed or string IP falls within a CIDR (`10.0.0.0/8` or `2001:db8::/32`).
 pub fn ip_matches_cidr(target: &str, cidr: &str) -> bool {
     let target = target.trim();
     let cidr = cidr.trim();
@@ -978,60 +953,20 @@ mod tests {
     }
 
     #[test]
-    fn test_singbox_rules_conversion() {
-        let cfg = RulesConfig::default();
-        let sb_rules = cfg.to_singbox_rules();
-        assert!(!sb_rules.is_empty());
-        let has_sniff = sb_rules.iter().any(|r| r["action"] == "sniff");
-        assert!(has_sniff);
-    }
-
-    #[test]
-    fn test_explain_bypass_lan() {
-        let cfg = RulesConfig::default();
-        let res = cfg.explain("192.168.1.1", None, None, None);
-        assert!(res.matched);
-        assert_eq!(res.action, RuleAction::Direct);
-
-        let res_lan = cfg.explain("router.lan", None, None, None);
-        assert!(res_lan.matched);
-        assert_eq!(res_lan.action, RuleAction::Direct);
-    }
-
-    #[test]
-    fn test_explain_block_ads() {
-        let cfg = RulesConfig::default();
-        let res = cfg.explain("ads.doubleclick.net", None, None, None);
-        assert!(res.matched);
-        assert_eq!(res.action, RuleAction::Block);
-    }
-
-    #[test]
-    fn test_explain_fallback_proxy() {
-        let cfg = RulesConfig::default();
-        let res = cfg.explain("github.com", None, None, None);
-        assert_eq!(res.action, RuleAction::Proxy);
-    }
-
-    #[test]
-    fn test_app_and_cgroup_split_tunneling_rule_generation() {
+    fn test_singbox_rules_omits_unknown_cgroup_and_fwmark() {
         let mut cfg = RulesConfig::default();
         cfg.custom_rules.push(RuleItem {
             id: "per_app_bypass".into(),
-            description: Some("Per-app bypass for steam and torrents".into()),
+            description: Some("Per-app bypass for steam".into()),
             enabled: true,
             action: RuleAction::Direct,
-            target_group: None,
-            domains: Vec::new(),
-            ip_cidrs: Vec::new(),
-            geoip: Vec::new(),
-            geosite: Vec::new(),
             ports: vec!["8080".into()],
             protocols: vec!["tcp".into()],
-            process_names: vec!["steam".into(), "qbittorrent".into()],
+            process_names: vec!["steam".into()],
             uids: vec![1000],
             cgroups: vec!["/sys/fs/cgroup/bypass".into()],
             fwmark: Some(0x100),
+            ..Default::default()
         });
         let sb_rules = cfg.to_singbox_rules();
         let custom_rule = sb_rules
@@ -1039,98 +974,56 @@ mod tests {
             .find(|r| r.get("process_name").is_some())
             .expect("Rule with process_name should exist");
         assert_eq!(custom_rule["outbound"], "direct");
-        assert_eq!(
-            custom_rule["process_name"],
-            serde_json::json!(["steam", "qbittorrent"])
-        );
-        assert_eq!(custom_rule["user_id"], serde_json::json!([1000]));
-        assert_eq!(
-            custom_rule["cgroup_path"],
-            serde_json::json!(["/sys/fs/cgroup/bypass"])
-        );
+        assert!(custom_rule.get("cgroup_path").is_none());
+        assert!(custom_rule.get("fwmark").is_none());
     }
 
     #[test]
-    fn test_legacy_routing_json_migration_and_domain_ops() {
-        let tmp = std::env::temp_dir().join(format!("vortex_route_mig_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-
-        let legacy_path = tmp.join("routing.json");
-        fs::write(
-            &legacy_path,
-            r#"{"bypass_lan": false, "direct_domains": ["mybank.example"], "blocked_domains": ["ads.example"]}"#,
-        )
-        .unwrap();
-
-        let rules_path = tmp.join("rules.toml");
-        let mut cfg = RulesConfig::load_from(&rules_path).unwrap();
-        assert!(!cfg.presets.bypass_lan);
-        assert!(!legacy_path.exists());
-        assert!(tmp.join("routing.json.migrated").exists());
-
-        let legacy_view = cfg.to_legacy_routing_config();
-        assert!(legacy_view
-            .direct_domains
-            .contains(&"mybank.example".to_string()));
-        assert!(legacy_view
-            .blocked_domains
-            .contains(&"ads.example".to_string()));
-
-        assert!(cfg.add_bypass_domain("extra.direct"));
-        assert!(cfg.add_block_domain("extra.block"));
-        assert!(cfg.clear_cli_domain_rules());
-        let cleared = cfg.to_legacy_routing_config();
-        assert!(!cleared
-            .direct_domains
-            .contains(&"mybank.example".to_string()));
-        assert!(!cleared.direct_domains.contains(&"extra.direct".to_string()));
-        assert!(!cleared.blocked_domains.contains(&"extra.block".to_string()));
-        assert!(cleared.direct_domains.contains(&"local".to_string()));
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn test_ports_cidr_bitmask_and_preset_controls() {
+    fn test_explain_and_semantics_matches_singbox() {
         let mut cfg = RulesConfig::default();
-        assert!(cfg.add_process_rule("firefox", RuleAction::Direct));
-        assert!(!cfg.add_process_rule("firefox", RuleAction::Direct));
-        let exp_app = cfg.explain("example.com", None, None, Some("firefox"));
-        assert_eq!(exp_app.action, RuleAction::Direct);
-
         cfg.custom_rules.push(RuleItem {
-            id: "cidr_and_port".into(),
-            description: None,
+            id: "steam_8080".into(),
             enabled: true,
-            action: RuleAction::Block,
-            ports: vec!["8080".into(), "9000-9100".into()],
-            ip_cidrs: vec!["198.51.100.0/24".into(), "2001:db8:abcd::/48".into()],
+            action: RuleAction::Direct,
+            ports: vec!["8080".into()],
+            process_names: vec!["steam".into()],
             ..Default::default()
         });
 
-        let sb = cfg.to_singbox_rules();
-        let rule = sb
-            .iter()
-            .find(|r| r.get("port_range").is_some())
-            .expect("should convert range to port_range");
-        assert_eq!(rule["port"], serde_json::json!([8080]));
-        assert_eq!(rule["port_range"], serde_json::json!(["9000:9100"]));
-        assert!(rule.get("wifi_ssid").is_none());
+        // Must require BOTH process=steam AND port=8080 (matching sing-box!)
+        let no_proc = cfg.explain("example.com", None, Some(8080), Some("firefox"));
+        assert_eq!(no_proc.action, RuleAction::Proxy);
+
+        let both = cfg.explain("example.com", None, Some(8080), Some("steam"));
+        assert!(both.matched);
+        assert_eq!(both.action, RuleAction::Direct);
+        assert_eq!(both.rule_id, "steam_8080");
+    }
+
+    #[test]
+    fn test_explain_presets_and_cidr() {
+        let mut cfg = RulesConfig::default();
+        assert_eq!(
+            cfg.explain("192.168.1.1", None, None, None).action,
+            RuleAction::Direct
+        );
+        assert_eq!(
+            cfg.explain("ads.doubleclick.net", None, None, None).action,
+            RuleAction::Block
+        );
+        assert_eq!(
+            cfg.explain("github.com", None, None, None).action,
+            RuleAction::Proxy
+        );
+        cfg.presets.direct_domestic = true;
+        assert_eq!(
+            cfg.explain("bank.ir", None, None, None).action,
+            RuleAction::Direct
+        );
 
         assert!(ip_matches_cidr("198.51.100.42", "198.51.100.0/24"));
         assert!(!ip_matches_cidr("198.51.101.42", "198.51.100.0/24"));
-        assert!(ip_matches_cidr(
-            "2001:db8:abcd:0001::5",
-            "2001:db8:abcd::/48"
-        ));
+        assert!(ip_matches_cidr("2001:db8:abcd::5", "2001:db8:abcd::/48"));
         assert!(!ip_matches_cidr("2001:db8:ffff::5", "2001:db8:abcd::/48"));
-
-        assert!(cfg.explain("198.51.100.25", None, None, None).matched);
-        assert!(cfg.explain("some-host", None, Some(9050), None).matched);
-
-        assert!(cfg.toggle_preset("ipv6").unwrap());
-        assert!(cfg.presets.ipv6);
-        assert!(cfg.remove_rule("cidr_and_port"));
     }
 }

@@ -1,11 +1,13 @@
 use anyhow::{bail, Result};
+use std::path::PathBuf;
 use vortex_core::ipc::{IpcRequest, IpcResponse};
+use vortex_core::model::Profile;
 use vortex_core::{store, tunnel};
 
 use super::get_ipc;
 use super::status::{detect_country_flag, trunc_str};
 
-pub fn load_profiles() -> Vec<store::Profile> {
+pub fn load_profiles() -> Vec<Profile> {
     if let Some(client) = get_ipc() {
         if let Ok(IpcResponse::Profiles(profiles)) = client.request_sync(&IpcRequest::GetProfiles) {
             if !profiles.is_empty() {
@@ -16,15 +18,14 @@ pub fn load_profiles() -> Vec<store::Profile> {
     store::load_all()
 }
 
-pub fn find(q: &str) -> Result<store::Profile> {
-    let all = load_profiles();
+pub fn find_in(all: &[Profile], q: &str, last_id: Option<&str>) -> Result<Profile> {
     let q = q.trim().to_lowercase();
     if q.is_empty() {
-        let id = store::last()
-            .ok_or_else(|| anyhow::anyhow!("no profile given and none used before"))?;
+        let id = last_id.ok_or_else(|| anyhow::anyhow!("no profile given and none used before"))?;
         return all
-            .into_iter()
+            .iter()
             .find(|p| p.id == id)
+            .cloned()
             .ok_or_else(|| anyhow::anyhow!("last used profile no longer exists"));
     }
     if let Ok(n) = q.parse::<usize>() {
@@ -32,7 +33,7 @@ pub fn find(q: &str) -> Result<store::Profile> {
             return Ok(all[n - 1].clone());
         }
     }
-    let hits: Vec<&store::Profile> = all
+    let hits: Vec<&Profile> = all
         .iter()
         .filter(|p| p.id == q || p.name.to_lowercase().contains(&q))
         .collect();
@@ -47,13 +48,13 @@ pub fn find(q: &str) -> Result<store::Profile> {
             if exact_matches.len() == 1 {
                 return Ok((**exact_matches[0]).clone());
             } else if exact_matches.len() > 1 {
-                println!(
+                eprintln!(
                     "\x1b[1;33mAmbiguous profile name '{q}' matches multiple profiles:\x1b[0m"
                 );
                 for (idx, p) in all.iter().enumerate() {
                     if p.name.to_lowercase() == q || p.id == q {
-                        let flag = crate::cli::status::detect_country_flag(&p.name);
-                        println!(
+                        let flag = detect_country_flag(&p.name);
+                        eprintln!(
                             "  {:>2}  {flag} [{:<5}] {:<25} {}",
                             idx + 1,
                             p.kind.tag(),
@@ -72,11 +73,17 @@ pub fn find(q: &str) -> Result<store::Profile> {
     }
 }
 
+pub fn find(q: &str) -> Result<Profile> {
+    let all = load_profiles();
+    let last_id = store::last();
+    find_in(&all, q, last_id.as_deref())
+}
+
 pub fn handle_list(args: &[String]) -> Result<()> {
     let json_mode = args.iter().any(|a| a == "--json" || a == "-j");
     let active = if let Some(client) = get_ipc() {
         match client.request_sync(&IpcRequest::GetStatus) {
-            Ok(IpcResponse::Status(st)) => st.active_profile.map(|p| p.id),
+            Ok(IpcResponse::Status(st)) => st.active_profile.map(|p| p.id.clone()),
             _ => tunnel::load_session().map(|s| s.id),
         }
     } else {
@@ -84,7 +91,9 @@ pub fn handle_list(args: &[String]) -> Result<()> {
     };
     let all = load_profiles();
     if json_mode {
-        println!("{}", serde_json::to_string_pretty(&all)?);
+        // Redact raw VPN secrets before printing machine-readable JSON
+        let redacted: Vec<Profile> = all.iter().map(Profile::redacted).collect();
+        println!("{}", serde_json::to_string_pretty(&redacted)?);
         return Ok(());
     }
     if all.is_empty() {
@@ -122,10 +131,7 @@ pub fn handle_qr(args: &[String]) -> Result<()> {
             );
             println!("{code}");
             println!("\x1b[1;32mEndpoint:\x1b[0m {}", p.server);
-            if p.kind.is_singbox() {
-                println!("\x1b[1;32mPayload:\x1b[0m  {}", p.data);
-            }
-            println!("\x1b[2mScan with your mobile VPN client (v2rayNG, Streisand, Sing-box, WireGuard, Shadowrocket)\x1b[0m");
+            println!("\x1b[2mScan with your mobile client (v2rayNG, Streisand, sing-box, Shadowrocket, Hiddify)\x1b[0m");
         }
         Err(e) => bail!("could not generate QR code: {e}"),
     }
@@ -164,16 +170,29 @@ pub fn handle_conf(args: &[String]) -> Result<()> {
     println!("{}", p.data);
     if p.effective_engine() == vortex_core::model::CoreEngine::Xray {
         if let Ok(ob) = vortex_core::xray::config::generate_xray_outbound(&p) {
-            println!("\n\x1b[1;36m# Xray Outbound JSON (Bridged behind Sing-Box):\x1b[0m");
+            println!("\n\x1b[1;36m# Xray Outbound JSON (Bridged behind sing-box):\x1b[0m");
             println!("{}", serde_json::to_string_pretty(&ob)?);
         }
-    } else if p.kind.is_singbox() {
-        if let Ok((_, ob, _, _)) = store::outbound(&p.data) {
-            println!("\n\x1b[1;36m# Sing-box Outbound JSON:\x1b[0m");
-            println!("{}", serde_json::to_string_pretty(&ob)?);
-        }
+    } else if let Ok((_, ob, _, _)) = store::outbound(&p.data) {
+        println!("\n\x1b[1;36m# sing-box Outbound JSON:\x1b[0m");
+        println!("{}", serde_json::to_string_pretty(&ob)?);
     }
     Ok(())
+}
+
+fn format_quota(s: &vortex_core::model::Subscription) -> String {
+    match s.total_bytes {
+        Some(total) if total > 0 => {
+            let used = s
+                .upload_bytes
+                .unwrap_or(0)
+                .saturating_add(s.download_bytes.unwrap_or(0));
+            let used_gb = used as f64 / 1_073_741_824.0;
+            let total_gb = total as f64 / 1_073_741_824.0;
+            format!("{used_gb:.1}/{total_gb:.1}G")
+        }
+        _ => "--".into(),
+    }
 }
 
 pub fn handle_sub(args: &[String]) -> Result<()> {
@@ -193,8 +212,8 @@ pub fn handle_sub(args: &[String]) -> Result<()> {
                 return Ok(());
             }
             println!(
-                "{:<3} {:<16} {:<24} {:<8} {:<12} URL",
-                "#", "ID", "NAME", "NODES", "UPDATED"
+                "{:<3} {:<16} {:<22} {:<6} {:<12} {:<10} URL",
+                "#", "ID", "NAME", "NODES", "QUOTA", "UPDATED"
             );
             for (i, s) in subs.iter().enumerate() {
                 let updated = s
@@ -213,14 +232,18 @@ pub fn handle_sub(args: &[String]) -> Result<()> {
                     })
                     .unwrap_or_else(|| "never".into());
                 println!(
-                    "{:>2}  {:<16} {:<24} {:<8} {:<12} {}",
+                    "{:>2}  {:<16} {:<22} {:<6} {:<12} {:<10} {}",
                     i + 1,
                     s.id,
-                    trunc_str(&s.name, 24),
+                    trunc_str(&s.name, 22),
                     s.count,
+                    format_quota(s),
                     updated,
                     s.url
                 );
+                if let Some(ref err) = s.error {
+                    println!("      \x1b[1;33m! last error:\x1b[0m {err}");
+                }
             }
             Ok(())
         }
@@ -262,8 +285,17 @@ pub fn handle_sub(args: &[String]) -> Result<()> {
                         Some(target.to_string())
                     },
                 })? {
-                    IpcResponse::ProfileAdded { count } => {
-                        println!("✔ updated ({count} nodes synchronized)");
+                    IpcResponse::SubUpdated {
+                        synced_nodes,
+                        errors,
+                    } => {
+                        println!("✔ updated ({synced_nodes} nodes synchronized)");
+                        for err in &errors {
+                            eprintln!("✗ {err}");
+                        }
+                        if synced_nodes == 0 && !errors.is_empty() {
+                            bail!("all subscription updates failed");
+                        }
                         return Ok(());
                     }
                     IpcResponse::Error(e) => bail!("Update subscription error: {e}"),
@@ -275,7 +307,7 @@ pub fn handle_sub(args: &[String]) -> Result<()> {
                 for (name, r) in results {
                     match r {
                         Ok(n) => println!("✔ {name}: updated ({n} nodes)"),
-                        Err(e) => println!("✕ {name}: failed ({e})"),
+                        Err(e) => eprintln!("✕ {name}: failed ({e})"),
                     }
                 }
             } else {
@@ -285,24 +317,27 @@ pub fn handle_sub(args: &[String]) -> Result<()> {
             Ok(())
         }
         "rm" | "remove" | "del" => {
-            let target = args
-                .get(2)
-                .ok_or_else(|| anyhow::anyhow!("usage: vortex sub rm <id>"))?;
+            let keep_nodes = args.iter().any(|a| a == "--keep-nodes");
+            let target = args[2..]
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .ok_or_else(|| anyhow::anyhow!("usage: vortex sub rm <id> [--keep-nodes]"))?;
+            let cleanup = !keep_nodes;
             if let Some(client) = get_ipc() {
                 match client.request_sync(&IpcRequest::RemoveSub {
                     id: target.clone(),
-                    cleanup: true,
+                    cleanup,
                 })? {
-                    IpcResponse::ProfileAdded { count } => {
-                        println!("removed subscription and cleaned up {count} profile(s)");
+                    IpcResponse::SubRemoved { removed_profiles } => {
+                        println!("removed subscription (cleaned up {removed_profiles} profile(s))");
                         return Ok(());
                     }
                     IpcResponse::Error(e) => bail!("Remove subscription error: {e}"),
                     _ => {}
                 }
             }
-            let removed = store::remove_sub(target, true)?;
-            println!("removed subscription and cleaned up {removed} profile(s)");
+            let removed = store::remove_sub(target, cleanup)?;
+            println!("removed subscription (cleaned up {removed} profile(s))");
             Ok(())
         }
         other => {
@@ -311,13 +346,42 @@ pub fn handle_sub(args: &[String]) -> Result<()> {
     }
 }
 
+/// Resolves local files (text, JSON, Clash YAML, or QR image) client-side before sending raw
+/// payload to `vortexd`, because the daemon intentionally refuses local filesystem reads.
+pub(crate) fn resolve_client_import_payload(input: &str) -> Result<String> {
+    let trimmed = input.trim().trim_matches(|c| c == '"' || c == '\'');
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        store::user_home().join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if expanded.exists() && expanded.is_file() {
+        let ext = expanded
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tiff"
+        ) {
+            let profs = vortex_core::parser::parse_qr_image(&expanded)?;
+            let lines: Vec<String> = profs.iter().map(|p| p.data.clone()).collect();
+            return Ok(lines.join("\n"));
+        }
+        return Ok(std::fs::read_to_string(&expanded)?);
+    }
+    Ok(trimmed.to_string())
+}
+
 pub fn handle_add(args: &[String]) -> Result<()> {
     let input = args[1..].join(" ");
     if input.trim().is_empty() {
         bail!("usage: vortex add <link|file|url>");
     }
     if let Some(client) = get_ipc() {
-        match client.request_sync(&IpcRequest::AddProfile { raw: input.clone() })? {
+        let payload = resolve_client_import_payload(&input)?;
+        match client.request_sync(&IpcRequest::AddProfile { raw: payload })? {
             IpcResponse::ProfileAdded { count } => {
                 println!("added {count} profile(s)");
                 return Ok(());
@@ -390,8 +454,17 @@ pub fn handle_rename(args: &[String]) -> Result<()> {
 pub fn handle_update() -> Result<()> {
     if let Some(client) = get_ipc() {
         match client.request_sync(&IpcRequest::UpdateSubscriptions { target: None })? {
-            IpcResponse::ProfileAdded { count } => {
-                println!("✔ updated ({count} nodes synchronized)");
+            IpcResponse::SubUpdated {
+                synced_nodes,
+                errors,
+            } => {
+                println!("✔ updated ({synced_nodes} nodes synchronized)");
+                for err in &errors {
+                    eprintln!("✗ {err}");
+                }
+                if synced_nodes == 0 && !errors.is_empty() {
+                    bail!("all subscription updates failed");
+                }
                 return Ok(());
             }
             IpcResponse::Error(e) => bail!("Update error: {e}"),
@@ -406,4 +479,25 @@ pub fn handle_update() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vortex_core::model::Kind;
+
+    #[test]
+    fn test_find_in_index_exact_partial_and_ambiguous() {
+        let list = vec![
+            Profile::new("id1", "DE-Frankfurt", Kind::Vless, "1.1.1.1:443", ""),
+            Profile::new("id2", "DE-Berlin", Kind::Hy2, "2.2.2.2:443", ""),
+            Profile::new("id3", "JP-Tokyo", Kind::Tuic, "3.3.3.3:443", ""),
+        ];
+
+        assert_eq!(find_in(&list, "2", None).unwrap().id, "id2");
+        assert_eq!(find_in(&list, "tokyo", None).unwrap().id, "id3");
+        assert_eq!(find_in(&list, "", Some("id1")).unwrap().id, "id1");
+        assert!(find_in(&list, "de-", None).is_err());
+        assert!(find_in(&list, "nonexistent", None).is_err());
+    }
 }

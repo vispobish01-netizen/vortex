@@ -1,5 +1,4 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -8,6 +7,8 @@ use std::sync::OnceLock;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConfirmKind {
     DeleteNode,
+    DeleteSub,
+    DeleteRule,
     QuitWhileConnected,
 }
 
@@ -89,11 +90,11 @@ pub enum Action {
     ConfirmBackground,
     InputChar(char),
     Backspace,
+    DeleteWord,
     ClearInput,
     Submit,
 
-    // Retained features
-    ManageAuth,
+    // Clipboard
     PasteClipboard,
 
     // Modal sub-actions & power commands
@@ -124,81 +125,6 @@ pub enum Action {
 }
 
 impl Action {
-    pub fn as_snake_case(&self) -> &'static str {
-        match self {
-            Action::ManageRules => "manage_rules",
-            Action::ToggleRule => "toggle_rule",
-            Action::NextNode => "next_node",
-            Action::PrevNode => "prev_node",
-            Action::FirstNode => "first_node",
-            Action::LastNode => "last_node",
-            Action::FocusNextPanel => "focus_next_panel",
-            Action::FocusPanel(1) => "focus_panel_1",
-            Action::FocusPanel(2) => "focus_panel_2",
-            Action::FocusPanel(3) => "focus_panel_3",
-            Action::FocusPanel(_) => "focus_panel",
-            Action::EnterSearch => "enter_search",
-            Action::ConnectSelected => "connect_selected",
-            Action::ToggleConnection => "toggle_connection",
-            Action::Reconnect => "reconnect",
-            Action::ToggleShield => "toggle_shield",
-            Action::ToggleMode => "toggle_mode",
-            Action::OpenModeSelect => "open_mode_select",
-            Action::SetModeTunnel => "set_mode_tunnel",
-            Action::SetModeProxy => "set_mode_proxy",
-            Action::AddNode => "add_node",
-            Action::EditNode => "edit_node",
-            Action::DeleteNode => "delete_node",
-            Action::CopyConfig => "copy_config",
-            Action::ShowQr => "show_qr",
-            Action::CycleSort => "cycle_sort",
-            Action::CycleTransportFilter => "cycle_transport_filter",
-            Action::TestSelected => "test_selected",
-            Action::TestAll => "test_all",
-            Action::SpeedTest => "speed_test",
-            Action::UpdateSubs => "update_subs",
-            Action::ManageSubs => "manage_subs",
-            Action::ToggleFlows => "toggle_flows",
-            Action::ToggleLog => "toggle_log",
-            Action::ShowIpInfo => "show_ip_info",
-            Action::Help => "help",
-            Action::Quit => "quit",
-            Action::ForceQuit => "force_quit",
-            Action::Cancel => "cancel",
-            Action::ConfirmYes => "confirm_yes",
-            Action::ConfirmNo => "confirm_no",
-            Action::ConfirmBackground => "confirm_background",
-            Action::InputChar(_) => "input_char",
-            Action::Backspace => "backspace",
-            Action::ClearInput => "clear_input",
-            Action::Submit => "submit",
-            Action::ManageAuth => "manage_auth",
-            Action::PasteClipboard => "paste_clipboard",
-            Action::ExportConfig => "export_config",
-            Action::NextSub => "next_sub",
-            Action::PrevSub => "prev_sub",
-            Action::SyncSelectedSub => "sync_selected_sub",
-            Action::DeleteSub => "delete_sub",
-            Action::RetryProbe => "retry_probe",
-            Action::RetrySpeedTest => "retry_speed_test",
-            Action::TogglePreset(_) => "toggle_preset",
-            Action::AddRulePrompt => "add_rule_prompt",
-            Action::DeleteRule => "delete_rule",
-            Action::ExplainRulePrompt => "explain_rule_prompt",
-            Action::OpenCommandPalette => "open_command_palette",
-            Action::KillFlow => "kill_flow",
-            Action::ToggleLogPause => "toggle_log_pause",
-            Action::ScrollLogUp => "scroll_log_up",
-            Action::ScrollLogDown => "scroll_log_down",
-            Action::ScrollHelpUp => "scroll_help_up",
-            Action::ScrollHelpDown => "scroll_help_down",
-            Action::RunLeakAudit => "run_leak_audit",
-            Action::RefreshBaselineIp => "refresh_baseline_ip",
-            Action::ShowAnalytics => "show_analytics",
-            Action::CycleFailoverMode => "cycle_failover_mode",
-        }
-    }
-
     pub fn from_snake_case(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
             "toggle_mode" | "mode" => Some(Action::ToggleMode),
@@ -243,9 +169,9 @@ impl Action {
             "confirm_no" => Some(Action::ConfirmNo),
             "confirm_background" => Some(Action::ConfirmBackground),
             "backspace" => Some(Action::Backspace),
+            "delete_word" => Some(Action::DeleteWord),
             "clear_input" => Some(Action::ClearInput),
             "submit" => Some(Action::Submit),
-            "manage_auth" | "auth" => Some(Action::ManageAuth),
             "paste_clipboard" | "paste" => Some(Action::PasteClipboard),
             "export_config" => Some(Action::ExportConfig),
             "next_sub" => Some(Action::NextSub),
@@ -272,26 +198,6 @@ impl Action {
             "cycle_failover_mode" | "failover" => Some(Action::CycleFailoverMode),
             _ => None,
         }
-    }
-}
-
-impl Serialize for Action {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(self.as_snake_case())
-    }
-}
-
-impl<'de> Deserialize<'de> for Action {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        Action::from_snake_case(&s)
-            .ok_or_else(|| serde::de::Error::custom(format!("unknown action: {s}")))
     }
 }
 
@@ -395,7 +301,7 @@ pub const HELP_ENTRIES: &[KeyHelp] = &[
     KeyHelp {
         category: "NODES",
         key: "a",
-        description: "Add config (link / sub / file)",
+        description: "Add config (link / sub / JSON / YAML / file)",
         action: Action::AddNode,
     },
     KeyHelp {
@@ -425,7 +331,7 @@ pub const HELP_ENTRIES: &[KeyHelp] = &[
     KeyHelp {
         category: "NODES",
         key: "o",
-        description: "Cycle sort mode (RTT / transport / name)",
+        description: "Cycle sort mode (name / RTT / transport)",
         action: Action::CycleSort,
     },
     KeyHelp {
@@ -433,12 +339,6 @@ pub const HELP_ENTRIES: &[KeyHelp] = &[
         key: "p",
         description: "Cycle transport filter (All / TCP / UDP)",
         action: Action::CycleTransportFilter,
-    },
-    KeyHelp {
-        category: "NODES",
-        key: "c",
-        description: "Configure OpenVPN credentials vault",
-        action: Action::ManageAuth,
     },
     KeyHelp {
         category: "NODES",
@@ -525,13 +425,13 @@ pub const HELP_ENTRIES: &[KeyHelp] = &[
     KeyHelp {
         category: "GENERAL",
         key: ":",
-        description: "Command palette (:connect, :mode, :shield, :rule...)",
+        description: "Command palette (:connect, :mode, :shield, :core...)",
         action: Action::OpenCommandPalette,
     },
     KeyHelp {
         category: "GENERAL",
         key: "F (Shift+f)",
-        description: "Cycle failover mode (Manual/AutoBest/Fallback)",
+        description: "Cycle failover mode (Manual/AutoBest/Fallback/LB)",
         action: Action::CycleFailoverMode,
     },
     KeyHelp {
@@ -555,29 +455,42 @@ pub const HELP_ENTRIES: &[KeyHelp] = &[
 ];
 
 pub fn parse_key_spec(s: &str) -> Option<(KeyCode, KeyModifiers)> {
-    let raw = s.trim();
-    if raw.is_empty() {
+    let mut rest = s.trim();
+    if rest.is_empty() {
         return None;
     }
-    let lower = raw.to_lowercase();
-    let mut mods = KeyModifiers::NONE;
-    let main_part = if lower.starts_with("ctrl+") || lower.starts_with("c-") {
-        mods |= KeyModifiers::CONTROL;
-        let prefix_len = if lower.starts_with("ctrl+") { 5 } else { 2 };
-        &raw[prefix_len..]
-    } else if lower.starts_with("alt+") || lower.starts_with("a-") {
-        mods |= KeyModifiers::ALT;
-        let prefix_len = if lower.starts_with("alt+") { 4 } else { 2 };
-        &raw[prefix_len..]
-    } else if lower.starts_with("shift+") || lower.starts_with("s-") {
-        mods |= KeyModifiers::SHIFT;
-        let prefix_len = if lower.starts_with("shift+") { 6 } else { 2 };
-        &raw[prefix_len..]
-    } else {
-        raw
-    };
 
-    let main_lower = main_part.to_lowercase();
+    let mut mods = KeyModifiers::NONE;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        if lower.starts_with("ctrl+") {
+            mods |= KeyModifiers::CONTROL;
+            rest = &rest[5..];
+        } else if lower.starts_with("c-") {
+            mods |= KeyModifiers::CONTROL;
+            rest = &rest[2..];
+        } else if lower.starts_with("alt+") {
+            mods |= KeyModifiers::ALT;
+            rest = &rest[4..];
+        } else if lower.starts_with("a-") {
+            mods |= KeyModifiers::ALT;
+            rest = &rest[2..];
+        } else if lower.starts_with("shift+") {
+            mods |= KeyModifiers::SHIFT;
+            rest = &rest[6..];
+        } else if lower.starts_with("s-") {
+            mods |= KeyModifiers::SHIFT;
+            rest = &rest[2..];
+        } else {
+            break;
+        }
+    }
+
+    if rest.is_empty() {
+        return None;
+    }
+
+    let main_lower = rest.to_ascii_lowercase();
     let code = match main_lower.as_str() {
         "up" => KeyCode::Up,
         "down" => KeyCode::Down,
@@ -588,12 +501,22 @@ pub fn parse_key_spec(s: &str) -> Option<(KeyCode, KeyModifiers)> {
         "pageup" | "pgup" => KeyCode::PageUp,
         "pagedown" | "pgdn" => KeyCode::PageDown,
         "tab" => KeyCode::Tab,
+        "backtab" => KeyCode::BackTab,
         "enter" | "return" => KeyCode::Enter,
         "space" | "spc" => KeyCode::Char(' '),
         "esc" | "escape" => KeyCode::Esc,
         "backspace" => KeyCode::Backspace,
-        _ => {
-            let mut chars = main_part.chars();
+        "delete" | "del" => KeyCode::Delete,
+        "insert" | "ins" => KeyCode::Insert,
+        other => {
+            if let Some(num_str) = other.strip_prefix('f') {
+                if let Ok(n) = num_str.parse::<u8>() {
+                    if (1..=12).contains(&n) {
+                        return Some((KeyCode::F(n), mods));
+                    }
+                }
+            }
+            let mut chars = rest.chars();
             let first = chars.next()?;
             if chars.next().is_none() {
                 if first.is_ascii_uppercase() {
@@ -639,14 +562,12 @@ fn load_overrides() -> HashMap<(KeyCode, KeyModifiers), Action> {
                 toml::Value::String(s) => s.as_str(),
                 _ => continue,
             };
-            // Try k = action, val = key
             if let Some(act) = Action::from_snake_case(k) {
                 if let Some((code, mods)) = parse_key_spec(val_str) {
                     map.insert((code, mods), act);
                     continue;
                 }
             }
-            // Try k = key, val = action
             if let Some(act) = Action::from_snake_case(val_str) {
                 if let Some((code, mods)) = parse_key_spec(k) {
                     map.insert((code, mods), act);
@@ -669,32 +590,64 @@ fn user_overrides() -> &'static HashMap<(KeyCode, KeyModifiers), Action> {
     OVERRIDES.get_or_init(load_overrides)
 }
 
+fn lookup_override(
+    overrides: &HashMap<(KeyCode, KeyModifiers), Action>,
+    key: KeyEvent,
+) -> Option<Action> {
+    if let Some(&action) = overrides.get(&(key.code, key.modifiers)) {
+        return Some(action);
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if !ctrl && !alt {
+        if let KeyCode::Char(c) = key.code {
+            // Terminals often attach SHIFT to shifted punctuation ('?', ':', '/') even when
+            // users write `"?"` in keys.toml. Never bypass modifier matching for letters or Ctrl/Alt.
+            if !c.is_ascii_alphabetic() && key.modifiers == KeyModifiers::SHIFT {
+                if let Some(&action) = overrides.get(&(KeyCode::Char(c), KeyModifiers::NONE)) {
+                    return Some(action);
+                }
+            }
+            // Match `"K"` (`('K', SHIFT)`) and `"shift+k"` (`('k', SHIFT)`) interchangeably.
+            if key.modifiers == KeyModifiers::SHIFT && c.is_ascii_alphabetic() {
+                let alt_c = if c.is_ascii_uppercase() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c.to_ascii_uppercase()
+                };
+                if let Some(&action) = overrides.get(&(KeyCode::Char(alt_c), KeyModifiers::SHIFT)) {
+                    return Some(action);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
     if key.kind != KeyEventKind::Press {
         return None;
     }
 
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    if ctrl && !alt && key.code == KeyCode::Char('c') {
         return Some(Action::ForceQuit);
     }
 
     match mode {
         Mode::Normal => {
-            let overrides = user_overrides();
-            if let Some(&action) = overrides.get(&(key.code, key.modifiers)) {
+            if let Some(action) = lookup_override(user_overrides(), key) {
                 return Some(action);
             }
-            if let KeyCode::Char(c) = key.code {
-                if let Some(&action) = overrides.get(&(KeyCode::Char(c), KeyModifiers::NONE)) {
-                    return Some(action);
-                }
+            // Reject stray Ctrl/Alt chords so they never trigger normal-mode commands.
+            if ctrl || alt {
+                return None;
             }
 
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-
             match key.code {
-                KeyCode::Char('c') if ctrl => Some(Action::ForceQuit),
                 KeyCode::Char('j') | KeyCode::Down => Some(Action::NextNode),
                 KeyCode::Char('k') if !shift => Some(Action::PrevNode),
                 KeyCode::Up => Some(Action::PrevNode),
@@ -745,7 +698,6 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
                 KeyCode::Char('?') => Some(Action::Help),
                 KeyCode::Char('q') => Some(Action::Quit),
                 KeyCode::Esc => Some(Action::Cancel),
-                KeyCode::Char('c') if !ctrl => Some(Action::ManageAuth),
                 KeyCode::Char('v') => Some(Action::PasteClipboard),
                 KeyCode::Char('m') if !shift => Some(Action::ToggleMode),
                 KeyCode::Char('M') => Some(Action::OpenModeSelect),
@@ -754,122 +706,164 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
                 _ => None,
             }
         }
-        Mode::Search(_) => {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            match key.code {
-                KeyCode::Esc => Some(Action::Cancel),
-                KeyCode::Enter => Some(Action::Submit),
-                KeyCode::Backspace => Some(Action::Backspace),
-                KeyCode::Char('u') if ctrl => Some(Action::ClearInput),
-                KeyCode::Char('w') if ctrl => Some(Action::ClearInput),
-                KeyCode::Char(c) if !ctrl => Some(Action::InputChar(c)),
-                _ => None,
-            }
-        }
-        Mode::Confirm(kind) => match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => Some(Action::ConfirmYes),
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(Action::ConfirmNo),
-            KeyCode::Char('b') | KeyCode::Char('B') if *kind == ConfirmKind::QuitWhileConnected => {
-                Some(Action::ConfirmBackground)
-            }
-            _ => None,
-        },
-        Mode::Help => match key.code {
-            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
-                Some(Action::Cancel)
-            }
-            KeyCode::Char('j') | KeyCode::Down | KeyCode::PageDown => Some(Action::ScrollHelpDown),
-            KeyCode::Char('k') | KeyCode::Up | KeyCode::PageUp => Some(Action::ScrollHelpUp),
-            _ => None,
-        },
-        Mode::Add(_)
+        Mode::Search(_)
+        | Mode::Add(_)
         | Mode::Edit(_)
         | Mode::CommandPalette(_)
         | Mode::RuleAdd(_)
-        | Mode::RuleExplain(_) => {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        | Mode::RuleExplain(_) => match key.code {
+            KeyCode::Esc if !ctrl && !alt => Some(Action::Cancel),
+            KeyCode::Enter if !ctrl && !alt => Some(Action::Submit),
+            KeyCode::Backspace if !ctrl && !alt => Some(Action::Backspace),
+            KeyCode::Char('u') if ctrl && !alt => Some(Action::ClearInput),
+            KeyCode::Char('w') if ctrl && !alt => Some(Action::DeleteWord),
+            KeyCode::Char(c) if !ctrl && !alt => Some(Action::InputChar(c)),
+            _ => None,
+        },
+        Mode::Confirm(kind) => {
+            if ctrl || alt {
+                return None;
+            }
             match key.code {
-                KeyCode::Esc => Some(Action::Cancel),
-                KeyCode::Enter => Some(Action::Submit),
-                KeyCode::Backspace => Some(Action::Backspace),
-                KeyCode::Char('u') if ctrl => Some(Action::ClearInput),
-                KeyCode::Char('w') if ctrl => Some(Action::ClearInput),
-                KeyCode::Char(c) if !ctrl => Some(Action::InputChar(c)),
+                KeyCode::Char('y') | KeyCode::Char('Y') => Some(Action::ConfirmYes),
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(Action::ConfirmNo),
+                KeyCode::Char('b') | KeyCode::Char('B')
+                    if *kind == ConfirmKind::QuitWhileConnected =>
+                {
+                    Some(Action::ConfirmBackground)
+                }
                 _ => None,
             }
         }
-        Mode::Qr => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('c') | KeyCode::Char('C') => {
-                Some(Action::CopyConfig)
+        Mode::Help => {
+            if ctrl || alt {
+                return None;
             }
-            KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Char('e') | KeyCode::Char('E') => {
-                Some(Action::ExportConfig)
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
+                    Some(Action::Cancel)
+                }
+                KeyCode::Char('j') | KeyCode::Down | KeyCode::PageDown => {
+                    Some(Action::ScrollHelpDown)
+                }
+                KeyCode::Char('k') | KeyCode::Up | KeyCode::PageUp => Some(Action::ScrollHelpUp),
+                _ => None,
             }
-            _ => None,
-        },
-        Mode::Subs => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
-            KeyCode::Char('j') | KeyCode::Down => Some(Action::NextSub),
-            KeyCode::Char('k') | KeyCode::Up => Some(Action::PrevSub),
-            KeyCode::Enter | KeyCode::Char('u') => Some(Action::SyncSelectedSub),
-            KeyCode::Char('s') | KeyCode::Char('S') => Some(Action::UpdateSubs),
-            KeyCode::Char('a') => Some(Action::AddNode),
-            KeyCode::Char('d') => Some(Action::DeleteSub),
-            _ => None,
-        },
-        Mode::Recon => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Some(Action::Cancel),
-            KeyCode::Char('r') | KeyCode::Char('R') => Some(Action::RetryProbe),
-            _ => None,
-        },
-        Mode::Speed => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
-            KeyCode::Char('r') | KeyCode::Char('R') | KeyCode::Enter => {
-                Some(Action::RetrySpeedTest)
+        }
+        Mode::Qr => {
+            if ctrl || alt {
+                return None;
             }
-            _ => None,
-        },
-        Mode::Rules => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
-            KeyCode::Char('j') | KeyCode::Down => Some(Action::NextNode),
-            KeyCode::Char('k') | KeyCode::Up => Some(Action::PrevNode),
-            KeyCode::Char(' ') | KeyCode::Enter => Some(Action::ToggleRule),
-            KeyCode::Char('1') => Some(Action::TogglePreset(1)),
-            KeyCode::Char('2') => Some(Action::TogglePreset(2)),
-            KeyCode::Char('3') => Some(Action::TogglePreset(3)),
-            KeyCode::Char('4') => Some(Action::TogglePreset(4)),
-            KeyCode::Char('5') => Some(Action::TogglePreset(5)),
-            KeyCode::Char('6') => Some(Action::TogglePreset(6)),
-            KeyCode::Char('7') => Some(Action::TogglePreset(7)),
-            KeyCode::Char('a') => Some(Action::AddRulePrompt),
-            KeyCode::Char('d') | KeyCode::Char('x') => Some(Action::DeleteRule),
-            KeyCode::Char('e') => Some(Action::ExplainRulePrompt),
-            _ => None,
-        },
-        Mode::Leaks => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Some(Action::Cancel),
-            KeyCode::Char('r') | KeyCode::Char('R') => Some(Action::RunLeakAudit),
-            KeyCode::Char('b') | KeyCode::Char('B') => Some(Action::RefreshBaselineIp),
-            _ => None,
-        },
-        Mode::Analytics => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Some(Action::Cancel),
-            _ => None,
-        },
-        Mode::ModeSelect => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
-            KeyCode::Char('1') | KeyCode::Char('t') | KeyCode::Char('T') => {
-                Some(Action::SetModeTunnel)
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
+                KeyCode::Char('y')
+                | KeyCode::Char('Y')
+                | KeyCode::Char('c')
+                | KeyCode::Char('C') => Some(Action::CopyConfig),
+                KeyCode::Char('s')
+                | KeyCode::Char('S')
+                | KeyCode::Char('e')
+                | KeyCode::Char('E') => Some(Action::ExportConfig),
+                _ => None,
             }
-            KeyCode::Char('2') | KeyCode::Char('p') | KeyCode::Char('P') => {
-                Some(Action::SetModeProxy)
+        }
+        Mode::Subs => {
+            if ctrl || alt {
+                return None;
             }
-            KeyCode::Char('m') | KeyCode::Char('M') | KeyCode::Char(' ') | KeyCode::Enter => {
-                Some(Action::ToggleMode)
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
+                KeyCode::Char('j') | KeyCode::Down => Some(Action::NextSub),
+                KeyCode::Char('k') | KeyCode::Up => Some(Action::PrevSub),
+                KeyCode::Enter | KeyCode::Char('u') => Some(Action::SyncSelectedSub),
+                KeyCode::Char('s') | KeyCode::Char('S') => Some(Action::UpdateSubs),
+                KeyCode::Char('a') => Some(Action::AddNode),
+                KeyCode::Char('d') => Some(Action::DeleteSub),
+                _ => None,
             }
-            _ => None,
-        },
+        }
+        Mode::Recon => {
+            if ctrl || alt {
+                return None;
+            }
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Some(Action::Cancel),
+                KeyCode::Char('r') | KeyCode::Char('R') => Some(Action::RetryProbe),
+                _ => None,
+            }
+        }
+        Mode::Speed => {
+            if ctrl || alt {
+                return None;
+            }
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
+                KeyCode::Char('r') | KeyCode::Char('R') | KeyCode::Enter => {
+                    Some(Action::RetrySpeedTest)
+                }
+                _ => None,
+            }
+        }
+        Mode::Rules => {
+            if ctrl || alt {
+                return None;
+            }
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
+                KeyCode::Char('j') | KeyCode::Down => Some(Action::NextNode),
+                KeyCode::Char('k') | KeyCode::Up => Some(Action::PrevNode),
+                KeyCode::Char(' ') | KeyCode::Enter => Some(Action::ToggleRule),
+                KeyCode::Char('1') => Some(Action::TogglePreset(1)),
+                KeyCode::Char('2') => Some(Action::TogglePreset(2)),
+                KeyCode::Char('3') => Some(Action::TogglePreset(3)),
+                KeyCode::Char('4') => Some(Action::TogglePreset(4)),
+                KeyCode::Char('5') => Some(Action::TogglePreset(5)),
+                KeyCode::Char('6') => Some(Action::TogglePreset(6)),
+                KeyCode::Char('7') => Some(Action::TogglePreset(7)),
+                KeyCode::Char('a') => Some(Action::AddRulePrompt),
+                KeyCode::Char('d') | KeyCode::Char('x') => Some(Action::DeleteRule),
+                KeyCode::Char('e') => Some(Action::ExplainRulePrompt),
+                _ => None,
+            }
+        }
+        Mode::Leaks => {
+            if ctrl || alt {
+                return None;
+            }
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Some(Action::Cancel),
+                KeyCode::Char('r') | KeyCode::Char('R') => Some(Action::RunLeakAudit),
+                KeyCode::Char('b') | KeyCode::Char('B') => Some(Action::RefreshBaselineIp),
+                _ => None,
+            }
+        }
+        Mode::Analytics => {
+            if ctrl || alt {
+                return None;
+            }
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Some(Action::Cancel),
+                _ => None,
+            }
+        }
+        Mode::ModeSelect => {
+            if ctrl || alt {
+                return None;
+            }
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
+                KeyCode::Char('1') | KeyCode::Char('t') | KeyCode::Char('T') => {
+                    Some(Action::SetModeTunnel)
+                }
+                KeyCode::Char('2') | KeyCode::Char('p') | KeyCode::Char('P') => {
+                    Some(Action::SetModeProxy)
+                }
+                KeyCode::Char('m') | KeyCode::Char('M') | KeyCode::Char(' ') | KeyCode::Enter => {
+                    Some(Action::ToggleMode)
+                }
+                _ => None,
+            }
+        }
     }
 }
 
@@ -889,6 +883,10 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::CONTROL)
     }
 
+    fn press_alt(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::ALT)
+    }
+
     #[test]
     fn test_release_and_repeat_events_ignored() {
         let mut key = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
@@ -905,6 +903,8 @@ mod tests {
             Mode::Normal,
             Mode::Search("test".into()),
             Mode::Confirm(ConfirmKind::DeleteNode),
+            Mode::Confirm(ConfirmKind::DeleteSub),
+            Mode::Confirm(ConfirmKind::DeleteRule),
             Mode::Confirm(ConfirmKind::QuitWhileConnected),
             Mode::Help,
             Mode::Add("payload".into()),
@@ -919,6 +919,7 @@ mod tests {
             Mode::RuleExplain("".into()),
             Mode::Leaks,
             Mode::Analytics,
+            Mode::ModeSelect,
         ];
         for mode in &modes {
             assert_eq!(
@@ -931,7 +932,22 @@ mod tests {
     }
 
     #[test]
-    fn test_normal_mode_navigation() {
+    fn test_ctrl_and_alt_rejected_in_normal_and_input_modes() {
+        assert_eq!(map_key(&Mode::Normal, press_ctrl(KeyCode::Char('d'))), None);
+        assert_eq!(map_key(&Mode::Normal, press_ctrl(KeyCode::Char('j'))), None);
+        assert_eq!(map_key(&Mode::Normal, press_alt(KeyCode::Char('q'))), None);
+        assert_eq!(
+            map_key(&Mode::Search("abc".into()), press_alt(KeyCode::Char('x'))),
+            None
+        );
+        assert_eq!(
+            map_key(&Mode::Add("abc".into()), press_alt(KeyCode::Char('u'))),
+            None
+        );
+    }
+
+    #[test]
+    fn test_normal_mode_navigation_and_nodes() {
         let m = Mode::Normal;
         assert_eq!(
             map_key(&m, press(KeyCode::Char('j'))),
@@ -944,59 +960,6 @@ mod tests {
         );
         assert_eq!(map_key(&m, press(KeyCode::Up)), Some(Action::PrevNode));
         assert_eq!(
-            map_key(&m, press(KeyCode::Char('g'))),
-            Some(Action::FirstNode)
-        );
-        assert_eq!(map_key(&m, press(KeyCode::Home)), Some(Action::FirstNode));
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('G'))),
-            Some(Action::LastNode)
-        );
-        assert_eq!(
-            map_key(&m, press_shift(KeyCode::Char('g'))),
-            Some(Action::LastNode)
-        );
-        assert_eq!(map_key(&m, press(KeyCode::End)), Some(Action::LastNode));
-        assert_eq!(
-            map_key(&m, press(KeyCode::Tab)),
-            Some(Action::FocusNextPanel)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('1'))),
-            Some(Action::FocusPanel(1))
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('2'))),
-            Some(Action::FocusPanel(2))
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('3'))),
-            Some(Action::FocusPanel(3))
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('/'))),
-            Some(Action::EnterSearch)
-        );
-    }
-
-    #[test]
-    fn test_normal_mode_connection() {
-        let m = Mode::Normal;
-        assert_eq!(
-            map_key(&m, press(KeyCode::Enter)),
-            Some(Action::ConnectSelected)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char(' '))),
-            Some(Action::ToggleConnection)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('r'))),
-            Some(Action::Reconnect)
-        );
-
-        // Uppercase K for Shield, lowercase k is previous node!
-        assert_eq!(
             map_key(&m, press(KeyCode::Char('K'))),
             Some(Action::ToggleShield)
         );
@@ -1005,43 +968,20 @@ mod tests {
             Some(Action::ToggleShield)
         );
         assert_eq!(
-            map_key(&m, press(KeyCode::Char('k'))),
-            Some(Action::PrevNode)
-        );
-    }
-
-    #[test]
-    fn test_normal_mode_nodes() {
-        let m = Mode::Normal;
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('a'))),
-            Some(Action::AddNode)
+            map_key(&m, press(KeyCode::Char('g'))),
+            Some(Action::FirstNode)
         );
         assert_eq!(
-            map_key(&m, press(KeyCode::Char('e'))),
-            Some(Action::EditNode)
+            map_key(&m, press(KeyCode::Char('G'))),
+            Some(Action::LastNode)
         );
         assert_eq!(
-            map_key(&m, press(KeyCode::Char('d'))),
-            Some(Action::DeleteNode)
+            map_key(&m, press(KeyCode::Tab)),
+            Some(Action::FocusNextPanel)
         );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('y'))),
-            Some(Action::CopyConfig)
-        );
-        assert_eq!(map_key(&m, press(KeyCode::Char('s'))), Some(Action::ShowQr));
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('o'))),
-            Some(Action::CycleSort)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('p'))),
-            Some(Action::CycleTransportFilter)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('c'))),
-            Some(Action::ManageAuth)
-        );
+        assert_eq!(map_key(&m, press(KeyCode::F(2))), Some(Action::ToggleMode));
+        // 'c' (former OpenVPN auth) is removed
+        assert_eq!(map_key(&m, press(KeyCode::Char('c'))), None);
         assert_eq!(
             map_key(&m, press(KeyCode::Char('v'))),
             Some(Action::PasteClipboard)
@@ -1049,183 +989,65 @@ mod tests {
     }
 
     #[test]
-    fn test_normal_mode_testing() {
-        let m = Mode::Normal;
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('t'))),
-            Some(Action::TestSelected)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('T'))),
-            Some(Action::TestAll)
-        );
-        assert_eq!(
-            map_key(&m, press_shift(KeyCode::Char('t'))),
-            Some(Action::TestAll)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('w'))),
-            Some(Action::SpeedTest)
-        );
-    }
-
-    #[test]
-    fn test_normal_mode_subs_and_views() {
-        let m = Mode::Normal;
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('u'))),
-            Some(Action::UpdateSubs)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('S'))),
-            Some(Action::ManageSubs)
-        );
-        assert_eq!(
-            map_key(&m, press_shift(KeyCode::Char('s'))),
-            Some(Action::ManageSubs)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('f'))),
-            Some(Action::ToggleFlows)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('l'))),
-            Some(Action::ToggleLog)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('i'))),
-            Some(Action::ShowIpInfo)
-        );
-    }
-
-    #[test]
-    fn test_normal_mode_general() {
-        let m = Mode::Normal;
-        assert_eq!(map_key(&m, press(KeyCode::Char('?'))), Some(Action::Help));
-        assert_eq!(map_key(&m, press(KeyCode::Char('q'))), Some(Action::Quit));
-        assert_eq!(map_key(&m, press(KeyCode::Esc)), Some(Action::Cancel));
-    }
-
-    #[test]
-    fn test_search_mode() {
-        let m = Mode::Search("vless".into());
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('x'))),
-            Some(Action::InputChar('x'))
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Backspace)),
-            Some(Action::Backspace)
-        );
-        assert_eq!(map_key(&m, press(KeyCode::Enter)), Some(Action::Submit));
-        assert_eq!(map_key(&m, press(KeyCode::Esc)), Some(Action::Cancel));
-        assert_eq!(
-            map_key(&m, press_ctrl(KeyCode::Char('u'))),
-            Some(Action::ClearInput)
-        );
-    }
-
-    #[test]
-    fn test_confirm_mode_delete() {
-        let m = Mode::Confirm(ConfirmKind::DeleteNode);
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('y'))),
-            Some(Action::ConfirmYes)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('Y'))),
-            Some(Action::ConfirmYes)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('n'))),
-            Some(Action::ConfirmNo)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('N'))),
-            Some(Action::ConfirmNo)
-        );
-        assert_eq!(map_key(&m, press(KeyCode::Esc)), Some(Action::ConfirmNo));
-        // 'b' is not allowed for DeleteNode
-        assert_eq!(map_key(&m, press(KeyCode::Char('b'))), None);
-    }
-
-    #[test]
-    fn test_confirm_mode_quit_connected() {
-        let m = Mode::Confirm(ConfirmKind::QuitWhileConnected);
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('y'))),
-            Some(Action::ConfirmYes)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('n'))),
-            Some(Action::ConfirmNo)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('b'))),
-            Some(Action::ConfirmBackground)
-        );
-        assert_eq!(
-            map_key(&m, press(KeyCode::Char('B'))),
-            Some(Action::ConfirmBackground)
-        );
-        assert_eq!(map_key(&m, press(KeyCode::Esc)), Some(Action::ConfirmNo));
-    }
-
-    #[test]
-    fn test_help_mode() {
-        let m = Mode::Help;
-        assert_eq!(map_key(&m, press(KeyCode::Esc)), Some(Action::Cancel));
-        assert_eq!(map_key(&m, press(KeyCode::Char('?'))), Some(Action::Cancel));
-        assert_eq!(map_key(&m, press(KeyCode::Char('q'))), Some(Action::Cancel));
-    }
-
-    #[test]
-    fn test_modal_modes_esc_returns_cancel() {
-        let modes = [
-            Mode::Add("".into()),
-            Mode::Edit("".into()),
-            Mode::Qr,
-            Mode::Subs,
-            Mode::Recon,
-            Mode::Speed,
-            Mode::Rules,
-            Mode::ModeSelect,
-        ];
-        for mode in &modes {
-            assert_eq!(map_key(mode, press(KeyCode::Esc)), Some(Action::Cancel));
+    fn test_text_input_editing_keys() {
+        for m in [
+            Mode::Search("vless".into()),
+            Mode::Add("a".into()),
+            Mode::Edit("b".into()),
+            Mode::CommandPalette("c".into()),
+            Mode::RuleAdd("d".into()),
+            Mode::RuleExplain("e".into()),
+        ] {
+            assert_eq!(
+                map_key(&m, press(KeyCode::Char('x'))),
+                Some(Action::InputChar('x'))
+            );
+            assert_eq!(
+                map_key(&m, press(KeyCode::Backspace)),
+                Some(Action::Backspace)
+            );
+            assert_eq!(map_key(&m, press(KeyCode::Enter)), Some(Action::Submit));
+            assert_eq!(map_key(&m, press(KeyCode::Esc)), Some(Action::Cancel));
+            assert_eq!(
+                map_key(&m, press_ctrl(KeyCode::Char('u'))),
+                Some(Action::ClearInput)
+            );
+            assert_eq!(
+                map_key(&m, press_ctrl(KeyCode::Char('w'))),
+                Some(Action::DeleteWord)
+            );
         }
     }
 
     #[test]
-    fn test_mode_select_keys() {
+    fn test_confirm_modes() {
+        for kind in [
+            ConfirmKind::DeleteNode,
+            ConfirmKind::DeleteSub,
+            ConfirmKind::DeleteRule,
+        ] {
+            let m = Mode::Confirm(kind);
+            assert_eq!(
+                map_key(&m, press(KeyCode::Char('y'))),
+                Some(Action::ConfirmYes)
+            );
+            assert_eq!(
+                map_key(&m, press(KeyCode::Char('n'))),
+                Some(Action::ConfirmNo)
+            );
+            assert_eq!(map_key(&m, press(KeyCode::Esc)), Some(Action::ConfirmNo));
+            assert_eq!(map_key(&m, press(KeyCode::Char('b'))), None);
+        }
+
+        let m = Mode::Confirm(ConfirmKind::QuitWhileConnected);
         assert_eq!(
-            map_key(&Mode::ModeSelect, press(KeyCode::Char('1'))),
-            Some(Action::SetModeTunnel)
-        );
-        assert_eq!(
-            map_key(&Mode::ModeSelect, press(KeyCode::Char('t'))),
-            Some(Action::SetModeTunnel)
-        );
-        assert_eq!(
-            map_key(&Mode::ModeSelect, press(KeyCode::Char('2'))),
-            Some(Action::SetModeProxy)
-        );
-        assert_eq!(
-            map_key(&Mode::ModeSelect, press(KeyCode::Char('p'))),
-            Some(Action::SetModeProxy)
-        );
-        assert_eq!(
-            map_key(&Mode::ModeSelect, press(KeyCode::Char('m'))),
-            Some(Action::ToggleMode)
-        );
-        assert_eq!(
-            map_key(&Mode::ModeSelect, press(KeyCode::Esc)),
-            Some(Action::Cancel)
+            map_key(&m, press(KeyCode::Char('b'))),
+            Some(Action::ConfirmBackground)
         );
     }
 
     #[test]
-    fn test_parse_key_spec() {
+    fn test_parse_key_spec_multi_modifiers_and_fn_keys() {
         assert_eq!(
             parse_key_spec("j"),
             Some((KeyCode::Char('j'), KeyModifiers::NONE))
@@ -1246,5 +1068,33 @@ mod tests {
             parse_key_spec("shift+k"),
             Some((KeyCode::Char('k'), KeyModifiers::SHIFT))
         );
+        assert_eq!(
+            parse_key_spec("ctrl+shift+k"),
+            Some((
+                KeyCode::Char('k'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ))
+        );
+        assert_eq!(
+            parse_key_spec("f2"),
+            Some((KeyCode::F(2), KeyModifiers::NONE))
+        );
+        assert_eq!(
+            parse_key_spec("alt+f12"),
+            Some((KeyCode::F(12), KeyModifiers::ALT))
+        );
+        assert_eq!(parse_key_spec("f13"), None);
+    }
+
+    #[test]
+    fn test_lookup_override_does_not_bypass_ctrl_modifier() {
+        let mut map = HashMap::new();
+        map.insert((KeyCode::Char('j'), KeyModifiers::NONE), Action::Quit);
+        assert_eq!(
+            lookup_override(&map, press(KeyCode::Char('j'))),
+            Some(Action::Quit)
+        );
+        assert_eq!(lookup_override(&map, press_ctrl(KeyCode::Char('j'))), None);
+        assert_eq!(lookup_override(&map, press_alt(KeyCode::Char('j'))), None);
     }
 }

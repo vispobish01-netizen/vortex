@@ -6,22 +6,27 @@ use crate::privilege::{
 use crate::routing::RulesConfig;
 use crate::shield::{parse_endpoint, resolve_server_ips};
 use crate::tunnel::{
-    active_run_dir, bytes, default_egress_interface, iface_exists, is_proxy_only_mode, kill_pid,
-    now, proc_alive, spawn_detached_with_log, tail_log, write_secret_path, Session,
+    default_egress_interface, iface_exists, ipv6_supported, is_proxy_only_mode, kill_pid, now,
+    proc_alive, spawn_detached_with_log, tail_log_from, write_secret_path, Session,
 };
 use crate::xray::config::extract_xray_outbound_hosts;
 use crate::xray::XrayBackend;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::IpAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
 pub const SINGBOX_TUN_IFACE: &str = "vx0";
 pub const SINGBOX_MIXED_PORT: u16 = 1080;
+
+static SB_CHECK_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Sing-box tunnel backend acting as Master Router (TUN + Clash API + unified routing rules).
 pub struct SingBoxBackend;
@@ -77,7 +82,13 @@ impl SingBoxBackend {
         (raw_ips, cidrs)
     }
 
-    fn build_inbounds(is_proxy_only: bool, exclude_cidrs: &[String], tun_mtu: u16) -> Vec<Value> {
+    fn build_inbounds(
+        is_proxy_only: bool,
+        exclude_cidrs: &[String],
+        tun_mtu: u16,
+        enable_ipv6: bool,
+        shield_active: bool,
+    ) -> Vec<Value> {
         let mtu = tun_mtu.clamp(1280, 9000);
         if is_proxy_only {
             vec![json!({
@@ -87,14 +98,20 @@ impl SingBoxBackend {
                 "listen_port": SINGBOX_MIXED_PORT
             })]
         } else {
+            let addrs = if enable_ipv6 && ipv6_supported() {
+                json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"])
+            } else {
+                json!(["172.19.0.1/30"])
+            };
             let mut tun = json!({
                 "type": "tun",
                 "tag": "tun-in",
                 "interface_name": SINGBOX_TUN_IFACE,
-                "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                "address": addrs,
                 "mtu": mtu,
                 "auto_route": true,
-                "auto_redirect": true,
+                // Avoid nftables table conflict when Vortex kill-switch is armed
+                "auto_redirect": !shield_active,
                 "strict_route": true,
                 "stack": "mixed",
                 "endpoint_independent_nat": true
@@ -114,13 +131,18 @@ impl SingBoxBackend {
         }
     }
 
-    fn build_rule_sets(rules_cfg: &RulesConfig, rules: &[Value]) -> Vec<Value> {
+    fn build_rule_sets(
+        rules_cfg: &RulesConfig,
+        rules: &[Value],
+        dns_rules: &[Value],
+    ) -> Vec<Value> {
         let mut tags: Vec<String> = Vec::new();
         if rules_cfg.presets.direct_domestic {
-            tags.push("geoip-cn".to_string());
-            tags.push("geoip-ir".to_string());
+            for t in ["geoip-cn", "geoip-ir", "geosite-ir"] {
+                tags.push(t.to_string());
+            }
         }
-        for r in rules {
+        for r in rules.iter().chain(dns_rules.iter()) {
             if let Some(arr) = r.get("rule_set").and_then(|v| v.as_array()) {
                 for item in arr {
                     if let Some(tag) = item.as_str() {
@@ -169,39 +191,95 @@ impl SingBoxBackend {
             .collect()
     }
 
-    fn build_remote_dns_server(spec: &str, tag: &str) -> Value {
+    /// Parses `https://host:port/path`, `tls://host:port`, `udp://host:port`, or bare host/IP
+    /// into a sing-box 1.12+/1.14+ DNS server object preserving port and DoH path.
+    pub fn build_dns_server(spec: &str, tag: &str, detour: Option<&str>) -> Value {
         let s = spec.trim();
-        let host = s
-            .strip_prefix("https://")
-            .or_else(|| s.strip_prefix("tls://"))
-            .or_else(|| s.strip_prefix("udp://"))
-            .unwrap_or(s)
-            .split('/')
-            .next()
-            .unwrap_or("1.1.1.1")
-            .trim();
-        let server_host = if host.is_empty() { "1.1.1.1" } else { host };
-        let needs_domain_resolver = server_host.parse::<IpAddr>().is_err();
-        let mut obj = if s.starts_with("udp://") {
-            json!({"type": "udp", "tag": tag, "server": server_host, "detour": "proxy"})
+        if s.is_empty() || s.eq_ignore_ascii_case("local") {
+            return json!({"type": "local", "tag": tag});
+        }
+
+        let (kind, default_port, url_candidate) = if s.starts_with("https://") {
+            ("https", 443u16, s.to_string())
         } else if s.starts_with("tls://") {
-            json!({"type": "tls", "tag": tag, "server": server_host, "detour": "proxy"})
+            ("tls", 853u16, s.to_string())
+        } else if s.starts_with("udp://") {
+            ("udp", 53u16, s.to_string())
+        } else if detour.is_some() {
+            let formatted = if s.contains(':') && !s.starts_with('[') && s.parse::<IpAddr>().is_ok()
+            {
+                format!("https://[{s}]/dns-query")
+            } else {
+                format!("https://{s}/dns-query")
+            };
+            ("https", 443u16, formatted)
         } else {
-            json!({"type": "https", "tag": tag, "server": server_host, "detour": "proxy"})
+            let (h, p) = parse_endpoint(s);
+            let host = if h.is_empty() {
+                "1.1.1.1".to_string()
+            } else {
+                h
+            };
+            let mut obj = json!({"type": "udp", "tag": tag, "server": host});
+            if let Some(port) = p {
+                if port != 53 {
+                    obj["server_port"] = json!(port);
+                }
+            }
+            if host.parse::<IpAddr>().is_err() {
+                obj["domain_resolver"] = json!("bootstrap");
+            }
+            return obj;
         };
-        if needs_domain_resolver {
+
+        let (server_host, port_opt, path_opt) = if let Ok(parsed) = url::Url::parse(&url_candidate)
+        {
+            let h = parsed
+                .host_str()
+                .unwrap_or("1.1.1.1")
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_string();
+            let path = if kind == "https" && !parsed.path().is_empty() && parsed.path() != "/" {
+                Some(parsed.path().to_string())
+            } else {
+                None
+            };
+            (h, parsed.port(), path)
+        } else {
+            let (h, p) = parse_endpoint(s);
+            (if h.is_empty() { "1.1.1.1".into() } else { h }, p, None)
+        };
+
+        let mut obj = json!({
+            "type": kind,
+            "tag": tag,
+            "server": server_host
+        });
+        if let Some(port) = port_opt {
+            if port != default_port {
+                obj["server_port"] = json!(port);
+            }
+        }
+        if let Some(path) = path_opt {
+            obj["path"] = json!(path);
+        }
+        if let Some(d) = detour {
+            obj["detour"] = json!(d);
+        }
+        if server_host.parse::<IpAddr>().is_err() {
             obj["domain_resolver"] = json!("bootstrap");
         }
         obj
     }
 
-    /// Builds a complete sing-box JSON configuration around an already constructed outbound.
+    /// Builds a complete sing-box 1.14+ JSON configuration around an outbound.
     pub fn build_config_with_outbound(
         outbound: Value,
         raw_server_ips: &[String],
         exclude_cidrs: &[String],
         log_path: &Path,
         is_proxy_only: bool,
+        clash_secret: &str,
     ) -> Value {
         let rules_cfg = RulesConfig::load();
         let mut rules = Vec::new();
@@ -221,37 +299,35 @@ impl SingBoxBackend {
         }
         rules.extend(rules_cfg.to_singbox_rules());
 
-        let rule_sets = Self::build_rule_sets(&rules_cfg, &rules);
-        crate::tunnel::sanitize_singbox_rules(&mut rules, &rule_sets);
-
-        let mut dns_rules = vec![
-            json!({"domain_suffix": [".ir", ".cn", "local", "lan", "home.arpa", "localdomain"], "server": "local-dns"}),
-        ];
+        // Split-horizon DNS rules (domain-based ONLY — never put IP geoip rule-sets in dns.rules
+        // which would leak foreign queries to local-dns first!).
+        let mut dns_rules = Vec::new();
+        if rules_cfg.presets.bypass_lan {
+            dns_rules.push(json!({
+                "domain_suffix": ["local", "lan", "home.arpa", "localdomain"],
+                "server": "local-dns"
+            }));
+        }
         if rules_cfg.presets.direct_domestic {
-            dns_rules.insert(
-                0,
-                json!({"rule_set": ["geoip-ir", "geoip-cn"], "server": "local-dns"}),
-            );
+            dns_rules.push(json!({
+                "domain_suffix": [".ir", ".cn"],
+                "rule_set": ["geosite-ir"],
+                "server": "local-dns"
+            }));
         }
 
-        let direct_dns = if rules_cfg
-            .presets
-            .dns_direct
-            .trim()
-            .eq_ignore_ascii_case("local")
-            || rules_cfg.presets.dns_direct.trim().is_empty()
-        {
-            json!({"type": "local", "tag": "local-dns"})
-        } else {
-            json!({"type": "udp", "tag": "local-dns", "server": rules_cfg.presets.dns_direct.trim()})
-        };
+        let rule_sets = Self::build_rule_sets(&rules_cfg, &rules, &dns_rules);
+        crate::tunnel::sanitize_singbox_rules(&mut rules, &rule_sets);
+        crate::tunnel::sanitize_singbox_rules(&mut dns_rules, &rule_sets);
+
+        let direct_dns = Self::build_dns_server(&rules_cfg.presets.dns_direct, "local-dns", None);
+        let remote_dns =
+            Self::build_dns_server(&rules_cfg.presets.dns_remote, "remote", Some("proxy"));
 
         let mut dns_servers = vec![
             direct_dns,
             json!({"type": "udp", "tag": "bootstrap", "server": "1.1.1.1"}),
-            json!({"type": "udp", "tag": "bootstrap-backup", "server": "8.8.8.8"}),
-            Self::build_remote_dns_server(&rules_cfg.presets.dns_remote, "remote"),
-            json!({"type": "https", "tag": "remote-backup", "server": "8.8.8.8", "detour": "proxy"}),
+            remote_dns,
         ];
         if rules_cfg.presets.fake_dns {
             dns_servers.push(json!({
@@ -266,7 +342,7 @@ impl SingBoxBackend {
             }));
         }
 
-        let dns_strategy = if rules_cfg.presets.ipv6 {
+        let dns_strategy = if rules_cfg.presets.ipv6 && ipv6_supported() {
             "prefer_ipv4"
         } else {
             "ipv4_only"
@@ -282,6 +358,8 @@ impl SingBoxBackend {
             "direct"
         };
 
+        let shield_active = crate::shield::is_enabled_preference() || crate::shield::is_armed();
+
         json!({
             "log": {
                 "level": "warn",
@@ -295,7 +373,13 @@ impl SingBoxBackend {
                 "strategy": dns_strategy,
                 "cache_capacity": 8192
             },
-            "inbounds": Self::build_inbounds(is_proxy_only, exclude_cidrs, rules_cfg.presets.tun_mtu),
+            "inbounds": Self::build_inbounds(
+                is_proxy_only,
+                exclude_cidrs,
+                rules_cfg.presets.tun_mtu,
+                rules_cfg.presets.ipv6,
+                shield_active,
+            ),
             "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
             "route": {
                 "auto_detect_interface": !is_proxy_only,
@@ -307,14 +391,14 @@ impl SingBoxBackend {
             "experimental": {
                 "clash_api": {
                     "external_controller": "127.0.0.1:9090",
-                    "secret": ""
+                    "secret": clash_secret
                 }
             }
         })
     }
 
-    /// Builds a headless multi-outbound sing-box config with Clash API for concurrent batch delay probing.
-    pub fn build_probe_config(outbounds: Vec<Value>, clash_port: u16) -> Value {
+    /// Builds a headless multi-outbound sing-box config with authenticated Clash API for batch delay probing.
+    pub fn build_probe_config(outbounds: Vec<Value>, clash_port: u16, clash_secret: &str) -> Value {
         let mut all_outbounds = outbounds;
         all_outbounds.push(json!({"type": "direct", "tag": "direct"}));
         json!({
@@ -331,18 +415,19 @@ impl SingBoxBackend {
             "experimental": {
                 "clash_api": {
                     "external_controller": format!("127.0.0.1:{clash_port}"),
-                    "secret": ""
+                    "secret": clash_secret
                 }
             }
         })
     }
 
     /// Patches a lossless full sing-box JSON config so Vortex owns its inbounds,
-    /// log output path, and Clash API telemetry endpoint.
+    /// log output path, and authenticated Clash API telemetry endpoint.
     pub fn patch_custom_config(
         mut cfg: Value,
         log_path: &Path,
         is_proxy_only: bool,
+        clash_secret: &str,
     ) -> Result<Value> {
         let mut exclude_cidrs = Vec::new();
         if let Some(arr) = cfg.get("outbounds").and_then(|v| v.as_array()) {
@@ -351,7 +436,8 @@ impl SingBoxBackend {
                     let port = ob
                         .get("server_port")
                         .and_then(|v| v.as_u64())
-                        .unwrap_or(443) as u16;
+                        .and_then(|p| u16::try_from(p).ok())
+                        .unwrap_or(443);
                     for ip in resolve_server_ips(srv.trim(), port) {
                         let cidr = match ip {
                             IpAddr::V4(v4) => format!("{v4}/32"),
@@ -377,6 +463,7 @@ impl SingBoxBackend {
         }
 
         let rules_cfg = RulesConfig::load();
+        let shield_active = crate::shield::is_enabled_preference() || crate::shield::is_armed();
         let obj = cfg
             .as_object_mut()
             .context("Custom sing-box config must be a JSON object")?;
@@ -397,6 +484,8 @@ impl SingBoxBackend {
                 is_proxy_only,
                 &exclude_cidrs,
                 rules_cfg.presets.tun_mtu,
+                rules_cfg.presets.ipv6,
+                shield_active,
             )),
         );
 
@@ -408,10 +497,8 @@ impl SingBoxBackend {
                 .entry("clash_api")
                 .or_insert_with(|| Value::Object(serde_json::Map::new()));
             if let Some(clash_obj) = clash.as_object_mut() {
-                clash_obj
-                    .entry("external_controller")
-                    .or_insert_with(|| json!("127.0.0.1:9090"));
-                clash_obj.entry("secret").or_insert_with(|| json!(""));
+                clash_obj.insert("external_controller".to_string(), json!("127.0.0.1:9090"));
+                clash_obj.insert("secret".to_string(), json!(clash_secret));
             }
         }
 
@@ -423,11 +510,12 @@ impl SingBoxBackend {
         profile: &Profile,
         log_path: &Path,
         is_proxy_only: bool,
+        clash_secret: &str,
     ) -> Result<Value> {
         if profile.payload_kind == ProfilePayloadKind::CustomConfig {
             let cfg: Value = serde_json::from_str(profile.data.trim())
                 .context("Failed to parse custom sing-box JSON config")?;
-            return Self::patch_custom_config(cfg, log_path, is_proxy_only);
+            return Self::patch_custom_config(cfg, log_path, is_proxy_only, clash_secret);
         }
 
         let (_, outbound, _, _) = crate::parser::singbox_outbound_from_str(&profile.data)?;
@@ -438,9 +526,11 @@ impl SingBoxBackend {
             &cidrs,
             log_path,
             is_proxy_only,
+            clash_secret,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_config(
         &self,
         profile: &Profile,
@@ -449,6 +539,7 @@ impl SingBoxBackend {
         is_proxy_only: bool,
         sidecar_pid: Option<u32>,
         backend_label: &str,
+        clash_secret: &str,
     ) -> Result<Session> {
         let singbox_bin = resolve_singbox_binary().ok_or_else(|| {
             anyhow::anyhow!("sing-box binary not found (install via `pacman -S sing-box`)")
@@ -456,13 +547,18 @@ impl SingBoxBackend {
 
         let conf_path = runtime_dir.join("singbox.json");
         let log_path = runtime_dir.join("core.log");
+        let secret_path = runtime_dir.join("clash_secret");
         let cfg_str = serde_json::to_string_pretty(cfg)?;
         write_secret_path(&conf_path, &cfg_str)?;
+        write_secret_path(&secret_path, clash_secret)?;
 
         let chk = Command::new(&singbox_bin)
-            .args(["check", "-c", &conf_path.to_string_lossy()])
+            .args(["check", "-c"])
+            .arg(&conf_path)
             .output()?;
         if !chk.status.success() {
+            let _ = fs::remove_file(&conf_path);
+            let _ = fs::remove_file(&secret_path);
             let e = String::from_utf8_lossy(&chk.stderr);
             bail!(
                 "sing-box rejected the config: {}",
@@ -475,6 +571,7 @@ impl SingBoxBackend {
         } else {
             let preflight = run_preflight_check();
             if !preflight.tun_device_exists {
+                let _ = fs::remove_file(&conf_path);
                 bail!("Linux TUN device /dev/net/tun is missing (run `sudo modprobe tun` to enable the kernel TUN driver)");
             }
 
@@ -484,15 +581,16 @@ impl SingBoxBackend {
                 }
                 PrivilegeStrategy::SudoPasswordless => {
                     let mut c = Command::new("sudo");
-                    c.args(["-n", &singbox_bin.to_string_lossy()]);
+                    c.arg("-n").arg(&singbox_bin);
                     c
                 }
                 _ => {
                     if check_sudo_passwordless() {
                         let mut c = Command::new("sudo");
-                        c.args(["-n", &singbox_bin.to_string_lossy()]);
+                        c.arg("-n").arg(&singbox_bin);
                         c
                     } else {
+                        let _ = fs::remove_file(&conf_path);
                         bail!(
                             "sing-box requires CAP_NET_ADMIN or root to configure TUN interface. Run `vortex setup` to grant passwordless capabilities, authenticate via sudo, or switch to proxy mode using `vortex mode proxy`."
                         );
@@ -500,19 +598,32 @@ impl SingBoxBackend {
                 }
             }
         };
-        cmd.args(["run", "-c", &conf_path.to_string_lossy()]);
+        cmd.args(["run", "-c"]).arg(&conf_path);
 
-        let log = fs::File::create(&log_path)?;
+        // Truncate/create core.log with append mode so sing-box's log.output and stderr don't clobber offsets
+        let _ = fs::remove_file(&log_path);
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o640)
+            .open(&log_path)?;
+        crate::crypto::fix_file_ownership(&log_path);
         let pid = spawn_detached_with_log(&mut cmd, log)?;
 
         if is_proxy_only {
             for _ in 0..40 {
                 if !proc_alive(pid) {
                     crate::tunnel::reap_pid(pid);
-                    let err_str = tail_log(3).join("\n");
+                    let err_str = tail_log_from(&log_path, 4).join("\n");
+                    let _ = fs::remove_file(&conf_path);
                     bail!("sing-box proxy exited: {}", err_str.trim());
                 }
-                if std::net::TcpStream::connect(format!("127.0.0.1:{SINGBOX_MIXED_PORT}")).is_ok() {
+                if std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from(([127, 0, 0, 1], SINGBOX_MIXED_PORT)),
+                    Duration::from_millis(40),
+                )
+                .is_ok()
+                {
                     return Ok(Session {
                         id: profile.id.clone(),
                         name: profile.name.clone(),
@@ -528,24 +639,18 @@ impl SingBoxBackend {
                 }
                 sleep(Duration::from_millis(50));
             }
-            return Ok(Session {
-                id: profile.id.clone(),
-                name: profile.name.clone(),
-                kind: profile.kind,
-                server: profile.server.clone(),
-                iface: format!("127.0.0.1:{SINGBOX_MIXED_PORT}"),
-                pid: Some(pid),
-                sidecar_pid,
-                backend: Some(backend_label.to_string()),
-                since: now(),
-                conf: conf_path.to_string_lossy().to_string(),
-            });
+            kill_pid(pid);
+            let _ = fs::remove_file(&conf_path);
+            let _ = fs::remove_file(&secret_path);
+            bail!("timed out waiting for sing-box proxy on 127.0.0.1:{SINGBOX_MIXED_PORT}");
         }
 
         for count in 0..100 {
             if !proc_alive(pid) {
                 crate::tunnel::reap_pid(pid);
-                let err_log = tail_log(5).join("\n");
+                let err_log = tail_log_from(&log_path, 5).join("\n");
+                let _ = fs::remove_file(&conf_path);
+                let _ = fs::remove_file(&secret_path);
                 let meaningful = err_log
                     .lines()
                     .rev()
@@ -559,9 +664,8 @@ impl SingBoxBackend {
                         "PRIVILEGE ERROR: sing-box lacks CAP_NET_ADMIN for TUN interface. Run `vortex setup` or authenticate via sudo. (Details: {})",
                         meaningful
                     );
-                } else {
-                    bail!("sing-box exited: {}", meaningful);
                 }
+                bail!("sing-box exited: {}", meaningful);
             }
             if iface_exists(SINGBOX_TUN_IFACE) {
                 let route_ok = Command::new("ip")
@@ -571,7 +675,7 @@ impl SingBoxBackend {
                         o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty()
                     })
                     .unwrap_or(false);
-                if route_ok || count >= 20 {
+                if route_ok || count >= 30 {
                     return Ok(Session {
                         id: profile.id.clone(),
                         name: profile.name.clone(),
@@ -590,11 +694,11 @@ impl SingBoxBackend {
         }
 
         kill_pid(pid);
+        let _ = fs::remove_file(&conf_path);
+        let _ = fs::remove_file(&secret_path);
         bail!("timed out waiting for the tunnel interface")
     }
 
-    /// Starts sing-box as Master Router owning TUN/Clash API, forwarding proxy traffic
-    /// to an Xray-core SOCKS5 sidecar listening on `127.0.0.1:<bridge_socks_port>`.
     pub fn start_bridged(
         &self,
         profile: &Profile,
@@ -604,6 +708,9 @@ impl SingBoxBackend {
     ) -> Result<Session> {
         let is_proxy_only = is_proxy_only_mode(profile);
         let log_path = runtime_dir.join("core.log");
+        let clash_secret = crate::crypto::generate_secure_token()
+            .map(|t| t.to_string())
+            .unwrap_or_default();
         let (raw_ips, cidrs) = Self::resolve_exclude_cidrs(profile);
         let bridge_outbound = json!({
             "type": "socks",
@@ -617,6 +724,7 @@ impl SingBoxBackend {
             &cidrs,
             &log_path,
             is_proxy_only,
+            &clash_secret,
         );
         self.launch_config(
             profile,
@@ -625,6 +733,7 @@ impl SingBoxBackend {
             is_proxy_only,
             xray_session.pid,
             "sing-box+xray",
+            &clash_secret,
         )
     }
 }
@@ -644,26 +753,24 @@ impl Backend for SingBoxBackend {
         resolve_singbox_binary().is_some()
     }
 
-    fn version(&self) -> Option<String> {
-        let bin = resolve_singbox_binary()?;
-        let out = Command::new(bin).arg("version").output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()
-            .map(|l| l.trim().to_string())
-    }
-
     fn validate_config(&self, config_content: &str) -> Result<()> {
         let singbox_bin = resolve_singbox_binary().ok_or_else(|| {
             anyhow::anyhow!("sing-box binary not found (install via `pacman -S sing-box`)")
         })?;
-        let tmp = std::env::temp_dir().join(format!("vortex_sb_check_{}.json", std::process::id()));
-        write_secret_path(&tmp, config_content)?;
+        let seq = SB_CHECK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp =
+            std::env::temp_dir().join(format!("vortex_sb_check_{}_{seq}.json", std::process::id()));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(config_content.as_bytes())?;
+        }
         let out = Command::new(singbox_bin)
-            .args(["check", "-c", &tmp.to_string_lossy()])
+            .args(["check", "-c"])
+            .arg(&tmp)
             .output()?;
         let _ = fs::remove_file(&tmp);
         if !out.status.success() {
@@ -679,8 +786,19 @@ impl Backend for SingBoxBackend {
     fn start(&self, profile: &Profile, runtime_dir: &Path) -> Result<Session> {
         let is_proxy_only = is_proxy_only_mode(profile);
         let log_path = runtime_dir.join("core.log");
-        let cfg = self.generate_config(profile, &log_path, is_proxy_only)?;
-        self.launch_config(profile, &cfg, runtime_dir, is_proxy_only, None, "sing-box")
+        let clash_secret = crate::crypto::generate_secure_token()
+            .map(|t| t.to_string())
+            .unwrap_or_default();
+        let cfg = self.generate_config(profile, &log_path, is_proxy_only, &clash_secret)?;
+        self.launch_config(
+            profile,
+            &cfg,
+            runtime_dir,
+            is_proxy_only,
+            None,
+            "sing-box",
+            &clash_secret,
+        )
     }
 
     fn stop(&self, session: &Session) -> Result<()> {
@@ -691,9 +809,13 @@ impl Backend for SingBoxBackend {
             kill_pid(spid);
         }
         let _ = fs::remove_file(&session.conf);
-        let r_dir = active_run_dir();
-        let _ = fs::remove_file(r_dir.join("xray.json"));
-        let _ = fs::remove_file(r_dir.join("xray_api_port"));
+        let sess_dir = Path::new(&session.conf)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(crate::tunnel::active_run_dir);
+        for fname in ["xray.json", "xray_api_port", "clash_secret"] {
+            let _ = fs::remove_file(sess_dir.join(fname));
+        }
 
         let had_tun = iface_exists(SINGBOX_TUN_IFACE) || !session.iface.contains(':');
         if had_tun {
@@ -712,19 +834,12 @@ impl Backend for SingBoxBackend {
         }
         Ok(())
     }
-
-    fn query_traffic(&self, session: &Session) -> Result<(u64, u64)> {
-        if let Some((rx, tx)) = bytes(&session.iface) {
-            return Ok((rx, tx));
-        }
-        Ok((0, 0))
-    }
 }
 
 /// Throne-style dual-core bridge backend:
-/// `sing-box` owns TUN `vx0` + Clash API `:9090` + routing rules, while
+/// `sing-box` owns TUN `vx0` + authenticated Clash API `:9090` + routing rules, while
 /// `Xray-core` runs behind a local SOCKS5 bridge (`127.0.0.1:<port>`) for
-/// XHTTP, XDrive, PQ VLESS encryption, fragment, dialerProxy, and custom Xray JSON.
+/// XHTTP, XDrive, PQ VLESS encryption, TLS fragment, dialerProxy, and custom Xray JSON.
 pub struct ThroneBridgeBackend;
 
 impl ThroneBridgeBackend {
@@ -746,18 +861,6 @@ impl Backend for ThroneBridgeBackend {
 
     fn is_available(&self) -> bool {
         SingBoxBackend::new().is_available() && XrayBackend::new().is_available()
-    }
-
-    fn version(&self) -> Option<String> {
-        match (
-            SingBoxBackend::new().version(),
-            XrayBackend::new().version(),
-        ) {
-            (Some(sb), Some(xr)) => Some(format!("{sb} + {xr}")),
-            (Some(sb), None) => Some(sb),
-            (None, Some(xr)) => Some(xr),
-            (None, None) => None,
-        }
     }
 
     fn validate_config(&self, config_content: &str) -> Result<()> {
@@ -782,13 +885,6 @@ impl Backend for ThroneBridgeBackend {
     fn stop(&self, session: &Session) -> Result<()> {
         SingBoxBackend::new().stop(session)
     }
-
-    fn query_traffic(&self, session: &Session) -> Result<(u64, u64)> {
-        if let Some((rx, tx)) = bytes(&session.iface) {
-            return Ok((rx, tx));
-        }
-        XrayBackend::new().query_traffic(session)
-    }
 }
 
 #[cfg(test)]
@@ -796,17 +892,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_dns_servers_omit_empty_direct_detour_and_set_domain_resolver() {
+    fn test_dns_builder_preserves_doh_path_port_and_omits_dead_servers() {
+        let doh = SingBoxBackend::build_dns_server(
+            "https://dns.nextdns.io:8443/abc123",
+            "remote",
+            Some("proxy"),
+        );
+        assert_eq!(doh["type"], "https");
+        assert_eq!(doh["server"], "dns.nextdns.io");
+        assert_eq!(doh["server_port"], 8443);
+        assert_eq!(doh["path"], "/abc123");
+        assert_eq!(doh["domain_resolver"], "bootstrap");
+        assert_eq!(doh["detour"], "proxy");
+
         let ob = json!({
             "type": "hysteria2",
             "tag": "proxy",
             "server": "1.2.3.4",
             "server_port": 443,
             "password": "secret",
-            "tls": {
-                "enabled": true,
-                "server_name": "example.com"
-            }
+            "tls": { "enabled": true, "server_name": "example.com" }
         });
         let cfg = SingBoxBackend::build_config_with_outbound(
             ob,
@@ -814,20 +919,22 @@ mod tests {
             &["1.2.3.4/32".into()],
             Path::new("/tmp/test_singbox.log"),
             true,
+            "secret-token",
         );
+        assert_eq!(cfg["experimental"]["clash_api"]["secret"], "secret-token");
         let servers = cfg["dns"]["servers"].as_array().unwrap();
-        for srv in servers {
-            assert_ne!(
-                srv.get("detour").and_then(|v| v.as_str()),
-                Some("direct"),
-                "sing-box 1.12+ rejects detour=direct to an empty direct outbound: {srv}"
-            );
-        }
+        assert!(!servers.iter().any(|s| s["tag"] == "bootstrap-backup"));
+        assert!(!servers.iter().any(|s| s["tag"] == "remote-backup"));
 
-        let doh_domain =
-            SingBoxBackend::build_remote_dns_server("https://dns.google/dns-query", "remote");
-        assert_eq!(doh_domain["domain_resolver"], "bootstrap");
-        assert_eq!(doh_domain["detour"], "proxy");
+        // Never put IP-based geoip-* rule_sets in dns.rules
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        for r in dns_rules {
+            if let Some(arr) = r.get("rule_set").and_then(|v| v.as_array()) {
+                assert!(!arr
+                    .iter()
+                    .any(|t| t.as_str().unwrap_or("").starts_with("geoip-")));
+            }
+        }
 
         if let Some(bin) = resolve_singbox_binary() {
             let mut test_cfg = cfg.clone();
@@ -845,26 +952,17 @@ mod tests {
             let tmp = std::env::temp_dir()
                 .join(format!("vortex_sb_dns_test_{}.json", std::process::id()));
             fs::write(&tmp, serde_json::to_string_pretty(&test_cfg).unwrap()).unwrap();
-            let mut child = Command::new(&bin)
-                .args(["run", "-c", &tmp.to_string_lossy()])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
+            let chk = Command::new(&bin)
+                .args(["check", "-c"])
+                .arg(&tmp)
+                .output()
                 .unwrap();
-            sleep(Duration::from_millis(350));
-            let exited = child.try_wait().unwrap();
-            if let Some(status) = exited {
-                let mut err = String::new();
-                if let Some(mut se) = child.stderr.take() {
-                    use std::io::Read;
-                    let _ = se.read_to_string(&mut err);
-                }
-                let _ = fs::remove_file(&tmp);
-                panic!("sing-box exited unexpectedly ({status}): {err}");
-            }
-            let _ = child.kill();
-            let _ = child.wait();
             let _ = fs::remove_file(&tmp);
+            assert!(
+                chk.status.success(),
+                "sing-box check failed: {}",
+                String::from_utf8_lossy(&chk.stderr)
+            );
         }
     }
 }

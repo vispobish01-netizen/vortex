@@ -1,10 +1,9 @@
 //! Latency measurement for profiles (server reachability) and for the live tunnel.
 //!
-//! * TCP-based protocols (VLESS / VMess / Trojan / SS / TCP OpenVPN): time of a TCP handshake.
-//! * UDP-based protocols (Hysteria2 / TUIC / WireGuard / AmneziaWG / UDP OpenVPN): ICMP echo,
-//!   falling back to a TCP handshake when ICMP is filtered.
+//! * TCP-based protocols (VLESS / VMess / Trojan / Shadowsocks / AnyTLS): TCP handshake RTT.
+//! * UDP/QUIC-native protocols (Hysteria2 / TUIC): ICMP echo RTT, falling back to TCP handshake.
 
-use crate::store::{Kind, Profile};
+use crate::model::{parse_host_port, Kind, Profile};
 use std::{
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     process::{Command, Stdio},
@@ -19,54 +18,23 @@ pub enum Ping {
     Timeout,
 }
 
-fn parse_port(s: &str) -> Option<u16> {
-    let d: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
-    d.parse().ok()
-}
-
-/// "host:port", "[v6]:port", "host:20000-30000" (port hopping), bare "host".
+/// Parses `"host:port"`, `"[v6]:port"`, `"host:20000-30000"`, or bare `"host"`.
 pub fn split_host_port(server: &str, default: u16) -> Option<(String, u16)> {
-    let s = server.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(rest) = s.strip_prefix('[') {
-        let (h, tail) = rest.split_once(']')?;
-        let port = tail
-            .strip_prefix(':')
-            .and_then(parse_port)
-            .unwrap_or(default);
-        return Some((h.to_string(), port));
-    }
-    if s.matches(':').count() == 1 {
-        let (h, p) = s.split_once(':')?;
-        return Some((h.to_string(), parse_port(p).unwrap_or(default)));
-    }
-    Some((s.to_string(), default))
-}
-
-fn default_port(k: Kind) -> u16 {
-    match k {
-        Kind::Wg | Kind::Awg => 51820,
-        Kind::Ovpn => 1194,
-        _ => 443,
+    let (h, p) = parse_host_port(server);
+    if h.is_empty() {
+        None
+    } else {
+        Some((h, p.unwrap_or(default)))
     }
 }
 
-/// Does this profile talk UDP (so a TCP handshake to its port is meaningless)?
+fn default_port(_k: Kind) -> u16 {
+    443
+}
+
+/// Does this profile speak native UDP/QUIC (so a TCP handshake to its port may be refused)?
 pub fn uses_icmp(p: &Profile) -> bool {
-    match p.kind {
-        Kind::Hy2 | Kind::Tuic | Kind::Wg | Kind::Awg => true,
-        Kind::Ovpn => p.data.lines().any(|l| {
-            let mut it = l.split_whitespace();
-            match it.next() {
-                Some("proto") => it.next().map(|v| v.starts_with("udp")).unwrap_or(false),
-                Some("remote") => it.nth(2).map(|v| v.starts_with("udp")).unwrap_or(false),
-                _ => false,
-            }
-        }),
-        _ => false,
-    }
+    p.kind.is_udp_native()
 }
 
 fn tcp_ms(host: &str, port: u16, timeout: Duration) -> Option<u32> {
@@ -82,15 +50,24 @@ fn tcp_ms(host: &str, port: u16, timeout: Duration) -> Option<u32> {
 }
 
 fn icmp_ms(host: &str) -> Option<u32> {
-    if host.starts_with('-') {
+    let h = host.trim();
+    if h.is_empty()
+        || h.starts_with('-')
+        || h.bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
         return None;
     }
     let out = Command::new("ping")
-        .args(["-n", "-q", "-c", "1", "-W", "1", host])
+        .env("LC_ALL", "C")
+        .args(["-n", "-q", "-c", "1", "-W", "1", "--", h])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let s = String::from_utf8_lossy(&out.stdout);
     let line = s.lines().find(|l| l.contains("min/avg/max"))?;
     let avg: f64 = line
@@ -119,8 +96,33 @@ pub fn measure(p: &Profile) -> Ping {
     ms.map(Ping::Ms).unwrap_or(Ping::Timeout)
 }
 
-/// One RTT sample through whatever the default route is (i.e. the tunnel when connected).
+/// One RTT sample through the live tunnel (or local SOCKS5 proxy in Proxy mode).
 pub fn probe() -> Option<u32> {
+    if !crate::tunnel::iface_exists(crate::tunnel::TUN_IF)
+        && crate::tunnel::is_local_proxy_listening()
+    {
+        let proxy_url = format!("socks5h://127.0.0.1:{}", crate::tunnel::PROXY_PORT);
+        let t = Instant::now();
+        let out = Command::new("curl")
+            .args([
+                "-fsS",
+                "-o",
+                "/dev/null",
+                "--max-time",
+                "3",
+                "-x",
+                &proxy_url,
+                "http://cp.cloudflare.com/generate_204",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if out.status.success() {
+            return Some((t.elapsed().as_millis() as u32).max(1));
+        }
+        return None;
+    }
     let a: SocketAddr = "1.1.1.1:443".parse().ok()?;
     let t = Instant::now();
     TcpStream::connect_timeout(&a, Duration::from_millis(2000)).ok()?;
@@ -133,8 +135,11 @@ pub fn run_pool<F>(mut jobs: Vec<Profile>, workers: usize, done: F)
 where
     F: Fn(String, Ping) + Send + Sync + 'static,
 {
+    if jobs.is_empty() {
+        return;
+    }
     jobs.reverse(); // workers pop from the back → original order
-    let n = workers.min(jobs.len());
+    let n = workers.max(1).min(jobs.len());
     let q = Arc::new(Mutex::new(jobs));
     let done = Arc::new(done);
     for _ in 0..n {
@@ -201,8 +206,8 @@ mod tests {
             Some(("a.b".into(), 20000))
         );
         assert_eq!(
-            split_host_port("example.com", 51820),
-            Some(("example.com".into(), 51820))
+            split_host_port("example.com", 443),
+            Some(("example.com".into(), 443))
         );
         assert_eq!(split_host_port("", 443), None);
     }

@@ -1,7 +1,10 @@
 use anyhow::{bail, Result};
 use std::io::Write;
-use std::net::{SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 pub use crate::model::SpeedResult;
@@ -9,12 +12,7 @@ pub use crate::model::SpeedResult;
 pub const DEFAULT_TEST_DURATION_SECS: u64 = 6;
 
 fn active_socks_proxy() -> Option<String> {
-    if crate::storage::get_mode_preference().is_proxy()
-        && TcpStream::connect_timeout(
-            &SocketAddr::from(([127, 0, 0, 1], crate::tunnel::PROXY_PORT)),
-            Duration::from_millis(60),
-        )
-        .is_ok()
+    if crate::storage::get_mode_preference().is_proxy() && crate::tunnel::is_local_proxy_listening()
     {
         return Some(format!("socks5h://127.0.0.1:{}", crate::tunnel::PROXY_PORT));
     }
@@ -57,7 +55,8 @@ fn measure_upload(proxy: Option<&str>, timeout_secs: u64) -> Option<(f64, f64)> 
         }
     }
     let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
+    // Accept exit 0 or curl max-time (28) when bytes were transferred
+    if !out.status.success() && out.status.code() != Some(28) {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -71,7 +70,14 @@ fn measure_upload(proxy: Option<&str>, timeout_secs: u64) -> Option<(f64, f64)> 
     Some((mbps, mbs))
 }
 
-fn measure_loaded_latency(proxy: Option<&str>) -> Option<u32> {
+fn measure_loaded_latency(proxy: Option<&str>, done: &AtomicBool) -> Option<u32> {
+    // Wait up to 1s so the download stream ramps up and saturates the link first.
+    for _ in 0..20 {
+        if done.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let mut cmd = Command::new("curl");
     cmd.args([
         "-fsSL",
@@ -116,9 +122,11 @@ pub fn run_speed_test_with_proxy(timeout_secs: u64, proxy: Option<&str>) -> Resu
     let t_str = timeout_secs.max(2).to_string();
 
     for url in endpoints {
-        // Measure loaded latency concurrently while downloading
+        let download_done = Arc::new(AtomicBool::new(false));
+        let done_cl = download_done.clone();
         let proxy_clone = proxy.map(str::to_string);
-        let lat_handle = std::thread::spawn(move || measure_loaded_latency(proxy_clone.as_deref()));
+        let lat_handle =
+            std::thread::spawn(move || measure_loaded_latency(proxy_clone.as_deref(), &done_cl));
 
         let mut cmd = Command::new("curl");
         cmd.args([
@@ -134,9 +142,14 @@ pub fn run_speed_test_with_proxy(timeout_secs: u64, proxy: Option<&str>) -> Resu
             cmd.args(["-x", p]);
         }
         let out = cmd.arg(url).output();
+        download_done.store(true, Ordering::Relaxed);
         let loaded_latency_ms = lat_handle.join().ok().flatten();
 
         if let Ok(o) = out {
+            // Accept exit 0 or curl max-time (28) when meaningful data was transferred
+            if !o.status.success() && o.status.code() != Some(28) {
+                continue;
+            }
             let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
             let parts: Vec<&str> = s.split(':').collect();
             if parts.len() == 3 {
@@ -144,7 +157,7 @@ pub fn run_speed_test_with_proxy(timeout_secs: u64, proxy: Option<&str>) -> Resu
                 let bytes: u64 = parts[1].parse::<f64>().map(|b| b as u64).unwrap_or(0);
                 let speed_bytes: f64 = parts[2].parse().unwrap_or(0.0);
 
-                if bytes > 1024 && duration > 0.0 {
+                if bytes > 1024 && duration > 0.0 && speed_bytes > 0.0 {
                     let mbps = (speed_bytes * 8.0) / 1_000_000.0;
                     let mbs = speed_bytes / 1_048_576.0;
                     let upload = measure_upload(proxy, timeout_secs);
