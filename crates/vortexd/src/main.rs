@@ -242,7 +242,11 @@ fn gather_status_snapshot(check_shield: bool) -> StatusProbeSnapshot {
             .unwrap_or_else(|| Profile::new(&s.id, &s.name, s.kind, &s.server, ""))
             .redacted()
     });
-    let mode = vortex_core::storage::get_mode_preference();
+    let mode = match session.as_ref() {
+        Some(s) if s.iface.contains(':') => OperationalMode::Proxy,
+        Some(_) => OperationalMode::Tunnel,
+        None => vortex_core::storage::get_mode_preference(),
+    };
     let shield_armed = check_shield.then(shield::is_armed);
     StatusProbeSnapshot {
         session,
@@ -1526,14 +1530,44 @@ async fn process_request(
             Some(IpcResponse::Mode(mode))
         }
         IpcRequest::SetMode { mode } => {
-            match run_blocking(move || Ok(vortex_core::storage::set_mode_preference(mode)?)).await {
-                Ok(_) => {
-                    let status = refresh_state(state, false).await;
-                    let tx = { state.lock().await.subscribers.clone() };
-                    let _ = tx.send(DaemonEvent::StatusChanged(status));
-                    Some(IpcResponse::Mode(mode))
+            let _op_guard = op_lock.lock().await;
+            let res = run_blocking(move || {
+                let prev_mode = vortex_core::storage::get_mode_preference();
+                vortex_core::storage::set_mode_preference(mode)?;
+                if let Some(sess) = tunnel::load_session() {
+                    let sess_is_proxy = sess.iface.contains(':');
+                    if sess_is_proxy != mode.is_proxy() {
+                        let profile = store::load_all()
+                            .into_iter()
+                            .find(|p| p.id == sess.id)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Active profile '{}' not found for mode switch",
+                                    sess.id
+                                )
+                            })?;
+                        if let Err(e) = tunnel::connect(&profile) {
+                            let _ = vortex_core::storage::set_mode_preference(prev_mode);
+                            // Restore previous working session if possible so user isn't stranded
+                            let _ = tunnel::connect(&profile);
+                            bail!("Failed to switch active session to {}: {e}", mode.as_str());
+                        }
+                    }
                 }
-                Err(e) => Some(IpcResponse::Error(format!("Failed to persist mode: {e}"))),
+                Ok(())
+            })
+            .await;
+
+            let status = refresh_state(state, true).await;
+            let tx = { state.lock().await.subscribers.clone() };
+            let _ = tx.send(DaemonEvent::StatusChanged(status));
+
+            match res {
+                Ok(_) => Some(IpcResponse::Mode(mode)),
+                Err(e) => {
+                    warn!("Mode switch to {} failed: {e}", mode.as_str());
+                    Some(IpcResponse::Error(e))
+                }
             }
         }
         IpcRequest::SetBaselineIp { ip } => {

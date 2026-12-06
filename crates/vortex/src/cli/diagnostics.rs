@@ -147,9 +147,28 @@ pub fn handle_proxy(args: &[String]) -> Result<()> {
 }
 
 pub fn set_mode_internal(mode: OperationalMode) -> Result<()> {
-    storage::set_mode_preference(mode)?;
     if let Some(client) = get_ipc() {
-        let _ = client.request_sync(&IpcRequest::SetMode { mode });
+        if let IpcResponse::Error(e) = client.request_sync(&IpcRequest::SetMode { mode })? {
+            bail!("{e}");
+        }
+    } else {
+        let prev = storage::get_mode_preference();
+        storage::set_mode_preference(mode)?;
+        if let Some(sess) = tunnel::load_session() {
+            let sess_is_proxy = sess.iface.contains(':');
+            if sess_is_proxy != mode.is_proxy() {
+                if let Some(p) = vortex_core::store::load_all()
+                    .into_iter()
+                    .find(|p| p.id == sess.id)
+                {
+                    if let Err(e) = tunnel::connect(&p) {
+                        let _ = storage::set_mode_preference(prev);
+                        let _ = tunnel::connect(&p);
+                        bail!("Failed to switch active session to {}: {e}", mode.as_str());
+                    }
+                }
+            }
+        }
     }
     match mode {
         OperationalMode::Tunnel => {

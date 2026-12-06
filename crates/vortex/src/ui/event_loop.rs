@@ -1977,17 +1977,43 @@ impl App {
     }
 
     pub(crate) fn set_operational_mode(&mut self, mode: OperationalMode) {
+        if let Some(client) = active_ipc() {
+            if self.session.is_some() {
+                self.toast(
+                    format!(
+                        "SWITCHING TO {}…",
+                        if mode.is_proxy() { "PROXY" } else { "TUN" }
+                    ),
+                    true,
+                );
+            }
+            let tx = self.tx.clone();
+            thread::spawn(
+                move || match client.request_sync(&IpcRequest::SetMode { mode }) {
+                    Ok(IpcResponse::Error(e)) => {
+                        let _ = tx.send(Msg::Toast(e, false));
+                    }
+                    Ok(_) => {
+                        let msg = match mode {
+                            OperationalMode::Tunnel => {
+                                "ACTIVATED: TUNNEL MODE (Whole-system VPN via vx0)"
+                            }
+                            OperationalMode::Proxy => {
+                                "ACTIVATED: PROXY MODE (Local SOCKS5/HTTP 127.0.0.1:1080 · No Root)"
+                            }
+                        };
+                        let _ = tx.send(Msg::Toast(msg.into(), true));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Msg::Toast(format!("DAEMON MODE SYNC ERR: {e:#}"), false));
+                    }
+                },
+            );
+            return;
+        }
         self.op_mode = mode;
         if let Err(e) = vortex_core::storage::set_mode_preference(mode) {
             self.toast(format!("FAILED TO SAVE MODE: {e}"), false);
-        }
-        if let Some(client) = active_ipc() {
-            let tx = self.tx.clone();
-            thread::spawn(move || {
-                if let Err(e) = client.request_sync(&IpcRequest::SetMode { mode }) {
-                    let _ = tx.send(Msg::Toast(format!("DAEMON MODE SYNC ERR: {e:#}"), false));
-                }
-            });
         }
         match mode {
             OperationalMode::Tunnel => {

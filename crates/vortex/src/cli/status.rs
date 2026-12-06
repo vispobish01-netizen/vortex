@@ -367,7 +367,11 @@ fn collect_status_view() -> StatusView {
     } else {
         let sess = tunnel::load_session();
         let armed = shield::is_armed();
-        let mode = storage::get_mode_preference();
+        let mode = match sess.as_ref() {
+            Some(s) if s.iface.contains(':') => OperationalMode::Proxy,
+            Some(_) => OperationalMode::Tunnel,
+            None => storage::get_mode_preference(),
+        };
         match sess {
             Some(s) => {
                 let (rx_bytes, tx_bytes) = tunnel::bytes(&s.iface).unwrap_or((0, 0));
