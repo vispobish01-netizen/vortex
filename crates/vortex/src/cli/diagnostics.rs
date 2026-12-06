@@ -1236,18 +1236,23 @@ pub fn handle_watch() -> Result<()> {
 }
 
 pub fn handle_setup(_args: &[String]) -> Result<()> {
-    println!("\x1b[1;36m◈ VORTEX // MANAGED CORE CAPABILITY SETUP\x1b[0m");
-    println!("  Assigning network capabilities to sing-box and Xray binaries...\n");
+    println!("\x1b[1;36m◈ VORTEX // MANAGED CORE CAPABILITY & DNS SETUP\x1b[0m");
+    println!("  Assigning network capabilities and systemd-resolved TUN DNS policy...\n");
 
     let paths = vortex_core::privilege::setup_managed_caps()?;
     for path in &paths {
+        let label = if path.extension().and_then(|e| e.to_str()) == Some("rules") {
+            "Polkit systemd-resolved DNS rule installed"
+        } else {
+            "Binary endowed with capabilities"
+        };
         println!(
-            "\x1b[1;32m✔ SUCCESS // Binary endowed with capabilities:\x1b[0m\n  {}",
+            "\x1b[1;32m✔ SUCCESS // {label}:\x1b[0m\n  {}",
             path.display()
         );
     }
     println!("\n  Cap spec: cap_net_admin,cap_net_bind_service,cap_net_raw+ep");
-    println!("  Future whole-system TUN tunnel connections will run without root or sudo prompts!");
+    println!("  Future whole-system TUN connections and DNS routing will run without root or sudo prompts!");
     Ok(())
 }
 

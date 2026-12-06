@@ -3,13 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 use tracing::info;
 
 pub const MANAGED_SINGBOX_BIN: &str = "sing-box";
+pub const POLKIT_RESOLVED_RULE_PATH: &str = "/etc/polkit-1/rules.d/50-vortex-resolved.rules";
 
 /// Linux `CAP_NET_ADMIN` bit index in `/proc/self/status` `CapEff`.
 const CAP_NET_ADMIN: u64 = 12;
@@ -497,6 +498,106 @@ fn atomic_copy_executable(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn resolve_target_username() -> Option<String> {
+    if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+        let u = sudo_user.trim();
+        if !u.is_empty() && u != "root" {
+            return Some(u.to_string());
+        }
+    }
+    if let Ok(user) = std::env::var("USER") {
+        let u = user.trim();
+        if !u.is_empty() && u != "root" {
+            return Some(u.to_string());
+        }
+    }
+    None
+}
+
+/// Builds a strictly scoped Polkit rule mirroring Arch Linux's `/usr/share/polkit-1/rules.d/sing-box.rules`
+/// so rootless `vortexd` / `sing-box` can configure `systemd-resolved` DNS on `vx0` without root prompts.
+pub fn build_resolved_polkit_rule(username: &str) -> Result<String> {
+    let u = username.trim();
+    let valid = !u.is_empty()
+        && u.len() <= 32
+        && u.as_bytes()[0].is_ascii_lowercase()
+        && u.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+    if !valid {
+        bail!("Invalid Linux username for Polkit rule: '{u}'");
+    }
+    Ok(format!(
+        "// Managed by `vortex setup` — mirrors /usr/share/polkit-1/rules.d/sing-box.rules\n\
+         // Allows rootless Vortex TUN (`vx0`) to route systemd-resolved DNS through sing-box.\n\
+         polkit.addRule(function(action, subject) {{\n\
+             if ((action.id == \"org.freedesktop.resolve1.set-domains\" ||\n\
+                  action.id == \"org.freedesktop.resolve1.set-default-route\" ||\n\
+                  action.id == \"org.freedesktop.resolve1.set-dns-servers\" ||\n\
+                  action.id == \"org.freedesktop.resolve1.revert\" ||\n\
+                  action.id == \"org.freedesktop.resolve1.flush-caches\") &&\n\
+                 subject.user == \"{u}\") {{\n\
+                 return polkit.Result.YES;\n\
+             }}\n\
+         }});\n"
+    ))
+}
+
+/// Installs `/etc/polkit-1/rules.d/50-vortex-resolved.rules` so `sing-box` and `resolvectl`
+/// can configure `vx0` DNS on `systemd-resolved` systems without root or Polkit popups.
+pub fn install_resolved_polkit_rule() -> Result<Option<PathBuf>> {
+    if !Path::new("/etc/polkit-1").exists() {
+        return Ok(None);
+    }
+    let Some(username) = resolve_target_username() else {
+        return Ok(None);
+    };
+    let rule = build_resolved_polkit_rule(&username)?;
+    let tmp = std::env::temp_dir().join(format!("vortex-resolved-{}.rules", std::process::id()));
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .open(&tmp)?;
+        std::io::Write::write_all(&mut f, rule.as_bytes())?;
+    }
+    let dst = PathBuf::from(POLKIT_RESOLVED_RULE_PATH);
+    let status = if unsafe { libc::geteuid() == 0 } {
+        Command::new("install")
+            .args(["-Dm644"])
+            .arg(&tmp)
+            .arg(&dst)
+            .status()?
+    } else if check_sudo_passwordless() {
+        Command::new("sudo")
+            .args(["-n", "install", "-Dm644"])
+            .arg(&tmp)
+            .arg(&dst)
+            .status()?
+    } else if crate::xray::install::which_in_path("sudo").is_some() {
+        Command::new("sudo")
+            .args(["install", "-Dm644"])
+            .arg(&tmp)
+            .arg(&dst)
+            .status()?
+    } else if check_pkexec() {
+        Command::new("pkexec")
+            .args(["install", "-Dm644"])
+            .arg(&tmp)
+            .arg(&dst)
+            .status()?
+    } else {
+        let _ = fs::remove_file(&tmp);
+        return Ok(None);
+    };
+    let _ = fs::remove_file(&tmp);
+    if !status.success() {
+        bail!("Failed to install Polkit rule to {}", dst.display());
+    }
+    Ok(Some(dst))
+}
+
 /// Sets up dedicated copies of sing-box and/or Xray binaries owned by Vortex and sets capabilities on them.
 pub fn setup_managed_caps() -> Result<Vec<PathBuf>> {
     let mut configured = Vec::new();
@@ -547,6 +648,11 @@ pub fn setup_managed_caps() -> Result<Vec<PathBuf>> {
         bail!("Could not configure capabilities: neither sing-box nor Xray binaries found. Install sing-box or run `vortex xray install`.");
     }
 
+    // 4. systemd-resolved Polkit rule (mirrors Arch's /usr/share/polkit-1/rules.d/sing-box.rules)
+    if let Ok(Some(rule_path)) = install_resolved_polkit_rule() {
+        configured.push(rule_path);
+    }
+
     Ok(configured)
 }
 
@@ -588,5 +694,14 @@ mod tests {
         let inh_only = "/usr/bin/sing-box cap_net_admin=i\n";
         let caps3 = parse_getcap_effective_caps(inh_only);
         assert!(!caps3.contains("cap_net_admin"));
+    }
+
+    #[test]
+    fn test_build_resolved_polkit_rule_validates_username() {
+        let ok = build_resolved_polkit_rule("alice_01").unwrap();
+        assert!(ok.contains("subject.user == \"alice_01\""));
+        assert!(ok.contains("org.freedesktop.resolve1.set-dns-servers"));
+        assert!(build_resolved_polkit_rule("bad\"; evil(); //").is_err());
+        assert!(build_resolved_polkit_rule("").is_err());
     }
 }
