@@ -375,9 +375,20 @@ pub(crate) fn resolve_client_import_payload(input: &str) -> Result<String> {
 }
 
 pub fn handle_add(args: &[String]) -> Result<()> {
-    let input = args[1..].join(" ");
+    let raw_arg = args[1..].join(" ");
+    let trimmed = raw_arg.trim();
+    let input = if trimmed == "-" || trimmed == "--stdin" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .take(2 * 1024 * 1024)
+            .read_to_string(&mut buf)?;
+        buf
+    } else {
+        raw_arg
+    };
     if input.trim().is_empty() {
-        bail!("usage: vortex add <link|file|url>");
+        bail!("usage: vortex add <link|file|url|->");
     }
     if let Some(client) = get_ipc() {
         let payload = resolve_client_import_payload(&input)?;
