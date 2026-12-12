@@ -17,7 +17,7 @@
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
     app.setApplicationName("vortex-gui");
-    app.setApplicationVersion("0.4.1");
+    app.setApplicationVersion("0.4.2");
 
     // Matches the window to vortex-gui.desktop, so Hyprland and the Omarchy launcher
     // pick up the installed icon and window rules.

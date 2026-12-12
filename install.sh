@@ -207,7 +207,7 @@ fi
 cat <<MSG
 
 ============================================================
-✔ Vortex 0.4.1 installation complete!
+✔ Vortex 0.4.2 installation complete!
 ============================================================
 
 Launch Vortex:
