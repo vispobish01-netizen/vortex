@@ -181,7 +181,7 @@ pub fn fetch_latest_release_info(api_url: Option<&str>) -> Result<XrayReleaseInf
     let url = api_url.unwrap_or(XRAY_RELEASES_API);
     let stdout = curl_fetch_xray_bytes(
         url,
-        15,
+        30,
         &[
             "User-Agent: vortex-proxy-manager",
             "Accept: application/vnd.github.v3+json",
