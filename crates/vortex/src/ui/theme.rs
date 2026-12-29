@@ -2,15 +2,15 @@ use ratatui::{
     prelude::*,
     symbols::Marker,
     widgets::{
-        canvas::{Canvas, Line as CanvasLine},
         Block, BorderType,
+        canvas::{Canvas, Line as CanvasLine},
     },
 };
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-use vortex_core::store::Kind;
+use vortex_core::model::Kind;
 
 // Refined modern obsidian dark fallback (used when no Omarchy theme is active)
 pub const FALLBACK_BG: Color = Color::Rgb(0x0d, 0x11, 0x17);
@@ -85,7 +85,7 @@ impl Default for ThemePalette {
 fn color_luminance(c: Color) -> f64 {
     match c {
         Color::Rgb(r, g, b) => {
-            (0.2126 * (r as f64) + 0.7152 * (g as f64) + 0.0722 * (b as f64)) / 255.0
+            (0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)) / 255.0
         }
         _ => 0.5,
     }
@@ -233,10 +233,10 @@ fn load_omarchy_palette() -> ThemePalette {
         pal.red = c;
     }
 
-    pal.light = map
-        .get("mode")
-        .map(|m| m.eq_ignore_ascii_case("light"))
-        .unwrap_or_else(|| color_luminance(pal.bg) > 0.5);
+    pal.light = map.get("mode").map_or_else(
+        || color_luminance(pal.bg) > 0.5,
+        |m| m.eq_ignore_ascii_case("light"),
+    );
     pal.accent_fg = contrast_on(
         pal.accent,
         Color::Rgb(0x0b, 0x0d, 0x10),
@@ -340,7 +340,7 @@ pub fn display_width(s: &str) -> usize {
 }
 
 /// Truncate a string to fit within `max_width` terminal display columns (Unicode-width aware).
-pub fn trunc<'a>(s: &'a str, max_width: usize) -> Cow<'a, str> {
+pub fn trunc(s: &str, max_width: usize) -> Cow<'_, str> {
     if UnicodeWidthStr::width(s) <= max_width {
         return Cow::Borrowed(s);
     }
@@ -434,10 +434,7 @@ pub fn kv_row<'a>(
 ) -> Line<'a> {
     let p = pal();
     Line::from(vec![
-        Span::styled(
-            format!(" {:<w$} ", label, w = label_w),
-            Style::new().fg(p.fg_dim),
-        ),
+        Span::styled(format!(" {label:<label_w$} "), Style::new().fg(p.fg_dim)),
         Span::styled(val.into(), Style::new().fg(col).bold()),
     ])
 }

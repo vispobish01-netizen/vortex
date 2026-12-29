@@ -1,13 +1,16 @@
-use anyhow::{bail, Context, Result};
-use sha2::{Digest, Sha256};
+use crate::core_install::{
+    self, SemVer, active_symlink_version, core_data_dir, fetch_github_releases,
+    parse_github_sha256_digest, rollback_core, verify_sha256_hex,
+};
+use crate::crypto::{atomic_write_mode, fix_file_ownership, user_data_dir};
+use crate::error::{Result, ResultExt, VortexError};
+use crate::http;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use tracing::{info, warn};
-
-use crate::crypto::{atomic_write_mode, fix_file_ownership, user_data_dir};
-use crate::xray::install::SemVer;
 
 pub const SINGBOX_RELEASES_API: &str = "https://api.github.com/repos/SagerNet/sing-box/releases";
 
@@ -27,10 +30,7 @@ pub const RULESET_FILES: &[(&str, &str)] = &[
 ];
 
 pub fn singbox_data_dir() -> PathBuf {
-    if unsafe { libc::geteuid() == 0 } {
-        return PathBuf::from("/var/lib/vortex/cores/sing-box");
-    }
-    user_data_dir().join("sing-box")
+    core_data_dir("sing-box")
 }
 
 pub fn singbox_current_symlink() -> PathBuf {
@@ -52,7 +52,7 @@ pub fn cached_ruleset_path(tag: &str) -> Option<PathBuf> {
         format!("{tag}.srs")
     };
     let p = rules_dir().join(filename);
-    if p.is_file() && fs::metadata(&p).map(|m| m.len() > 32).unwrap_or(false) {
+    if p.is_file() && fs::metadata(&p).is_ok_and(|m| m.len() > 32) {
         Some(p)
     } else {
         None
@@ -63,7 +63,9 @@ pub fn target_singbox_arch() -> Result<&'static str> {
     match std::env::consts::ARCH {
         "x86_64" => Ok("linux-amd64"),
         "aarch64" => Ok("linux-arm64"),
-        other => bail!("Unsupported CPU architecture for sing-box download: {other}"),
+        other => Err(VortexError::Backend(format!(
+            "Unsupported CPU architecture for sing-box download: {other}"
+        ))),
     }
 }
 
@@ -78,69 +80,12 @@ pub struct SingBoxReleaseInfo {
 }
 
 fn curl_fetch_bytes(url: &str, timeout_secs: u64, headers: &[&str]) -> Result<Vec<u8>> {
-    let t = timeout_secs.to_string();
-    let run = |proxy: Option<&str>| {
-        let mut cmd = Command::new("curl");
-        cmd.args([
-            "-fsSL",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--noproxy",
-            "127.0.0.1,localhost,::1",
-            "--max-time",
-            &t,
-            "-A",
-            "vortex/0.4",
-        ]);
-        for h in headers {
-            cmd.args(["-H", h]);
-        }
-        if let Some(p) = proxy {
-            cmd.args(["-x", p]);
-        }
-        cmd.arg("--").arg(url).output()
-    };
-
-    let mut out = run(None).context("Failed to execute curl")?;
-    if !out.status.success() && crate::tunnel::is_local_proxy_listening() {
-        let proxy_url = format!("socks5h://127.0.0.1:{}", crate::tunnel::PROXY_PORT);
-        if let Ok(retry) = run(Some(&proxy_url)) {
-            if retry.status.success() {
-                out = retry;
-            }
-        }
-    }
-
-    if !out.status.success() {
-        bail!(
-            "HTTP fetch failed ({}): {}",
-            url,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(out.stdout)
-}
-
-fn parse_github_sha256_digest(asset: &serde_json::Value) -> Option<String> {
-    let raw = asset.get("digest")?.as_str()?.trim();
-    let hex = raw.strip_prefix("sha256:").unwrap_or(raw).trim();
-    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(hex.to_ascii_lowercase())
-    } else {
-        None
-    }
+    http::fetch_bytes(url, Duration::from_secs(timeout_secs), headers)
 }
 
 pub fn fetch_latest_singbox_release(api_url: Option<&str>) -> Result<SingBoxReleaseInfo> {
     let url = api_url.unwrap_or(SINGBOX_RELEASES_API);
-    let raw = curl_fetch_bytes(url, 20, &["Accept: application/vnd.github.v3+json"])?;
-    let releases: serde_json::Value =
-        serde_json::from_slice(&raw).context("Invalid GitHub releases JSON")?;
-    let array = releases
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("GitHub API did not return releases array"))?;
+    let array = fetch_github_releases(url, Duration::from_secs(20))?;
 
     let arch = target_singbox_arch()?;
     let arch_suffix = format!("-{arch}.tar.gz");
@@ -206,26 +151,13 @@ pub fn fetch_latest_singbox_release(api_url: Option<&str>) -> Result<SingBoxRele
     }
 
     if parsed.is_empty() {
-        bail!("No stable sing-box release found for {arch}");
+        return Err(VortexError::Backend(format!(
+            "No stable sing-box release found for {arch}"
+        )));
     }
 
     parsed.sort_by(|a, b| b.semver.cmp(&a.semver));
     Ok(parsed.remove(0))
-}
-
-fn verify_sha256_hex(tar_bytes: &[u8], expected_hex: &str) -> Result<()> {
-    let exp = expected_hex.trim().to_ascii_lowercase();
-    if exp.len() != 64 || !exp.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("Invalid expected SHA256 digest format");
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(tar_bytes);
-    let actual = format!("{:x}", hasher.finalize());
-    if actual != exp {
-        bail!("sing-box SHA256 mismatch: expected {exp}, got {actual}");
-    }
-    info!("sing-box SHA256 checksum verified: {actual}");
-    Ok(())
 }
 
 fn verify_singbox_tar_sha256(tar_bytes: &[u8], tar_name: &str, checksum_txt: &str) -> Result<()> {
@@ -243,27 +175,15 @@ fn verify_singbox_tar_sha256(tar_bytes: &[u8], tar_name: &str, checksum_txt: &st
     });
 
     let Some(exp) = expected else {
-        bail!("Checksum manifest did not contain an entry for '{tar_name}'");
+        return Err(VortexError::Backend(format!(
+            "Checksum manifest did not contain an entry for '{tar_name}'"
+        )));
     };
     verify_sha256_hex(tar_bytes, &exp)
 }
 
 pub fn switch_singbox_symlink(version_tag: &str) -> Result<()> {
-    if SemVer::parse(version_tag).is_none() {
-        bail!("Invalid sing-box version tag '{version_tag}'");
-    }
-    let base = singbox_data_dir();
-    let target = base.join(version_tag);
-    if !target.exists() {
-        bail!("sing-box version directory {:?} does not exist", target);
-    }
-    let current = singbox_current_symlink();
-    let tmp = base.join(format!(".current_tmp_{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(&target, &tmp)?;
-    fs::rename(&tmp, &current)?;
-    fix_file_ownership(&current);
-    Ok(())
+    core_install::switch_current_symlink(&singbox_data_dir(), version_tag, "sing-box")
 }
 
 pub fn install_singbox(target: Option<SingBoxReleaseInfo>) -> Result<String> {
@@ -273,7 +193,10 @@ pub fn install_singbox(target: Option<SingBoxReleaseInfo>) -> Result<String> {
     };
 
     if SemVer::parse(&rel.tag).is_none() {
-        bail!("Invalid sing-box release tag '{}'", rel.tag);
+        return Err(VortexError::Backend(format!(
+            "Invalid sing-box release tag '{}'",
+            rel.tag
+        )));
     }
 
     let base_dir = singbox_data_dir();
@@ -294,8 +217,10 @@ pub fn install_singbox(target: Option<SingBoxReleaseInfo>) -> Result<String> {
     if let Some(ref digest_hex) = rel.expected_sha256 {
         verify_sha256_hex(&tar_bytes, digest_hex)?;
     } else if let Some(ref sha_url) = rel.sha256_url {
-        let chk_bytes = curl_fetch_bytes(sha_url, 20, &[])
-            .context("Failed to download sing-box SHA256 checksum file")?;
+        let chk_bytes = curl_fetch_bytes(sha_url, 20, &[]).err_ctx(
+            VortexError::Backend,
+            "Failed to download sing-box SHA256 checksum file",
+        )?;
         let chk_str = String::from_utf8_lossy(&chk_bytes);
         verify_singbox_tar_sha256(&tar_bytes, &rel.tarball_name, &chk_str)?;
     } else if std::env::var("VORTEX_ALLOW_UNVERIFIED_SINGBOX").as_deref() == Ok("1") {
@@ -304,12 +229,12 @@ pub fn install_singbox(target: Option<SingBoxReleaseInfo>) -> Result<String> {
             rel.tag
         );
     } else {
-        bail!(
+        return Err(VortexError::Backend(format!(
             "Upstream sing-box release {} provides no SHA256 digest or checksum asset. \
              Install sing-box via your OS package manager (e.g. `sudo pacman -S sing-box`), \
              or set VORTEX_ALLOW_UNVERIFIED_SINGBOX=1 to override.",
             rel.tag
-        );
+        )));
     }
 
     let tmp_dir = base_dir.join(format!(".tmp_sb_{}_{}", rel.tag, std::process::id()));
@@ -327,17 +252,19 @@ pub fn install_singbox(target: Option<SingBoxReleaseInfo>) -> Result<String> {
         .arg("-C")
         .arg(&tmp_dir)
         .status()
-        .context("Failed to execute `tar`")?;
+        .err_ctx(VortexError::Backend, "Failed to execute `tar`")?;
     let _ = fs::remove_file(&tmp_tar);
 
     if !status.success() {
         let _ = fs::remove_dir_all(&tmp_dir);
-        bail!("Failed to extract sing-box tarball (status: {status})");
+        return Err(VortexError::Backend(format!(
+            "Failed to extract sing-box tarball (status: {status})"
+        )));
     }
 
     let extracted_bin = find_extracted_singbox(&tmp_dir).ok_or_else(|| {
         let _ = fs::remove_dir_all(&tmp_dir);
-        anyhow::anyhow!("Extracted archive did not contain 'sing-box' binary")
+        VortexError::Backend("Extracted archive did not contain 'sing-box' binary".to_string())
     })?;
 
     let final_bin = tmp_dir.join("sing-box");
@@ -378,12 +305,14 @@ fn find_extracted_singbox(root: &Path) -> Option<PathBuf> {
 /// Atomically installs the managed sing-box copy using write-temp + rename
 /// so replacing a currently running binary never fails with `ETXTBSY`.
 fn sync_managed_bin_copy(src: &Path) -> Result<()> {
-    if unsafe { libc::geteuid() == 0 } {
+    if crate::net::is_root() {
         return Ok(());
     }
     let dst = crate::privilege::managed_singbox_path();
     let Some(parent) = dst.parent() else {
-        bail!("Invalid managed sing-box destination path");
+        return Err(VortexError::Backend(
+            "Invalid managed sing-box destination path".to_string(),
+        ));
     };
     fs::create_dir_all(parent)?;
     fix_file_ownership(parent);
@@ -398,49 +327,14 @@ fn sync_managed_bin_copy(src: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Rolls back to the highest installed sing-box version strictly older than the active version.
 pub fn rollback_singbox() -> Result<String> {
-    let base = singbox_data_dir();
-    if !base.exists() {
-        bail!("No managed sing-box installations found in {:?}", base);
-    }
-    let mut versions = Vec::new();
-    for entry in fs::read_dir(&base)?.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name == "current" || name.starts_with('.') {
-            continue;
-        }
-        if entry.path().is_dir() && entry.path().join("sing-box").is_file() {
-            if let Some(v) = SemVer::parse(&name) {
-                versions.push(v);
-            }
-        }
-    }
-    if versions.len() < 2 {
-        bail!("Cannot rollback: fewer than two managed sing-box versions installed");
-    }
-    versions.sort_by(|a, b| b.cmp(a));
-    let current_raw = resolve_installed_singbox_version().unwrap_or_default();
-    let current_ver = SemVer::parse(&current_raw);
-    let prev = if let Some(ref cur) = current_ver {
-        versions.iter().find(|v| v < &cur)
-    } else {
-        versions.iter().find(|v| v.raw != current_raw)
-    }
-    .ok_or_else(|| anyhow::anyhow!("No older sing-box version found"))?;
-    switch_singbox_symlink(&prev.raw)?;
+    let prev = rollback_core(&singbox_data_dir(), "sing-box")?;
     sync_managed_bin_copy(&managed_singbox_release_binary())?;
-    Ok(prev.raw.clone())
+    Ok(prev)
 }
 
 pub fn resolve_installed_singbox_version() -> Option<String> {
-    let link = singbox_current_symlink();
-    if let Ok(target) = fs::read_link(&link) {
-        if let Some(name) = target.file_name() {
-            return Some(name.to_string_lossy().to_string());
-        }
-    }
-    None
+    active_symlink_version(&singbox_data_dir())
 }
 
 /// Downloads and caches `.srs` binary rule-sets locally under `~/.local/share/vortex/rules/`.
@@ -463,7 +357,9 @@ pub fn refresh_rulesets() -> Result<Vec<String>> {
         }
     }
     if updated.is_empty() {
-        bail!("Failed to update any .srs rule-sets (check internet/proxy connectivity)");
+        return Err(VortexError::Backend(
+            "Failed to update any .srs rule-sets (check internet/proxy connectivity)".to_string(),
+        ));
     }
     Ok(updated)
 }
@@ -471,6 +367,7 @@ pub fn refresh_rulesets() -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn test_verify_singbox_tar_sha256_fail_closed() {

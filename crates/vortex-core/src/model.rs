@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::net::IpAddr;
 use zeroize::Zeroize;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
@@ -209,50 +208,7 @@ impl Subscription {
     }
 }
 
-/// Parses `"host:port"`, `"[ipv6]:port"`, bare IPv6 `"2001:db8::1"`, or `"host"` safely.
-pub fn parse_host_port(server: &str) -> (String, Option<u16>) {
-    let s = server.trim();
-    if s.is_empty() {
-        return (String::new(), None);
-    }
-    if let Some(rest) = s.strip_prefix('[') {
-        if let Some((host, after)) = rest.split_once(']') {
-            let port = after
-                .strip_prefix(':')
-                .and_then(|p| p.split('/').next())
-                .and_then(|p| p.split('-').next())
-                .and_then(|p| p.parse::<u16>().ok());
-            return (host.to_string(), port);
-        }
-    }
-    // Bare IPv6 address with no brackets (multiple colons) -> no port
-    if s.parse::<IpAddr>().is_ok() {
-        return (s.to_string(), None);
-    }
-    if s.matches(':').count() > 1 {
-        return (s.to_string(), None);
-    }
-    if let Some((h, p)) = s.rsplit_once(':') {
-        let port = p
-            .split('/')
-            .next()
-            .and_then(|x| x.split('-').next())
-            .and_then(|x| x.parse::<u16>().ok());
-        (h.to_string(), port)
-    } else {
-        (s.to_string(), None)
-    }
-}
-
-/// Formats `host` and `port`, wrapping IPv6 literals in `[...]`.
-pub fn format_host_port(host: &str, port: u16) -> String {
-    let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
-    if clean.contains(':') {
-        format!("[{clean}]:{port}")
-    } else {
-        format!("{clean}:{port}")
-    }
-}
+pub use crate::net::{format_host_port, parse_host_port};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Profile {
@@ -328,6 +284,13 @@ impl fmt::Debug for Profile {
 impl Drop for Profile {
     fn drop(&mut self) {
         self.data.zeroize();
+        self.reality_public_key.zeroize();
+        self.reality_short_id.zeroize();
+        self.ech.zeroize();
+        self.post_quantum.zeroize();
+        self.pinned_peer_cert.zeroize();
+        self.obfs.zeroize();
+        self.fragment.zeroize();
     }
 }
 
@@ -380,6 +343,10 @@ impl Profile {
         copy.data = redact_link(&self.data);
         copy.reality_public_key = copy.reality_public_key.as_deref().map(redact_secret);
         copy.reality_short_id = copy.reality_short_id.as_deref().map(redact_secret);
+        copy.obfs = copy.obfs.as_deref().map(redact_secret);
+        copy.ech = copy.ech.as_deref().map(redact_secret);
+        copy.post_quantum = copy.post_quantum.as_deref().map(redact_secret);
+        copy.fragment = copy.fragment.as_deref().map(|_| "***".to_string());
         copy
     }
 
@@ -401,36 +368,32 @@ impl Profile {
             return true;
         }
         let d = self.data.trim();
-        if d.starts_with('{') {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(d) {
-                let looks_xray = v.get("protocol").is_some()
-                    || v.get("streamSettings").is_some()
-                    || v.get("routing").is_some()
-                    || v["outbounds"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter().any(|o| {
-                                o.get("protocol").is_some() || o.get("streamSettings").is_some()
-                            })
-                        })
-                        .unwrap_or(false);
-                if looks_xray {
-                    return true;
-                }
+        if d.starts_with('{')
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(d)
+        {
+            let looks_xray = v.get("protocol").is_some()
+                || v.get("streamSettings").is_some()
+                || v.get("routing").is_some()
+                || v["outbounds"].as_array().is_some_and(|a| {
+                    a.iter()
+                        .any(|o| o.get("protocol").is_some() || o.get("streamSettings").is_some())
+                });
+            if looks_xray {
+                return true;
             }
         }
-        if d.starts_with("vless://") || d.starts_with("trojan://") || d.starts_with("vmess://") {
-            if let Ok(u) = url::Url::parse(d) {
-                for (k, v) in u.query_pairs() {
-                    if k == "encryption" && !v.is_empty() && !v.eq_ignore_ascii_case("none") {
-                        return true;
-                    }
-                    if k == "extra" && !v.is_empty() {
-                        return true;
-                    }
-                    if (k == "fragment" || k == "frag") && !v.is_empty() {
-                        return true;
-                    }
+        if (d.starts_with("vless://") || d.starts_with("trojan://") || d.starts_with("vmess://"))
+            && let Ok(u) = url::Url::parse(d)
+        {
+            for (k, v) in u.query_pairs() {
+                if k == "encryption" && !v.is_empty() && !v.eq_ignore_ascii_case("none") {
+                    return true;
+                }
+                if k == "extra" && !v.is_empty() {
+                    return true;
+                }
+                if (k == "fragment" || k == "frag") && !v.is_empty() {
+                    return true;
                 }
             }
         }

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::error::{Result, ResultExt, VortexError};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -54,10 +54,18 @@ impl TrafficHistory {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let data = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read history from {path:?}"))?;
-        let history: Self = serde_json::from_str(&data)
-            .with_context(|| format!("Failed to deserialize traffic history from {path:?}"))?;
+        let data = fs::read_to_string(path).map_err(|e| {
+            VortexError::Config(format!(
+                "{}: {e}",
+                format!("Failed to read history from {path:?}")
+            ))
+        })?;
+        let history: Self = serde_json::from_str(&data).map_err(|e| {
+            VortexError::Config(format!(
+                "{}: {e}",
+                format!("Failed to deserialize traffic history from {path:?}")
+            ))
+        })?;
         Ok(history)
     }
 
@@ -69,8 +77,7 @@ impl TrafficHistory {
                 if p.is_file() {
                     let ts = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
+                        .map_or(0, |d| d.as_secs());
                     let backup = p.with_extension(format!("json.corrupt.{ts}"));
                     warn!("Corrupt traffic history at {p:?} ({e}); backing up to {backup:?}");
                     let _ = fs::rename(&p, &backup);
@@ -81,8 +88,8 @@ impl TrafficHistory {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        let json =
-            serde_json::to_string_pretty(self).context("Failed to serialize traffic history")?;
+        let json = serde_json::to_string_pretty(self)
+            .err_ctx(VortexError::Config, "Failed to serialize traffic history")?;
         crate::crypto::atomic_write_mode(path, json.as_bytes(), 0o600)?;
         crate::crypto::fix_file_ownership(path);
         Ok(())
@@ -157,7 +164,7 @@ impl TrafficHistory {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let cutoff = since_secs.map(|s| now.saturating_sub(s)).unwrap_or(0);
+        let cutoff = since_secs.map_or(0, |s| now.saturating_sub(s));
 
         let filtered_hourly: Vec<&TrafficRecord> = self
             .hourly
@@ -184,7 +191,7 @@ impl TrafficHistory {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let cutoff = since_secs.map(|s| now.saturating_sub(s)).unwrap_or(0);
+        let cutoff = since_secs.map_or(0, |s| now.saturating_sub(s));
 
         let mut out = String::from("type,timestamp,rx_bytes,tx_bytes,node_id,node_name,protocol\n");
         for r in self.daily.iter().filter(|r| r.timestamp >= cutoff) {

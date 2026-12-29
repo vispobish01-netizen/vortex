@@ -3,7 +3,7 @@ use std::{
     fs,
     io::Read,
     net::{IpAddr, SocketAddr, UdpSocket},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::time::timeout;
 
@@ -41,28 +41,19 @@ pub async fn fetch_public_ip_via(proxy: Option<String>, timeout_dur: Duration) -
         "https://ifconfig.me/ip",
         "https://checkip.amazonaws.com",
     ];
-    let secs = timeout_dur.as_secs().max(2).to_string();
-
     for url in urls {
-        let mut cmd = std::process::Command::new("curl");
-        cmd.args([
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-time",
-            &secs,
-        ]);
-        if let Some(ref p) = proxy {
-            cmd.args(["-x", p]);
-        }
-        cmd.arg("--").arg(url);
-
-        let out = tokio::task::spawn_blocking(move || cmd.output())
-            .await
-            .ok()?
-            .ok()?;
+        let proxy_clone = proxy.clone();
+        let max_t = timeout_dur.max(Duration::from_secs(2));
+        let out = tokio::task::spawn_blocking(move || {
+            let mut req = crate::http::HttpRequest::get(url);
+            req.timeout = max_t;
+            req.proxy = proxy_clone.as_deref();
+            req.https_only = true;
+            req.send()
+        })
+        .await
+        .ok()?
+        .ok()?;
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !s.is_empty() && s.parse::<IpAddr>().is_ok() {
@@ -99,10 +90,10 @@ pub fn get_system_dns_resolvers() -> Vec<String> {
     if let Ok(content) = fs::read_to_string("/etc/resolv.conf") {
         for line in content.lines() {
             let line = line.trim();
-            if line.starts_with("nameserver") {
-                if let Some(ns) = line.split_whitespace().nth(1) {
-                    push_unique_ip(&mut resolvers, ns);
-                }
+            if line.starts_with("nameserver")
+                && let Some(ns) = line.split_whitespace().nth(1)
+            {
+                push_unique_ip(&mut resolvers, ns);
             }
         }
     }
@@ -110,17 +101,16 @@ pub fn get_system_dns_resolvers() -> Vec<String> {
     // If `/etc/resolv.conf` only lists the systemd-resolved stub (`127.0.0.53`), query
     // actual upstream DNS servers via `resolvectl dns` so real ISP/LAN DNS leaks are caught.
     let only_stub = !resolvers.is_empty() && resolvers.iter().all(|r| r == "127.0.0.53");
-    if only_stub || resolvers.is_empty() {
-        if let Ok(out) = std::process::Command::new("resolvectl").arg("dns").output() {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines() {
-                    // Format: `Link 2 (wlan0): 192.168.1.1 1.1.1.1`
-                    if let Some((_, rhs)) = line.split_once(':') {
-                        for tok in rhs.split_whitespace() {
-                            push_unique_ip(&mut resolvers, tok);
-                        }
-                    }
+    if (only_stub || resolvers.is_empty())
+        && let Ok(out) = std::process::Command::new("resolvectl").arg("dns").output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            // Format: `Link 2 (wlan0): 192.168.1.1 1.1.1.1`
+            if let Some((_, rhs)) = line.split_once(':') {
+                for tok in rhs.split_whitespace() {
+                    push_unique_ip(&mut resolvers, tok);
                 }
             }
         }
@@ -144,8 +134,12 @@ pub(crate) fn is_private_lan_resolver(ip_str: &str) -> bool {
                 return false;
             }
             let [a, b, c, d] = v4.octets();
-            // Exclude Vortex TUN addresses (sing-box 172.19.0.1/30, Xray 172.28.0.1/30)
-            if (a == 172 && (b == 19 || b == 28) && c == 0 && d <= 3) || v4.is_link_local() {
+            let sb = crate::net::SINGBOX_TUN_V4_OCTETS;
+            let xr = crate::net::XRAY_TUN_V4_OCTETS;
+            // Exclude Vortex TUN /30 subnets (sing-box 172.27.0.0/30, Xray 172.28.0.0/30)
+            let is_vortex_tun = (a == sb[0] && b == sb[1] && c == sb[2] && d <= 3)
+                || (a == xr[0] && b == xr[1] && c == xr[2] && d <= 3);
+            if is_vortex_tun || v4.is_link_local() {
                 return false;
             }
             v4.is_private()
@@ -154,9 +148,11 @@ pub(crate) fn is_private_lan_resolver(ip_str: &str) -> bool {
             if v6.is_loopback() {
                 return false;
             }
-            let seg0 = v6.segments()[0];
-            // ULA fc00::/7 (excluding Vortex's fdfe:dcba:9876::/126)
-            (seg0 & 0xfe00) == 0xfc00 && v6.segments()[0..3] != [0xfdfe, 0xdcba, 0x9876]
+            let segs = v6.segments();
+            // ULA fc00::/7 (excluding Vortex's sing-box and Xray TUN prefixes)
+            let is_vortex_v6 = segs[0..3] == crate::net::SINGBOX_TUN_V6_PREFIX
+                || segs[0..3] == crate::net::XRAY_TUN_V6_PREFIX;
+            (segs[0] & 0xfe00) == 0xfc00 && !is_vortex_v6
         }
     }
 }
@@ -172,21 +168,11 @@ pub async fn test_ipv6_reachability(timeout_dur: Duration) -> bool {
     matches!(connect_res, Ok(Ok(_)))
 }
 
-fn generate_stun_txid() -> [u8; 12] {
+fn generate_stun_txid() -> Option<[u8; 12]> {
     let mut txid = [0u8; 12];
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        if f.read_exact(&mut txid).is_ok() {
-            return txid;
-        }
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id() as u128;
-    let mixed = nanos ^ (pid << 64);
-    txid.copy_from_slice(&mixed.to_be_bytes()[4..16]);
-    txid
+    let mut f = fs::File::open("/dev/urandom").ok()?;
+    f.read_exact(&mut txid).ok()?;
+    Some(txid)
 }
 
 /// Parses a STUN Binding Success Response packet and extracts the mapped IPv4/IPv6 address,
@@ -252,7 +238,7 @@ pub fn test_stun_public_ip(stun_server: &str, timeout_dur: Duration) -> Option<S
     socket.set_read_timeout(Some(timeout_dur)).ok()?;
     socket.connect(stun_server).ok()?;
 
-    let txid = generate_stun_txid();
+    let txid = generate_stun_txid()?;
     let mut req = [0u8; 20];
     req[0] = 0x00;
     req[1] = 0x01; // Binding Request
@@ -319,8 +305,7 @@ pub async fn run_leak_suite(
                     .any(|ip| ip.to_string() == exit_ip));
         let ip_differs = baseline_opt
             .as_deref()
-            .map(|b| b != exit_ip && exit_ip != "127.0.0.1")
-            .unwrap_or(false);
+            .is_some_and(|b| b != exit_ip && exit_ip != "127.0.0.1");
 
         if ip_differs || server_matches {
             checks.push(LeakCheckItem {
@@ -491,8 +476,12 @@ mod tests {
 
         // Loopback & Vortex TUN addresses must NOT be flagged
         assert!(!is_private_lan_resolver("127.0.0.53"));
-        assert!(!is_private_lan_resolver("172.19.0.1"));
+        assert!(is_private_lan_resolver("172.19.0.1"));
+        assert!(!is_private_lan_resolver("172.27.0.1"));
+        assert!(!is_private_lan_resolver("172.27.0.2"));
         assert!(!is_private_lan_resolver("172.28.0.1"));
+        assert!(!is_private_lan_resolver("fdfe:dcba:9877::1"));
+        assert!(is_private_lan_resolver("192.168.1.1"));
     }
 
     #[test]
@@ -514,10 +503,10 @@ mod tests {
             0x01, // IPv4
             0x11,
             0x22, // XOR port
-            203 ^ 0x21,
+            0xcb ^ 0x21,
             0x12,
-            113 ^ 0xa4,
-            42 ^ 0x42,
+            0x71 ^ 0xa4,
+            0x2a ^ 0x42,
         ]);
 
         assert_eq!(

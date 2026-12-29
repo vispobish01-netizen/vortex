@@ -33,8 +33,7 @@ fn invalidate_profile_cache(path: &Path) {
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 pub fn config_dir() -> PathBuf {
@@ -183,14 +182,14 @@ pub fn save_profile(p: &Profile) -> Result<(), VortexError> {
 pub fn load_profile_from_path(path: &Path) -> Result<Profile, VortexError> {
     let meta = fs::metadata(path).ok();
     let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let size = meta.as_ref().map_or(0, std::fs::Metadata::len);
 
-    if let Ok(guard) = profile_cache().lock() {
-        if let Some((c_mtime, c_size, c_prof)) = guard.get(path) {
-            if *c_mtime == mtime && *c_size == size {
-                return Ok(c_prof.clone());
-            }
-        }
+    if let Ok(guard) = profile_cache().lock()
+        && let Some((c_mtime, c_size, c_prof)) = guard.get(path)
+        && *c_mtime == mtime
+        && *c_size == size
+    {
+        return Ok(c_prof.clone());
     }
 
     let content = fs::read_to_string(path)?;
@@ -322,14 +321,12 @@ pub fn load_subs() -> Vec<Subscription> {
     let Ok(raw) = fs::read_to_string(subs_file()) else {
         return Vec::new();
     };
-    if let Ok(env) = serde_json::from_str::<EncryptedSubsEnvelope>(&raw) {
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&env.encrypted_subs) {
-            if let Ok(plain) = decrypt_auto(&bytes) {
-                if let Ok(subs) = serde_json::from_str::<Vec<Subscription>>(&plain) {
-                    return subs;
-                }
-            }
-        }
+    if let Ok(env) = serde_json::from_str::<EncryptedSubsEnvelope>(&raw)
+        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&env.encrypted_subs)
+        && let Ok(plain) = decrypt_auto(&bytes)
+        && let Ok(subs) = serde_json::from_str::<Vec<Subscription>>(&plain)
+    {
+        return subs;
     }
     serde_json::from_str::<Vec<Subscription>>(&raw).unwrap_or_default()
 }
@@ -368,11 +365,7 @@ pub fn slug(name: &str) -> String {
     }
     out.truncate(32);
     out = out.trim_matches('-').to_string();
-    if out.is_empty() {
-        "node".into()
-    } else {
-        out
-    }
+    if out.is_empty() { "node".into() } else { out }
 }
 
 pub fn sub_name_from_url(url_str: &str) -> (String, String) {
@@ -389,8 +382,7 @@ pub fn sub_name_from_url(url_str: &str) -> (String, String) {
     let host = parsed
         .as_ref()
         .and_then(|u| u.host_str())
-        .map(String::from)
-        .unwrap_or_else(|| "subscription".into());
+        .map_or_else(|| "subscription".into(), String::from);
     let name = fragment.unwrap_or_else(|| host.clone());
     let mut base_id = slug(&name);
     if base_id.is_empty() {
@@ -417,8 +409,7 @@ pub fn validate_subscription_url(raw_url: &str) -> Result<url::Url, VortexError>
         )));
     }
     let allow_local = std::env::var("VORTEX_ALLOW_LOCAL_SUB")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if !allow_local {
         if let Some(host) = parsed.host_str() {
             let hl = host
@@ -432,14 +423,31 @@ pub fn validate_subscription_url(raw_url: &str) -> Result<url::Url, VortexError>
             }
             if let Ok(ip) = hl.parse::<IpAddr>() {
                 let is_blocked = match ip {
-                    IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+                    IpAddr::V4(v4) => {
+                        v4.is_loopback()
+                            || v4.is_private()
+                            || v4.is_link_local()
+                            || v4.is_unspecified()
+                            || matches!(v4.octets(), [100, 64..=127, _, _])
+                    }
                     IpAddr::V6(v6) => {
-                        v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unspecified()
+                        if let Some(mapped) = v6.to_ipv4_mapped() {
+                            mapped.is_loopback()
+                                || mapped.is_private()
+                                || mapped.is_link_local()
+                                || mapped.is_unspecified()
+                                || matches!(mapped.octets(), [100, 64..=127, _, _])
+                        } else {
+                            v6.is_loopback()
+                                || v6.is_unicast_link_local()
+                                || v6.is_unspecified()
+                                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                        }
                     }
                 };
                 if is_blocked {
                     return Err(VortexError::Config(format!(
-                        "Refusing local/link-local subscription host '{host}'"
+                        "Refusing private/local subscription host '{host}'"
                     )));
                 }
             }
@@ -541,12 +549,12 @@ fn parse_subscription_headers(raw_headers: &str) -> SubFetchMeta {
             }
         } else if key == "profile-title" && meta.title.is_none() {
             if let Some(b64) = val.strip_prefix("base64:") {
-                if let Ok(decoded) = crate::parser::decode_base64_flexible(b64.trim()) {
-                    if let Ok(s) = String::from_utf8(decoded) {
-                        let t = s.trim().to_string();
-                        if !t.is_empty() {
-                            meta.title = Some(t);
-                        }
+                if let Ok(decoded) = crate::parser::decode_base64_flexible(b64.trim())
+                    && let Ok(s) = String::from_utf8(decoded)
+                {
+                    let t = s.trim().to_string();
+                    if !t.is_empty() {
+                        meta.title = Some(t);
                     }
                 }
             } else if !val.is_empty() {
@@ -561,9 +569,17 @@ fn fetch_subscription_nodes(url: &str) -> Result<(Vec<Profile>, SubFetchMeta), V
     let validated = validate_subscription_url(url)?;
     let url_str = validated.as_str();
 
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
     let seq = SUB_HDR_COUNTER.fetch_add(1, Ordering::Relaxed);
     let hdr_path =
         std::env::temp_dir().join(format!("vortex_sub_hdr_{}_{seq}.txt", std::process::id()));
+    let _hdr_guard = TempFileGuard(hdr_path.clone());
     let _ = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -584,7 +600,7 @@ fn fetch_subscription_nodes(url: &str) -> Result<(Vec<Profile>, SubFetchMeta), V
             "--max-time",
             "20",
             "-A",
-            "vortex/0.4",
+            concat!("vortex/", env!("CARGO_PKG_VERSION")),
             "--dump-header",
             &hdr_str,
         ]);
@@ -599,15 +615,14 @@ fn fetch_subscription_nodes(url: &str) -> Result<(Vec<Profile>, SubFetchMeta), V
 
     if !output.status.success() && crate::tunnel::is_local_proxy_listening() {
         let proxy_url = format!("socks5h://127.0.0.1:{}", crate::tunnel::PROXY_PORT);
-        if let Ok(retry_out) = run_curl(Some(&proxy_url)) {
-            if retry_out.status.success() {
-                output = retry_out;
-            }
+        if let Ok(retry_out) = run_curl(Some(&proxy_url))
+            && retry_out.status.success()
+        {
+            output = retry_out;
         }
     }
 
     let raw_hdr = fs::read_to_string(&hdr_path).unwrap_or_default();
-    let _ = fs::remove_file(&hdr_path);
 
     if !output.status.success() {
         let err_msg = format!(

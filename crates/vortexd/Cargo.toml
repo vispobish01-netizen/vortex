@@ -2,18 +2,22 @@
 name = "vortexd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Lightweight background daemon service for Vortex (Xray-core & sing-box)"
+description = "Background daemon service for Vortex (Xray-core & sing-box)"
 
 [[bin]]
 name = "vortexd"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
-vortex-core = { path = "../vortex-core" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-anyhow = "1"
-libc = "0.2"
+vortex-core.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+libc.workspace = true

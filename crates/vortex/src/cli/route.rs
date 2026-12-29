@@ -1,15 +1,14 @@
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use vortex_core::ipc::{IpcRequest, IpcResponse};
 use vortex_core::routing::{DomainMatcher, ExplainResult, RuleAction, RuleItem, RulesConfig};
 
 use super::get_ipc;
 
 fn load_rules() -> RulesConfig {
-    if let Some(client) = get_ipc() {
-        if let Ok(IpcResponse::RulesConfig(cfg)) = client.request_sync(&IpcRequest::GetRulesConfig)
-        {
-            return cfg;
-        }
+    if let Some(client) = get_ipc()
+        && let Ok(IpcResponse::RulesConfig(cfg)) = client.request_sync(&IpcRequest::GetRulesConfig)
+    {
+        return *cfg;
     }
     RulesConfig::load()
 }
@@ -22,7 +21,7 @@ fn save_rules(cfg: &RulesConfig) -> Result<()> {
             _ => {}
         }
     }
-    cfg.save()
+    Ok(cfg.save()?)
 }
 
 fn explain_target(
@@ -31,15 +30,15 @@ fn explain_target(
     port: Option<u16>,
     process: Option<&str>,
 ) -> Result<ExplainResult> {
-    if let Some(client) = get_ipc() {
-        if let Ok(IpcResponse::ExplainRoute(res)) = client.request_sync(&IpcRequest::ExplainRoute {
+    if let Some(client) = get_ipc()
+        && let Ok(IpcResponse::ExplainRoute(res)) = client.request_sync(&IpcRequest::ExplainRoute {
             target: target.to_string(),
             protocol: protocol.map(str::to_string),
             port,
             process: process.map(str::to_string),
-        }) {
-            return Ok(res);
-        }
+        })
+    {
+        return Ok(res);
     }
     Ok(RulesConfig::load().explain(target, protocol, port, process))
 }
@@ -91,7 +90,7 @@ fn parse_bool_toggle(s: &str) -> Result<bool> {
 }
 
 pub fn handle_route(args: &[String]) -> Result<()> {
-    let sub = args.get(1).map(String::as_str).unwrap_or("list");
+    let sub = args.get(1).map_or("list", String::as_str);
     match sub {
         "list" => {
             let json_mode = args.iter().any(|a| a == "--json" || a == "-j");
@@ -167,7 +166,9 @@ pub fn handle_route(args: &[String]) -> Result<()> {
                     format_rule_matchers(r)
                 );
             }
-            println!("\n\x1b[2mExplain resolution with `vortex route explain <target> [--protocol tcp|udp] [--port N] [--process name]`\x1b[0m");
+            println!(
+                "\n\x1b[2mExplain resolution with `vortex route explain <target> [--protocol tcp|udp] [--port N] [--process name]`\x1b[0m"
+            );
         }
         "explain" => {
             let mut json_mode = false;
@@ -201,7 +202,9 @@ pub fn handle_route(args: &[String]) -> Result<()> {
                     "--process" | "--proc" => {
                         process = Some(
                             args.get(i + 1)
-                                .ok_or_else(|| anyhow::anyhow!("--process requires a process name"))?
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("--process requires a process name")
+                                })?
                                 .clone(),
                         );
                         i += 2;
@@ -219,12 +222,7 @@ pub fn handle_route(args: &[String]) -> Result<()> {
                     "usage: vortex route explain <target> [--protocol tcp|udp] [--port N] [--process name] [--json]"
                 )
             })?;
-            let res = explain_target(
-                &target,
-                protocol.as_deref(),
-                port,
-                process.as_deref(),
-            )?;
+            let res = explain_target(&target, protocol.as_deref(), port, process.as_deref())?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&res)?);
                 return Ok(());
@@ -281,7 +279,7 @@ pub fn handle_route(args: &[String]) -> Result<()> {
             let mut rcfg = load_rules();
             if rcfg.add_process_rule(proc_name, action) {
                 save_rules(&rcfg)?;
-                println!("added per-app {:?} rule for '{proc_name}'", action);
+                println!("added per-app {action:?} rule for '{proc_name}'");
             } else {
                 println!("rule for process '{proc_name}' already exists");
             }
@@ -324,7 +322,9 @@ pub fn handle_route(args: &[String]) -> Result<()> {
                 "proxy_all" | "fallback" => rcfg.presets.proxy_all = val,
                 "ipv6" | "v6" => rcfg.presets.ipv6 = val,
                 "fake_dns" | "fakedns" => rcfg.presets.fake_dns = val,
-                other => bail!("unknown preset '{other}' — choices: lan, ads, domestic, fragment, proxy_all, ipv6, fake_dns"),
+                other => bail!(
+                    "unknown preset '{other}' — choices: lan, ads, domestic, fragment, proxy_all, ipv6, fake_dns"
+                ),
             }
             save_rules(&rcfg)?;
             println!(
@@ -333,7 +333,9 @@ pub fn handle_route(args: &[String]) -> Result<()> {
                 if val { "ENABLED" } else { "DISABLED" }
             );
         }
-        other => bail!("unknown route command '{other}' — try list, explain, bypass, block, app, rm, clear, preset"),
+        other => bail!(
+            "unknown route command '{other}' — try list, explain, bypass, block, app, rm, clear, preset"
+        ),
     }
     Ok(())
 }

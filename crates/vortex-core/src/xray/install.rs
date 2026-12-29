@@ -1,86 +1,22 @@
-use anyhow::{bail, Context, Result};
-use sha2::{Digest, Sha256, Sha512};
-use std::cmp::Ordering;
+use crate::core_install::{
+    self, active_symlink_version, core_data_dir, rollback_core, verify_sha256_hex,
+    verify_sha512_hex,
+};
+pub use crate::core_install::{SemVer, is_executable_file, which_in_path};
+use crate::error::{Result, ResultExt, VortexError};
+use crate::http;
+use crate::privilege::is_root_owned_safe_binary;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use tracing::{info, warn};
 
 pub const XRAY_RELEASES_API: &str = "https://api.github.com/repos/XTLS/Xray-core/releases";
 pub const GEOIP_URL: &str = "https://github.com/v2fly/geoip/releases/latest/download/geoip.dat";
 pub const GEOSITE_URL: &str =
     "https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat";
-
-/// Parsed semantic version representation for comparison and safe directory naming.
-#[derive(Debug, Clone)]
-pub struct SemVer {
-    pub raw: String,
-    pub numbers: Vec<u64>,
-    pub is_pre: bool,
-}
-
-impl PartialEq for SemVer {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for SemVer {}
-
-impl SemVer {
-    pub fn parse(tag: &str) -> Option<Self> {
-        let trimmed = tag.trim();
-        if trimmed.is_empty() || trimmed.len() > 64 || trimmed.contains("..") {
-            return None;
-        }
-        let clean = trimmed.strip_prefix('v').unwrap_or(trimmed);
-        let (num_part, pre_part) = clean.split_once('-').unwrap_or((clean, ""));
-        if !pre_part.is_empty()
-            && !pre_part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-        {
-            return None;
-        }
-        let numbers: Result<Vec<u64>, _> = num_part.split('.').map(|s| s.parse::<u64>()).collect();
-        let nums = numbers.ok()?;
-        if nums.is_empty() {
-            return None;
-        }
-        Some(Self {
-            raw: trimmed.to_string(),
-            numbers: nums,
-            is_pre: !pre_part.is_empty(),
-        })
-    }
-}
-
-impl PartialOrd for SemVer {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for SemVer {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let max_len = self.numbers.len().max(other.numbers.len());
-        for i in 0..max_len {
-            let a = self.numbers.get(i).copied().unwrap_or(0);
-            let b = other.numbers.get(i).copied().unwrap_or(0);
-            match a.cmp(&b) {
-                Ordering::Equal => continue,
-                non_eq => return non_eq,
-            }
-        }
-        // If numbers are equal, non-prerelease is greater than prerelease
-        match (self.is_pre, other.is_pre) {
-            (false, true) => Ordering::Greater,
-            (true, false) => Ordering::Less,
-            _ => Ordering::Equal,
-        }
-    }
-}
 
 /// Information about an Xray release asset.
 #[derive(Debug, Clone)]
@@ -97,57 +33,20 @@ pub fn target_asset_names() -> Result<(&'static str, &'static str)> {
     match std::env::consts::ARCH {
         "x86_64" => Ok(("Xray-linux-64.zip", "Xray-linux-64.zip.dgst")),
         "aarch64" => Ok(("Xray-linux-arm64-v8a.zip", "Xray-linux-arm64-v8a.zip.dgst")),
-        other => bail!("Unsupported CPU architecture for Xray-core download: {other}"),
+        other => Err(VortexError::Backend(format!(
+            "Unsupported CPU architecture for Xray-core download: {other}"
+        ))),
     }
 }
 
 /// Root data directory for managed Xray installations.
 /// When running as root, uses root-owned `/var/lib/vortex/cores/xray`.
 pub fn xray_data_dir() -> PathBuf {
-    if unsafe { libc::geteuid() == 0 } {
-        return PathBuf::from("/var/lib/vortex/cores/xray");
-    }
-    crate::crypto::user_data_dir().join("xray")
+    core_data_dir("xray")
 }
 
-/// Fetches URL bytes via `curl`, falling back to local SOCKS5 proxy (`127.0.0.1:1080`) if active.
 fn curl_fetch_xray_bytes(url: &str, timeout_secs: u64, headers: &[&str]) -> Result<Vec<u8>> {
-    let t = timeout_secs.to_string();
-    let run = |proxy: Option<&str>| {
-        let mut cmd = Command::new("curl");
-        cmd.args([
-            "-fsSL",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--noproxy",
-            "127.0.0.1,localhost,::1",
-            "--max-time",
-            &t,
-        ]);
-        for h in headers {
-            cmd.args(["-H", h]);
-        }
-        if let Some(p) = proxy {
-            cmd.args(["-x", p]);
-        }
-        cmd.arg("--").arg(url).output()
-    };
-
-    let mut out = run(None).context("Failed to execute curl")?;
-    if !out.status.success() && crate::tunnel::is_local_proxy_listening() {
-        let proxy_url = format!("socks5h://127.0.0.1:{}", crate::tunnel::PROXY_PORT);
-        if let Ok(retry) = run(Some(&proxy_url)) {
-            if retry.status.success() {
-                out = retry;
-            }
-        }
-    }
-    if !out.status.success() {
-        bail!("Failed to download {}: curl status {}", url, out.status);
-    }
-    Ok(out.stdout)
+    http::fetch_bytes(url, Duration::from_secs(timeout_secs), headers)
 }
 
 /// Symlink path to active managed Xray.
@@ -187,14 +86,16 @@ pub fn fetch_latest_release_info(api_url: Option<&str>) -> Result<XrayReleaseInf
             "Accept: application/vnd.github.v3+json",
         ],
     )
-    .context("Failed to fetch Xray releases")?;
+    .err_ctx(VortexError::Backend, "Failed to fetch Xray releases")?;
 
-    let releases: serde_json::Value = serde_json::from_slice(&stdout)
-        .context("Failed to parse GitHub releases response as JSON")?;
+    let releases: serde_json::Value = serde_json::from_slice(&stdout).err_ctx(
+        VortexError::Backend,
+        "Failed to parse GitHub releases response as JSON",
+    )?;
 
-    let array = releases
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("GitHub API did not return an array of releases"))?;
+    let array = releases.as_array().ok_or_else(|| {
+        VortexError::Backend("GitHub API did not return an array of releases".to_string())
+    })?;
 
     let (target_zip, target_dgst) = target_asset_names()?;
 
@@ -238,7 +139,9 @@ pub fn fetch_latest_release_info(api_url: Option<&str>) -> Result<XrayReleaseInf
     }
 
     if parsed_releases.is_empty() {
-        bail!("No matching Xray-core releases found with required assets");
+        return Err(VortexError::Backend(
+            "No matching Xray-core releases found with required assets".to_string(),
+        ));
     }
 
     // Sort by semver descending
@@ -271,31 +174,17 @@ pub fn parse_dgst(content: &str) -> (Option<String>, Option<String>) {
 /// Verifies bytes against SHA256 and/or SHA512 digests from the `.dgst` file.
 pub fn verify_checksum(bytes: &[u8], dgst_content: &str) -> Result<()> {
     let (exp_sha256, exp_sha512) = parse_dgst(dgst_content);
-
     if exp_sha256.is_none() && exp_sha512.is_none() {
-        bail!("No SHA256 or SHA512 hash found in .dgst checksum file");
+        return Err(VortexError::Backend(
+            "no SHA256 or SHA512 hash found in .dgst checksum file".into(),
+        ));
     }
-
     if let Some(expected_256) = exp_sha256 {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        let actual_256 = format!("{:x}", hasher.finalize());
-        if actual_256.to_ascii_lowercase() != expected_256 {
-            bail!("SHA256 checksum mismatch! Expected {expected_256}, got {actual_256}");
-        }
-        info!("SHA256 checksum verified successfully: {actual_256}");
+        verify_sha256_hex(bytes, &expected_256)?;
     }
-
     if let Some(expected_512) = exp_sha512 {
-        let mut hasher = Sha512::new();
-        hasher.update(bytes);
-        let actual_512 = format!("{:x}", hasher.finalize());
-        if actual_512.to_ascii_lowercase() != expected_512 {
-            bail!("SHA512 checksum mismatch! Expected {expected_512}, got {actual_512}");
-        }
-        info!("SHA512 checksum verified successfully");
+        verify_sha512_hex(bytes, &expected_512)?;
     }
-
     Ok(())
 }
 
@@ -307,11 +196,15 @@ pub fn install_xray(target_release: Option<XrayReleaseInfo>) -> Result<String> {
     };
 
     if SemVer::parse(&rel.tag).is_none() {
-        bail!("Invalid Xray release version tag: {}", rel.tag);
+        return Err(VortexError::Backend(format!(
+            "Invalid Xray release version tag: {}",
+            rel.tag
+        )));
     }
 
     let base_dir = xray_data_dir();
-    fs::create_dir_all(&base_dir).context("Failed to create Xray data directory")?;
+    fs::create_dir_all(&base_dir)
+        .err_ctx(VortexError::Backend, "Failed to create Xray data directory")?;
     crate::crypto::fix_file_ownership(&base_dir);
 
     let version_dir = base_dir.join(&rel.tag);
@@ -323,15 +216,17 @@ pub fn install_xray(target_release: Option<XrayReleaseInfo>) -> Result<String> {
 
     info!("Downloading Xray-core {} from {}", rel.tag, rel.zip_url);
 
-    let zip_bytes =
-        curl_fetch_xray_bytes(&rel.zip_url, 60, &[]).context("Failed to download Xray-core zip")?;
+    let zip_bytes = curl_fetch_xray_bytes(&rel.zip_url, 60, &[])
+        .err_ctx(VortexError::Backend, "Failed to download Xray-core zip")?;
 
     let dgst_bytes = curl_fetch_xray_bytes(&rel.dgst_url, 30, &[])
-        .context("Failed to download Xray-core .dgst")?;
+        .err_ctx(VortexError::Backend, "Failed to download Xray-core .dgst")?;
     let dgst_content = String::from_utf8_lossy(&dgst_bytes);
 
-    verify_checksum(&zip_bytes, &dgst_content)
-        .context("Aborting installation due to checksum verification failure")?;
+    verify_checksum(&zip_bytes, &dgst_content).err_ctx(
+        VortexError::Backend,
+        "Aborting installation due to checksum verification failure",
+    )?;
 
     let tmp_extract_dir = base_dir.join(format!(".tmp_extract_{}_{}", rel.tag, std::process::id()));
     if tmp_extract_dir.exists() {
@@ -348,19 +243,26 @@ pub fn install_xray(target_release: Option<XrayReleaseInfo>) -> Result<String> {
         .arg("-d")
         .arg(&tmp_extract_dir)
         .status()
-        .context("Failed to execute `unzip` (install unzip package)")?;
+        .err_ctx(
+            VortexError::Backend,
+            "Failed to execute `unzip` (install unzip package)",
+        )?;
 
     let _ = fs::remove_file(&tmp_zip_path);
 
     if !unzip_status.success() {
         let _ = fs::remove_dir_all(&tmp_extract_dir);
-        bail!("`unzip` failed to unpack Xray archive (status: {unzip_status})");
+        return Err(VortexError::Backend(format!(
+            "`unzip` failed to unpack Xray archive (status: {unzip_status})"
+        )));
     }
 
     let xray_bin = tmp_extract_dir.join("xray");
     if !xray_bin.exists() {
         let _ = fs::remove_dir_all(&tmp_extract_dir);
-        bail!("Extracted archive does not contain 'xray' binary");
+        return Err(VortexError::Backend(
+            "Extracted archive does not contain 'xray' binary".to_string(),
+        ));
     }
     let mut perms = fs::metadata(&xray_bin)?.permissions();
     perms.set_mode(0o755);
@@ -369,8 +271,10 @@ pub fn install_xray(target_release: Option<XrayReleaseInfo>) -> Result<String> {
     if version_dir.exists() {
         let _ = fs::remove_dir_all(&version_dir);
     }
-    fs::rename(&tmp_extract_dir, &version_dir)
-        .context("Failed to move extracted Xray to target version directory")?;
+    fs::rename(&tmp_extract_dir, &version_dir).err_ctx(
+        VortexError::Backend,
+        "Failed to move extracted Xray to target version directory",
+    )?;
     crate::crypto::fix_file_ownership(&version_dir);
     crate::crypto::fix_file_ownership(&version_dir.join("xray"));
 
@@ -383,32 +287,8 @@ pub fn install_xray(target_release: Option<XrayReleaseInfo>) -> Result<String> {
     Ok(rel.tag)
 }
 
-/// Atomically points the `current` symlink to the specified version folder.
 pub fn switch_current_symlink(version_tag: &str) -> Result<()> {
-    if SemVer::parse(version_tag).is_none() {
-        bail!("Invalid version tag '{version_tag}'");
-    }
-    let base_dir = xray_data_dir();
-    let target_dir = base_dir.join(version_tag);
-    if !target_dir.exists() {
-        bail!(
-            "Cannot switch symlink: version directory {:?} does not exist",
-            target_dir
-        );
-    }
-
-    let current_link = current_symlink_path();
-    let tmp_link = base_dir.join(format!(".current_tmp_{}", std::process::id()));
-
-    let _ = fs::remove_file(&tmp_link);
-    std::os::unix::fs::symlink(&target_dir, &tmp_link)
-        .context("Failed to create temporary symlink for atomic swap")?;
-
-    fs::rename(&tmp_link, &current_link)
-        .context("Failed to atomically update 'current' symlink")?;
-    crate::crypto::fix_file_ownership(&current_link);
-
-    Ok(())
+    core_install::switch_current_symlink(&xray_data_dir(), version_tag, "Xray")
 }
 
 /// Atomically refreshes `geoip.dat` and `geosite.dat` databases, returning an error if any download fails.
@@ -448,53 +328,16 @@ pub fn refresh_geo_databases() -> Result<()> {
     }
 
     if !errors.is_empty() {
-        bail!("{}", errors.join("; "));
+        return Err(VortexError::Backend(errors.join("; ").clone()));
     }
 
     Ok(())
 }
 
-/// Rolls back to the highest installed version strictly older than the currently active version.
 pub fn rollback_xray() -> Result<String> {
-    let base_dir = xray_data_dir();
-    if !base_dir.exists() {
-        bail!("No Xray installations found in {:?}", base_dir);
-    }
-
-    let mut versions = Vec::new();
-    for entry in fs::read_dir(&base_dir)?.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name == "current" || name.starts_with('.') {
-            continue;
-        }
-        if entry.path().is_dir() && entry.path().join("xray").is_file() {
-            if let Some(v) = SemVer::parse(&name) {
-                versions.push(v);
-            }
-        }
-    }
-
-    if versions.len() < 2 {
-        bail!(
-            "Cannot rollback: fewer than two versions are installed in {:?}",
-            base_dir
-        );
-    }
-
-    versions.sort_by(|a, b| b.cmp(a));
-
-    let current_raw = resolve_installed_version().unwrap_or_default();
-    let current_ver = SemVer::parse(&current_raw);
-    let previous = if let Some(ref cur) = current_ver {
-        versions.iter().find(|v| v < &cur)
-    } else {
-        versions.iter().find(|v| v.raw != current_raw)
-    }
-    .ok_or_else(|| anyhow::anyhow!("No older Xray version found to roll back to"))?;
-
-    switch_current_symlink(&previous.raw)?;
-    info!("Rolled back active Xray version to {}", previous.raw);
-    Ok(previous.raw.clone())
+    let prev = rollback_core(&xray_data_dir(), "Xray")?;
+    info!("Rolled back active Xray version to {prev}");
+    Ok(prev)
 }
 
 /// Resolves version from an xray binary by running `xray version`.
@@ -513,55 +356,13 @@ pub fn get_binary_version(bin_path: &Path) -> Option<String> {
     None
 }
 
-/// Resolves active installed version tag from the `current` symlink.
 pub fn resolve_installed_version() -> Option<String> {
-    let link = current_symlink_path();
-    if let Ok(target) = fs::read_link(&link) {
-        if let Some(name) = target.file_name() {
-            return Some(name.to_string_lossy().to_string());
-        }
+    if let Some(tag) = active_symlink_version(&xray_data_dir()) {
+        return Some(tag);
     }
     let bin = managed_xray_binary();
     if bin.exists() {
         return get_binary_version(&bin);
-    }
-    None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
-}
-
-fn is_root_owned_safe_binary(path: &Path) -> bool {
-    let Ok(canon) = path.canonicalize() else {
-        return false;
-    };
-    let Ok(meta) = fs::metadata(&canon) else {
-        return false;
-    };
-    meta.is_file()
-        && (meta.permissions().mode() & 0o111 != 0)
-        && meta.uid() == 0
-        && (meta.permissions().mode() & 0o022 == 0)
-}
-
-/// Helper to search for an executable binary on `PATH` and standard locations without shelling out to `which`.
-pub fn which_in_path(bin: &str) -> Option<PathBuf> {
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join(bin);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    for standard in ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
-        let candidate = Path::new(standard).join(bin);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
     }
     None
 }
@@ -571,7 +372,7 @@ pub fn which_in_path(bin: &str) -> Option<PathBuf> {
 ///   binaries (`/var/lib/vortex/cores/xray/current/xray` or system `PATH`), preventing local privilege escalation.
 /// - When unprivileged, prefers the newer of system `xray` on `PATH` and user-managed `~/.local/share/vortex/xray/current/xray`.
 pub fn resolve_xray_binary() -> Result<PathBuf> {
-    let is_root = unsafe { libc::geteuid() == 0 };
+    let is_root = crate::net::is_root();
     let managed = managed_xray_binary();
     let managed_ok = if is_root {
         is_root_owned_safe_binary(&managed)
@@ -589,23 +390,23 @@ pub fn resolve_xray_binary() -> Result<PathBuf> {
                 (Some(sv), Some(mv)) if sv >= mv => Ok(sys),
                 (Some(_), Some(_)) => Ok(managed),
                 (Some(_), None) => Ok(sys),
-                (None, Some(_)) | (None, None) => Ok(managed),
+                (None, Some(_) | None) => Ok(managed),
             }
         }
         (Some(sys), false) => Ok(sys),
         (None, true) => Ok(managed),
-        (None, false) => {
-            bail!("Xray-core binary not found. Run `vortex xray install` to install it.")
-        }
+        (None, false) => Err(VortexError::Backend(
+            "Xray-core binary not found. Run `vortex xray install` to install it.".to_string(),
+        )),
     }
 }
 
 /// Returns the version string of the active Xray binary.
 pub fn active_xray_version() -> Option<String> {
-    if let Ok(bin) = resolve_xray_binary() {
-        if let Some(ver) = get_binary_version(&bin) {
-            return Some(ver);
-        }
+    if let Ok(bin) = resolve_xray_binary()
+        && let Some(ver) = get_binary_version(&bin)
+    {
+        return Some(ver);
     }
     resolve_installed_version()
 }
@@ -644,7 +445,7 @@ pub fn run_xray_doctor() -> DoctorReport {
             is_system = !path.starts_with(xray_data_dir());
             is_exec = is_executable_file(&path);
             if !is_exec {
-                issues.push(format!("Binary {:?} is not executable", path));
+                issues.push(format!("Binary {path:?} is not executable"));
             }
             bin_path = Some(path);
         }
@@ -699,6 +500,7 @@ pub fn run_xray_doctor() -> DoctorReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn test_semver_parsing_ordering_and_validation() {
@@ -736,7 +538,9 @@ SHA2-512= 459cbb3644eb706488a6244f7c228c625868e01c2fef9d37a0ab49bc6112b6c4e58237
         );
         assert_eq!(
             sha512.as_deref(),
-            Some("459cbb3644eb706488a6244f7c228c625868e01c2fef9d37a0ab49bc6112b6c4e582377a00a4c23f384314a8f2d2d717180d1ec71a18dac55bb46a83bfc2a9da")
+            Some(
+                "459cbb3644eb706488a6244f7c228c625868e01c2fef9d37a0ab49bc6112b6c4e582377a00a4c23f384314a8f2d2d717180d1ec71a18dac55bb46a83bfc2a9da"
+            )
         );
     }
 

@@ -1,5 +1,8 @@
-use crate::model::{format_host_port, parse_host_port, Profile};
-use anyhow::Result;
+use crate::error::Result;
+use crate::http::HttpRequest;
+use crate::net::{
+    format_host_port, is_safe_host_or_sni as is_safe_hostname_or_ip, parse_host_port,
+};
 use serde_json::Value;
 use std::{
     net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
@@ -9,17 +12,7 @@ use std::{
 
 pub use crate::model::ReconReport;
 
-fn is_safe_hostname_or_ip(s: &str) -> bool {
-    let trimmed = s.trim();
-    !trimmed.is_empty()
-        && !trimmed.starts_with('-')
-        && trimmed.len() <= 255
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_'))
-}
-
-pub fn probe_recon(p: &Profile) -> Result<ReconReport> {
+pub fn probe_recon(p: &crate::model::Profile) -> Result<ReconReport> {
     let (raw_host, port_opt) = parse_host_port(&p.server);
     let host = if raw_host.is_empty() {
         p.server.trim().to_string()
@@ -85,14 +78,14 @@ pub fn probe_recon(p: &Profile) -> Result<ReconReport> {
         }
     }
 
-    let (rtt_min, rtt_avg, rtt_max, jitter) = if !pings.is_empty() {
+    let (rtt_min, rtt_avg, rtt_max, jitter) = if pings.is_empty() {
+        (0, 0, 0, 0)
+    } else {
         let min = *pings.iter().min().unwrap_or(&0);
         let max = *pings.iter().max().unwrap_or(&0);
         let avg = pings.iter().sum::<u32>() / pings.len() as u32;
         let jit = max.saturating_sub(min);
         (min, avg, max, jit)
-    } else {
-        (0, 0, 0, 0)
     };
 
     let use_proxy = crate::storage::get_mode_preference().is_proxy()
@@ -101,15 +94,15 @@ pub fn probe_recon(p: &Profile) -> Result<ReconReport> {
 
     // 4. GeoIP & ASN Intelligence (via ipinfo.io — strictly validated IP to prevent URL injection)
     let geo_out = if primary_ip.parse::<IpAddr>().is_ok() {
-        let mut geo_cmd = Command::new("curl");
-        geo_cmd.args(["-fsS", "--max-time", "3"]);
+        let url = format!("https://ipinfo.io/{primary_ip}/json");
+        let mut req = HttpRequest::get(&url);
+        req.timeout = Duration::from_secs(3);
+        req.follow_redirects = false;
+        req.https_only = true;
         if use_proxy {
-            geo_cmd.args(["-x", &proxy_url]);
+            req.proxy = Some(&proxy_url);
         }
-        geo_cmd
-            .arg("--")
-            .arg(format!("https://ipinfo.io/{primary_ip}/json"))
-            .output()
+        req.send()
             .ok()
             .filter(|o| o.status.success())
             .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
@@ -140,7 +133,7 @@ pub fn probe_recon(p: &Profile) -> Result<ReconReport> {
         && (p.security != crate::model::Security::None || port == 443)
         && is_safe_hostname_or_ip(&primary_ip);
     let (tls_version, tls_cipher, tls_cert_subject, tls_cert_issuer) = if is_tcp_tls {
-        let sni = crate::store::outbound(&p.data)
+        let sni = crate::parser::singbox_outbound_from_str(&p.data)
             .ok()
             .and_then(|(_, ob, _, _)| ob["tls"]["server_name"].as_str().map(String::from))
             .or_else(|| p.sni.clone())
@@ -225,14 +218,15 @@ pub fn probe_recon(p: &Profile) -> Result<ReconReport> {
     };
 
     // 6. Trace Exit Info (proxy-aware when local :1080 is active in Proxy mode)
-    let mut trace_cmd = Command::new("curl");
-    trace_cmd.args(["-fsS", "--max-time", "3"]);
+    let mut trace_req = HttpRequest::get("https://cloudflare.com/cdn-cgi/trace");
+    trace_req.timeout = Duration::from_secs(3);
+    trace_req.follow_redirects = false;
+    trace_req.https_only = true;
     if use_proxy {
-        trace_cmd.args(["-x", &proxy_url]);
+        trace_req.proxy = Some(&proxy_url);
     }
-    let trace_out = trace_cmd
-        .arg("https://cloudflare.com/cdn-cgi/trace")
-        .output()
+    let trace_out = trace_req
+        .send()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string());

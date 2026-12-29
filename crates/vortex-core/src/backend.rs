@@ -1,8 +1,8 @@
 use crate::backends::{SingBoxBackend, ThroneBridgeBackend};
+use crate::error::Result;
 use crate::model::{CoreEngine, Kind, Profile};
 use crate::tunnel::Session;
 use crate::xray::XrayBackend;
-use anyhow::Result;
 use std::path::Path;
 
 /// Common abstraction for tunnel backends (`sing-box`, `sing-box+xray` bridge, standalone `xray`).
@@ -23,7 +23,7 @@ pub trait Backend: Send + Sync {
     fn stop(&self, session: &Session) -> Result<()>;
 }
 
-/// Resolves the appropriate backend implementation for a profile using its effective CoreEngine.
+/// Resolves the appropriate backend implementation for a profile using its effective `CoreEngine`.
 /// For Xray-backed profiles, prefers `ThroneBridgeBackend` (sing-box Master Router + Xray SOCKS5 bridge)
 /// whenever both binaries are installed unless `VORTEX_XRAY_STANDALONE=1` is set.
 pub fn resolve_backend(profile: &Profile) -> Box<dyn Backend> {
@@ -31,8 +31,7 @@ pub fn resolve_backend(profile: &Profile) -> Box<dyn Backend> {
         CoreEngine::SingBox | CoreEngine::Auto => Box::new(SingBoxBackend::new()),
         CoreEngine::Xray => {
             let force_standalone = std::env::var("VORTEX_XRAY_STANDALONE")
-                .ok()
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             if !force_standalone && ThroneBridgeBackend::new().is_available() {
                 Box::new(ThroneBridgeBackend::new())
             } else {

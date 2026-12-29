@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use crate::error::{Result, VortexError};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -77,8 +77,7 @@ pub fn is_singbox_runnable(binary: &Path) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 pub fn get_singbox_version(binary: &Path) -> Option<String> {
@@ -104,7 +103,7 @@ pub fn singbox_supports_gvisor(binary: &Path) -> bool {
     String::from_utf8_lossy(&out.stdout).contains("with_gvisor")
 }
 
-fn is_root_owned_safe_binary(path: &Path) -> bool {
+pub(crate) fn is_root_owned_safe_binary(path: &Path) -> bool {
     let Ok(canon) = path.canonicalize() else {
         return false;
     };
@@ -123,7 +122,7 @@ fn is_root_owned_safe_binary(path: &Path) -> bool {
 /// - When unprivileged, prefers a runnable managed binary when it has capabilities (or system is absent/older),
 ///   otherwise prefers a runnable system sing-box in `PATH`.
 pub fn resolve_singbox_binary() -> Option<PathBuf> {
-    let is_root = unsafe { libc::geteuid() == 0 };
+    let is_root = crate::net::is_root();
     let sys_bin = crate::xray::install::which_in_path("sing-box")
         .filter(|p| (!is_root || is_root_owned_safe_binary(p)) && is_singbox_runnable(p));
 
@@ -172,7 +171,7 @@ pub fn resolve_singbox_binary() -> Option<PathBuf> {
                 (Some(mv), Some(sv)) => mv >= sv,
                 _ => true,
             };
-            if (man_caps && !sys_caps) || (man_caps && man_not_older) {
+            if man_caps && (!sys_caps || man_not_older) {
                 Some(man)
             } else if sys_caps || !man_not_older {
                 Some(sys)
@@ -188,13 +187,12 @@ pub fn resolve_singbox_binary() -> Option<PathBuf> {
 
 /// Checks effective process capabilities via `/proc/self/status`.
 pub fn check_process_caps() -> bool {
-    if unsafe { libc::geteuid() == 0 } {
+    if crate::net::is_root() {
         return true;
     }
 
-    let status = match fs::read_to_string("/proc/self/status") {
-        Ok(s) => s,
-        Err(_) => return false,
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return false;
     };
 
     for line in status.lines() {
@@ -287,15 +285,13 @@ pub fn check_file_caps(binary: &Path) -> (bool, Vec<String>) {
 /// Returns true if the process runs as root or `binary` holds `cap_net_raw+ep`
 /// (required for `SO_BINDTODEVICE` / Xray `sockopt.interface` loop protection).
 pub fn check_file_cap_raw(binary: &Path) -> bool {
-    if unsafe { libc::geteuid() == 0 } {
+    if crate::net::is_root() {
         return true;
     }
     let Ok(canonical) = binary.canonicalize() else {
         return false;
     };
-    run_getcap(&canonical)
-        .map(|caps| caps.contains("cap_net_raw"))
-        .unwrap_or(false)
+    run_getcap(&canonical).is_some_and(|caps| caps.contains("cap_net_raw"))
 }
 
 /// Checks whether `/dev/net/tun` exists and is accessible.
@@ -323,8 +319,7 @@ pub fn check_sudo_passwordless() -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 /// Checks if `pkexec` is available.
@@ -334,7 +329,7 @@ pub fn check_pkexec() -> bool {
 
 /// Runs a comprehensive preflight privilege audit for system-wide TUN tunneling.
 pub fn run_preflight_check() -> PreflightReport {
-    let is_root = unsafe { libc::geteuid() == 0 };
+    let is_root = crate::net::is_root();
     let has_process_caps = check_process_caps();
     let (tun_device_exists, tun_accessible) = check_tun_device();
 
@@ -439,13 +434,16 @@ pub fn run_preflight_check() -> PreflightReport {
 pub fn apply_caps_to_binary(binary: &Path) -> Result<()> {
     let canonical = binary.canonicalize()?;
     if !canonical.is_absolute() || !canonical.is_file() {
-        bail!("Target binary {:?} is not a regular file", binary);
+        return Err(VortexError::Privilege(format!(
+            "Target binary {binary:?} is not a regular file"
+        )));
     }
-    let setcap_bin = crate::xray::install::which_in_path("setcap")
-        .ok_or_else(|| anyhow::anyhow!("`setcap` binary not found in PATH (install libcap)"))?;
+    let setcap_bin = crate::xray::install::which_in_path("setcap").ok_or_else(|| {
+        VortexError::Privilege("`setcap` binary not found in PATH (install libcap)".to_string())
+    })?;
     let cap_spec = "cap_net_admin,cap_net_bind_service,cap_net_raw+ep";
 
-    let status = if unsafe { libc::geteuid() == 0 } {
+    let status = if crate::net::is_root() {
         Command::new(&setcap_bin)
             .arg(cap_spec)
             .arg(&canonical)
@@ -471,23 +469,22 @@ pub fn apply_caps_to_binary(binary: &Path) -> Result<()> {
             .arg(&canonical)
             .status()?
     } else {
-        bail!("Neither sudo nor pkexec found to run setcap");
+        return Err(VortexError::Privilege(
+            "Neither sudo nor pkexec found to run setcap".to_string(),
+        ));
     };
 
     if !status.success() {
-        bail!(
-            "setcap command failed to set capabilities on {:?}",
-            canonical
-        );
+        return Err(VortexError::Privilege(format!(
+            "setcap command failed to set capabilities on {canonical:?}"
+        )));
     }
 
     let (ok, missing) = check_file_caps(&canonical);
     if !ok {
-        bail!(
-            "Verification failed: missing capabilities on {:?}: {:?}",
-            canonical,
-            missing
-        );
+        return Err(VortexError::Privilege(format!(
+            "Verification failed: missing capabilities on {canonical:?}: {missing:?}"
+        )));
     }
 
     Ok(())
@@ -495,14 +492,29 @@ pub fn apply_caps_to_binary(binary: &Path) -> Result<()> {
 
 fn atomic_copy_executable(src: &Path, dst: &Path) -> Result<()> {
     let Some(parent) = dst.parent() else {
-        bail!("Invalid destination path {:?}", dst);
+        return Err(VortexError::Privilege(format!(
+            "Invalid destination path {dst:?}"
+        )));
     };
     fs::create_dir_all(parent)?;
     crate::crypto::fix_file_ownership(parent);
-    let tmp = parent.join(format!(".bin.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    fs::copy(src, &tmp)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    let rand_suffix = crate::crypto::generate_secure_token()?;
+    let tmp = parent.join(format!(".bin.tmp.{}", &rand_suffix[..16]));
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _guard = RemoveOnDrop(tmp.clone());
+    let mut dst_f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&tmp)?;
+    let mut src_f = fs::File::open(src)?;
+    std::io::copy(&mut src_f, &mut dst_f)?;
+    drop(dst_f);
     crate::crypto::fix_file_ownership(&tmp);
     fs::rename(&tmp, dst)?;
     crate::crypto::fix_file_ownership(dst);
@@ -535,7 +547,9 @@ pub fn build_resolved_polkit_rule(username: &str) -> Result<String> {
         && u.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
     if !valid {
-        bail!("Invalid Linux username for Polkit rule: '{u}'");
+        return Err(VortexError::Privilege(format!(
+            "Invalid Linux username for Polkit rule: '{u}'"
+        )));
     }
     Ok(format!(
         "// Managed by `vortex setup` — extends /usr/share/polkit-1/rules.d/sing-box.rules\n\
@@ -567,18 +581,25 @@ pub fn install_resolved_polkit_rule() -> Result<Option<PathBuf>> {
         return Ok(None);
     };
     let rule = build_resolved_polkit_rule(&username)?;
-    let tmp = std::env::temp_dir().join(format!("vortex-resolved-{}.rules", std::process::id()));
+    let rand_suffix = crate::crypto::generate_secure_token()?;
+    let tmp = std::env::temp_dir().join(format!("vortex-resolved-{}.rules", &rand_suffix[..16]));
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _guard = RemoveOnDrop(tmp.clone());
     {
         let mut f = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o644)
+            .create_new(true)
+            .mode(0o600)
             .open(&tmp)?;
         std::io::Write::write_all(&mut f, rule.as_bytes())?;
     }
     let dst = PathBuf::from(POLKIT_RESOLVED_RULE_PATH);
-    let status = if unsafe { libc::geteuid() == 0 } {
+    let status = if crate::net::is_root() {
         Command::new("install")
             .args(["-Dm644"])
             .arg(&tmp)
@@ -608,7 +629,10 @@ pub fn install_resolved_polkit_rule() -> Result<Option<PathBuf>> {
     };
     let _ = fs::remove_file(&tmp);
     if !status.success() {
-        bail!("Failed to install Polkit rule to {}", dst.display());
+        return Err(VortexError::Privilege(format!(
+            "Failed to install Polkit rule to {}",
+            dst.display()
+        )));
     }
     Ok(Some(dst))
 }
@@ -660,7 +684,7 @@ pub fn setup_managed_caps() -> Result<Vec<PathBuf>> {
     }
 
     if configured.is_empty() {
-        bail!("Could not configure capabilities: neither sing-box nor Xray binaries found. Install sing-box or run `vortex xray install`.");
+        return Err(VortexError::Privilege("Could not configure capabilities: neither sing-box nor Xray binaries found. Install sing-box or run `vortex xray install`.".to_string()));
     }
 
     // 4. systemd-resolved Polkit rule (mirrors Arch's /usr/share/polkit-1/rules.d/sing-box.rules)
@@ -678,9 +702,10 @@ mod tests {
     #[test]
     fn test_managed_singbox_path_structure() {
         let path = managed_singbox_path();
-        assert!(path
-            .to_string_lossy()
-            .contains(".local/share/vortex/bin/sing-box"));
+        assert!(
+            path.to_string_lossy()
+                .contains(".local/share/vortex/bin/sing-box")
+        );
     }
 
     #[test]

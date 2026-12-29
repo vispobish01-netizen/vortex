@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use crate::error::{Result, ResultExt, VortexError};
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
@@ -9,15 +9,15 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use super::config::{
-    generate_xray_bridge_config, generate_xray_config, validate_xray_config_file,
-    DEFAULT_XRAY_PROXY_PORT, DEFAULT_XRAY_TUN_IFACE,
+    DEFAULT_XRAY_PROXY_PORT, DEFAULT_XRAY_TUN_IFACE, generate_xray_bridge_config,
+    generate_xray_config, validate_xray_config_file,
 };
 use super::install::resolve_xray_binary;
 use crate::backend::Backend;
 use crate::model::Profile;
 use crate::tunnel::{
-    active_run_dir, flush_dns_caches, iface_exists, is_proxy_only_mode, kill_pid, now, proc_alive,
-    reap_pid, spawn_detached_with_log, tail_log_from, write_secret_path, Session,
+    Session, active_run_dir, flush_dns_caches, iface_exists, is_proxy_only_mode, kill_pid, now,
+    proc_alive, reap_pid, spawn_detached_with_log, tail_log_from, write_secret_path,
 };
 
 static XRAY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -48,8 +48,7 @@ impl XrayBackend {
     pub fn pick_random_api_port() -> u16 {
         TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .unwrap_or(54321)
+            .map_or(54321, |a| a.port())
     }
 
     /// Selects two distinct ephemeral localhost ports.
@@ -59,13 +58,11 @@ impl XrayBackend {
         let p1 = l1
             .as_ref()
             .and_then(|l| l.local_addr().ok())
-            .map(|a| a.port())
-            .unwrap_or(10808);
+            .map_or(10808, |a| a.port());
         let p2 = l2
             .as_ref()
             .and_then(|l| l.local_addr().ok())
-            .map(|a| a.port())
-            .unwrap_or_else(|| p1.saturating_add(1));
+            .map_or_else(|| p1.saturating_add(1), |a| a.port());
         (p1, p2)
     }
 
@@ -77,8 +74,10 @@ impl XrayBackend {
         runtime_dir: &Path,
         egress_iface: Option<&str>,
     ) -> Result<(u16, Session)> {
-        let xray_bin =
-            resolve_xray_binary().context("Cannot start Xray bridge: binary not found")?;
+        let xray_bin = resolve_xray_binary().err_ctx(
+            VortexError::Backend,
+            "Cannot start Xray bridge: binary not found",
+        )?;
         let (socks_port, api_port) = Self::pick_two_free_ports();
 
         let can_bind_raw = crate::privilege::check_file_cap_raw(&xray_bin);
@@ -99,9 +98,10 @@ impl XrayBackend {
         write_secret_path(&conf_path, &cfg_str)?;
         write_secret_path(&api_port_path, &api_port.to_string())?;
 
-        if let Err(e) = validate_xray_config_file(&xray_bin, &conf_path)
-            .context("Xray rejected bridge configuration on startup")
-        {
+        if let Err(e) = validate_xray_config_file(&xray_bin, &conf_path).err_ctx(
+            VortexError::Backend,
+            "Xray rejected bridge configuration on startup",
+        ) {
             let _ = fs::remove_file(&conf_path);
             let _ = fs::remove_file(&api_port_path);
             return Err(e);
@@ -127,7 +127,9 @@ impl XrayBackend {
                 let last_err = tail_log_from(&log_path, 3).join(" ");
                 let _ = fs::remove_file(&conf_path);
                 let _ = fs::remove_file(&api_port_path);
-                bail!("Xray bridge exited unexpectedly (pid {pid}): {last_err}");
+                return Err(VortexError::Backend(format!(
+                    "Xray bridge exited unexpectedly (pid {pid}): {last_err}"
+                )));
             }
             if std::net::TcpStream::connect_timeout(
                 &SocketAddr::from(([127, 0, 0, 1], socks_port)),
@@ -155,7 +157,9 @@ impl XrayBackend {
         kill_pid(pid);
         let _ = fs::remove_file(&conf_path);
         let _ = fs::remove_file(&api_port_path);
-        bail!("Timed out waiting for Xray SOCKS5 bridge to bind on 127.0.0.1:{socks_port}")
+        Err(VortexError::Backend(format!(
+            "Timed out waiting for Xray SOCKS5 bridge to bind on 127.0.0.1:{socks_port}"
+        )))
     }
 
     /// Runs a real end-to-end HTTP delay test through a temporary isolated Xray bridge instance.
@@ -193,7 +197,7 @@ impl XrayBackend {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .context("Failed to spawn probe Xray instance")?;
+            .err_ctx(VortexError::Backend, "Failed to spawn probe Xray instance")?;
 
         let child_pid = child.id();
         guard.pid = Some(child_pid);
@@ -217,7 +221,9 @@ impl XrayBackend {
         }
 
         if !ready {
-            bail!("Temporary probe Xray instance failed to bind");
+            return Err(VortexError::Backend(
+                "Temporary probe Xray instance failed to bind".to_string(),
+            ));
         }
 
         let test_urls = [
@@ -234,14 +240,16 @@ impl XrayBackend {
                 .args(["-fsS", "--max-time", &max_time, "-x", &proxy_url, url])
                 .output();
 
-            if let Ok(o) = curl_out {
-                if o.status.success() {
-                    return Ok(start.elapsed().as_millis() as u32);
-                }
+            if let Ok(o) = curl_out
+                && o.status.success()
+            {
+                return Ok(start.elapsed().as_millis() as u32);
             }
         }
 
-        bail!("HTTP probe through Xray proxy timed out or failed")
+        Err(VortexError::Backend(
+            "HTTP probe through Xray proxy timed out or failed".to_string(),
+        ))
     }
 }
 
@@ -278,7 +286,8 @@ impl Backend for XrayBackend {
     }
 
     fn start(&self, profile: &Profile, runtime_dir: &Path) -> Result<Session> {
-        let xray_bin = resolve_xray_binary().context("Cannot start Xray: binary not found")?;
+        let xray_bin = resolve_xray_binary()
+            .err_ctx(VortexError::Backend, "Cannot start Xray: binary not found")?;
 
         let tun_iface = DEFAULT_XRAY_TUN_IFACE;
         let mixed_port = DEFAULT_XRAY_PROXY_PORT;
@@ -303,9 +312,10 @@ impl Backend for XrayBackend {
         write_secret_path(&conf_path, &cfg_str)?;
         write_secret_path(&api_port_path, &api_port.to_string())?;
 
-        if let Err(e) = validate_xray_config_file(&xray_bin, &conf_path)
-            .context("Xray rejected configuration on startup")
-        {
+        if let Err(e) = validate_xray_config_file(&xray_bin, &conf_path).err_ctx(
+            VortexError::Backend,
+            "Xray rejected configuration on startup",
+        ) {
             let _ = fs::remove_file(&conf_path);
             let _ = fs::remove_file(&api_port_path);
             return Err(e);
@@ -329,11 +339,11 @@ impl Backend for XrayBackend {
             if !preflight.tun_device_exists {
                 let _ = fs::remove_file(&conf_path);
                 let _ = fs::remove_file(&api_port_path);
-                bail!("Linux TUN device /dev/net/tun is missing (run `sudo modprobe tun` to enable the kernel TUN driver)");
+                return Err(VortexError::Backend("Linux TUN device /dev/net/tun is missing (run `sudo modprobe tun` to enable the kernel TUN driver)".to_string()));
             }
 
             let (has_caps, _) = crate::privilege::check_file_caps(&xray_bin);
-            if unsafe { libc::geteuid() == 0 } || has_caps {
+            if crate::net::is_root() || has_caps {
                 let mut c = Command::new(&xray_bin);
                 if let Some(ref dir) = asset_dir {
                     c.env("XRAY_LOCATION_ASSET", dir);
@@ -353,9 +363,7 @@ impl Backend for XrayBackend {
             } else {
                 let _ = fs::remove_file(&conf_path);
                 let _ = fs::remove_file(&api_port_path);
-                bail!(
-                    "Xray requires CAP_NET_ADMIN or root to configure TUN interface. Run `vortex setup` to grant passwordless capabilities, authenticate via sudo, or switch to proxy mode using `vortex mode proxy`."
-                );
+                return Err(VortexError::Backend("Xray requires CAP_NET_ADMIN or root to configure TUN interface. Run `vortex setup` to grant passwordless capabilities, authenticate via sudo, or switch to proxy mode using `vortex mode proxy`.".to_string()));
             }
         };
 
@@ -369,7 +377,9 @@ impl Backend for XrayBackend {
                 let last_err = tail_log_from(&log_path, 3).join(" ");
                 let _ = fs::remove_file(&conf_path);
                 let _ = fs::remove_file(&api_port_path);
-                bail!("Xray process exited unexpectedly (pid {pid}): {last_err}");
+                return Err(VortexError::Backend(format!(
+                    "Xray process exited unexpectedly (pid {pid}): {last_err}"
+                )));
             }
 
             if is_proxy_only {
@@ -414,7 +424,9 @@ impl Backend for XrayBackend {
         kill_pid(pid);
         let _ = fs::remove_file(&conf_path);
         let _ = fs::remove_file(&api_port_path);
-        bail!("Timed out waiting for Xray tunnel to initialize")
+        Err(VortexError::Backend(
+            "Timed out waiting for Xray tunnel to initialize".to_string(),
+        ))
     }
 
     fn stop(&self, session: &Session) -> Result<()> {
@@ -437,7 +449,7 @@ impl Backend for XrayBackend {
             let _ = Command::new("ip")
                 .args(["link", "delete", "dev", iface])
                 .output();
-            if iface_exists(iface) && unsafe { libc::geteuid() != 0 } {
+            if iface_exists(iface) && !crate::net::is_root() {
                 let _ = Command::new("sudo")
                     .args(["-n", "ip", "link", "delete", "dev", iface])
                     .output();

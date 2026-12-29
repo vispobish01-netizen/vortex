@@ -1,4 +1,8 @@
-use super::*;
+#![expect(
+    unsafe_code,
+    reason = "POSIX signal registration and self-pipe wakeup write"
+)]
+use super::{HIST, mode_select_layout, theme};
 use crate::keymap::{self, Action, ConfirmKind, Mode};
 use anyhow::Result;
 use crossterm::{
@@ -7,373 +11,40 @@ use crossterm::{
         Event, KeyEvent, MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use ratatui::{prelude::*, widgets::*};
-#[cfg(unix)]
-use std::os::fd::{AsRawFd, RawFd};
+use ratatui::{prelude::*, widgets::ListState};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::stdout,
     process::Command,
     sync::{
-        atomic::{AtomicBool, AtomicI32, Ordering},
-        mpsc::{self, Receiver, Sender},
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
     },
     thread,
     time::{Duration, Instant},
 };
 
 use vortex_core::benchmark::{self, SpeedResult};
-use vortex_core::ipc::{DaemonStatus, IpcClient, IpcRequest, IpcResponse};
+use vortex_core::ipc::{DaemonStatus, IpcRequest, IpcResponse};
 use vortex_core::model::OperationalMode;
+use vortex_core::model::{Profile, Security, Transport};
 use vortex_core::ping::{self, Ping};
 use vortex_core::recon::{self, ReconReport};
 use vortex_core::shield;
-use vortex_core::store::{self, Profile, Security, Transport};
+use vortex_core::storage;
 use vortex_core::tunnel::{self, ActiveFlow, Session};
 
-#[cfg(unix)]
-static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
 static RESIZE_FLAG: AtomicBool = AtomicBool::new(false);
 
-#[cfg(unix)]
-struct WakePipe {
-    read_fd: RawFd,
-    write_fd: RawFd,
-    signal_slot: bool,
-}
-
-#[cfg(unix)]
-impl WakePipe {
-    fn new(register_signal_slot: bool) -> std::io::Result<Self> {
-        let mut fds = [0i32; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        for &fd in &fds {
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags >= 0 {
-                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
-                if fd_flags >= 0 {
-                    let _ = libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
-                }
-            }
-        }
-        if register_signal_slot {
-            WAKE_WRITE_FD.store(fds[1], Ordering::SeqCst);
-        }
-        Ok(Self {
-            read_fd: fds[0],
-            write_fd: fds[1],
-            signal_slot: register_signal_slot,
-        })
-    }
-
-    fn wake(&self) {
-        let byte: u8 = 1;
-        let _ = unsafe { libc::write(self.write_fd, &byte as *const u8 as *const libc::c_void, 1) };
-    }
-
-    fn drain(&self) {
-        let mut buf = [0u8; 64];
-        loop {
-            let rc = unsafe {
-                libc::read(
-                    self.read_fd,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
-            if rc <= 0 {
-                if rc < 0
-                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                {
-                    continue;
-                }
-                break;
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for WakePipe {
-    fn drop(&mut self) {
-        if self.signal_slot {
-            let _ = WAKE_WRITE_FD.compare_exchange(
-                self.write_fd,
-                -1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
-        }
-        unsafe {
-            libc::close(self.read_fd);
-            libc::close(self.write_fd);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-struct WakePipe;
-
-#[cfg(not(unix))]
-impl WakePipe {
-    fn new(_register_signal_slot: bool) -> std::io::Result<Self> {
-        Ok(Self)
-    }
-
-    fn wake(&self) {}
-
-    fn drain(&self) {}
-}
-
-#[derive(Clone)]
-pub(crate) struct MsgSender {
-    tx: Sender<Msg>,
-    wake: Option<Arc<WakePipe>>,
-}
-
-impl MsgSender {
-    pub(crate) fn send(&self, msg: Msg) -> std::result::Result<(), ()> {
-        if self.tx.send(msg).is_ok() {
-            if let Some(ref w) = self.wake {
-                w.wake();
-            }
-            Ok(())
-        } else {
-            Err(())
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TtyInputState {
-    Idle,
-    Ready,
-    Disconnected,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WaitOutcome {
-    Disconnected,
-    Wakeup { from_signal: bool },
-    InputReady,
-    Timeout,
-}
-
-#[cfg(unix)]
-fn fd_hung_up(fd: RawFd) -> bool {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: 0,
-        revents: 0,
-    };
-    loop {
-        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return true;
-        }
-        return (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0;
-    }
-}
-
-#[cfg(unix)]
-fn probe_tty_input(fd: RawFd) -> TtyInputState {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let rc = loop {
-        let r = unsafe { libc::poll(&mut pfd, 1, 0) };
-        if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        break r;
-    };
-    if rc < 0 || (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
-        return TtyInputState::Disconnected;
-    }
-    if (pfd.revents & libc::POLLIN) == 0 {
-        return TtyInputState::Idle;
-    }
-
-    // Confirm real queued bytes before entering crossterm: closed PTY/EOF reports POLLIN
-    // with `EIO` or `FIONREAD == 0`, which causes crossterm's mio reader to spin forever.
-    let mut avail: libc::c_int = 0;
-    let ioctl_rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut avail) };
-    if ioctl_rc < 0 {
-        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if matches!(errno, libc::EIO | libc::EBADF | libc::ENXIO) {
-            return TtyInputState::Disconnected;
-        }
-        return TtyInputState::Ready;
-    }
-    if avail <= 0 {
-        TtyInputState::Disconnected
-    } else {
-        TtyInputState::Ready
-    }
-}
-
-#[cfg(unix)]
-fn active_tty_input_fd(tty_probe: Option<&File>) -> Option<RawFd> {
-    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
-        Some(libc::STDIN_FILENO)
-    } else {
-        tty_probe.map(AsRawFd::as_raw_fd)
-    }
-}
-
-#[cfg(unix)]
-fn terminal_disconnected(tty_probe: Option<&File>) -> bool {
-    if fd_hung_up(libc::STDIN_FILENO) || fd_hung_up(libc::STDOUT_FILENO) {
-        return true;
-    }
-    match tty_probe {
-        Some(file) => fd_hung_up(file.as_raw_fd()),
-        None => unsafe { libc::isatty(libc::STDIN_FILENO) != 1 },
-    }
-}
-
-#[cfg(unix)]
-fn wait_for_tui_wakeup(
-    tty_probe: Option<&File>,
-    wake: Option<&WakePipe>,
-    timeout: Duration,
-) -> WaitOutcome {
-    if terminal_disconnected(tty_probe) {
-        return WaitOutcome::Disconnected;
-    }
-    let Some(input_fd) = active_tty_input_fd(tty_probe) else {
-        return WaitOutcome::Disconnected;
-    };
-
-    let mut pfds = Vec::with_capacity(4);
-    if let Some(w) = wake {
-        pfds.push(libc::pollfd {
-            fd: w.read_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-    }
-    let input_idx = pfds.len();
-    pfds.push(libc::pollfd {
-        fd: input_fd,
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    pfds.push(libc::pollfd {
-        fd: libc::STDOUT_FILENO,
-        events: 0,
-        revents: 0,
-    });
-    if input_fd != libc::STDIN_FILENO {
-        pfds.push(libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: 0,
-            revents: 0,
-        });
-    } else if let Some(file) = tty_probe {
-        let probe_fd = file.as_raw_fd();
-        if probe_fd != input_fd {
-            pfds.push(libc::pollfd {
-                fd: probe_fd,
-                events: 0,
-                revents: 0,
-            });
-        }
-    }
-
-    let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
-    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
-    if rc < 0 {
-        return if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            WaitOutcome::Wakeup { from_signal: true }
-        } else {
-            WaitOutcome::Disconnected
-        };
-    }
-    if rc == 0 {
-        return WaitOutcome::Timeout;
-    }
-
-    let wake_ready = wake.is_some() && (pfds[0].revents & libc::POLLIN) != 0;
-    if let Some(w) = wake {
-        if wake_ready {
-            w.drain();
-        }
-    }
-    for pfd in &pfds[input_idx..] {
-        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
-            return WaitOutcome::Disconnected;
-        }
-    }
-    if (pfds[input_idx].revents & libc::POLLIN) != 0 {
-        return match probe_tty_input(input_fd) {
-            TtyInputState::Disconnected => WaitOutcome::Disconnected,
-            TtyInputState::Ready => WaitOutcome::InputReady,
-            TtyInputState::Idle => {
-                if wake_ready {
-                    WaitOutcome::Wakeup { from_signal: false }
-                } else {
-                    WaitOutcome::Timeout
-                }
-            }
-        };
-    }
-    if wake_ready {
-        return WaitOutcome::Wakeup { from_signal: false };
-    }
-    WaitOutcome::Timeout
-}
-
-#[cfg(not(unix))]
-fn wait_for_tui_wakeup(
-    _tty_probe: Option<&File>,
-    _wake: Option<&WakePipe>,
-    timeout: Duration,
-) -> WaitOutcome {
-    match event::poll(timeout) {
-        Ok(true) => WaitOutcome::InputReady,
-        Ok(false) => WaitOutcome::Timeout,
-        Err(_) => WaitOutcome::Disconnected,
-    }
-}
-
-pub(crate) fn next_wait_timeout(app: &App, is_animating: bool) -> Duration {
-    if is_animating {
-        Duration::from_millis(90)
-    } else if app.session.is_some()
-        || app.show_flows
-        || (app.show_log && !app.log_paused)
-        || app.toast.is_some()
-    {
-        Duration::from_millis(1000)
-    } else {
-        Duration::from_millis(5000)
-    }
-}
-
-pub(crate) fn active_ipc() -> Option<IpcClient> {
-    if cfg!(test) {
-        None
-    } else {
-        crate::cli::get_ipc()
-    }
-}
+use super::tty::{
+    MsgSender, WAKE_WRITE_FD, WaitOutcome, WakePipe, active_ipc, next_wait_timeout,
+    terminal_disconnected, wait_for_tui_wakeup,
+};
 
 fn session_from_status(st: &DaemonStatus, fallback: &Profile) -> Session {
     let ap = st.active_profile.as_ref().unwrap_or(fallback);
@@ -411,12 +82,7 @@ fn disconnect_via_ipc_or_local() -> std::result::Result<(), String> {
 fn delete_prev_word(s: &mut String) {
     let trimmed_len = s.trim_end().len();
     s.truncate(trimmed_len);
-    while s
-        .chars()
-        .last()
-        .map(|c| !c.is_whitespace())
-        .unwrap_or(false)
-    {
+    while s.chars().last().is_some_and(|c| !c.is_whitespace()) {
         s.pop();
     }
 }
@@ -427,7 +93,7 @@ pub(crate) enum Msg {
     Disconnected(Result<(), String>),
     Imported(Result<usize, String>),
     SubsUpdated(Result<(usize, Vec<String>), String>),
-    SubsLoaded(Vec<store::Subscription>),
+    SubsLoaded(Vec<vortex_core::model::Subscription>),
     RulesLoaded(vortex_core::routing::RulesConfig),
     ProfilesLoaded(Vec<Profile>),
     ShieldToggled(Result<bool, String>),
@@ -446,7 +112,7 @@ pub(crate) enum Msg {
     DaemonEvent(vortex_core::ipc::DaemonEvent),
     AnalyticsLoaded(
         vortex_core::history::TrafficHistory,
-        Vec<store::Subscription>,
+        Vec<vortex_core::model::Subscription>,
     ),
     LogsRefreshed(Vec<String>),
 }
@@ -539,7 +205,7 @@ pub struct App {
     pub(crate) qr_profile: Option<Profile>,
     pub(crate) qr_code: Option<Result<String, String>>,
     pub(crate) qr_exported: Option<String>,
-    pub(crate) subs: Vec<store::Subscription>,
+    pub(crate) subs: Vec<vortex_core::model::Subscription>,
     pub(crate) subs_list: ListState,
     pub(crate) rules_cfg: vortex_core::routing::RulesConfig,
     pub(crate) rules_list: ListState,
@@ -608,7 +274,7 @@ impl App {
                     IpcResponse::Profiles(p) if !p.is_empty() => Some(p),
                     _ => None,
                 })
-                .unwrap_or_else(store::load_all)
+                .unwrap_or_else(storage::load_all)
         };
         let session = if cfg!(test) {
             None
@@ -624,23 +290,26 @@ impl App {
                     })
             })
         };
-        let shield_armed = ipc_status
-            .as_ref()
-            .map(|st| st.shield_armed)
-            .unwrap_or_else(|| {
+        let shield_armed = ipc_status.as_ref().map_or_else(
+            || {
                 if cfg!(test) {
                     false
                 } else {
                     shield::is_armed()
                 }
-            });
-        let op_mode = ipc_status.as_ref().map(|st| st.mode).unwrap_or_else(|| {
-            if cfg!(test) {
-                OperationalMode::Tunnel
-            } else {
-                vortex_core::storage::get_mode_preference()
-            }
-        });
+            },
+            |st| st.shield_armed,
+        );
+        let op_mode = ipc_status.as_ref().map_or_else(
+            || {
+                if cfg!(test) {
+                    OperationalMode::Tunnel
+                } else {
+                    vortex_core::storage::get_mode_preference()
+                }
+            },
+            |st| st.mode,
+        );
         let xray_ver = ipc_status
             .as_ref()
             .and_then(|st| st.xray_version.clone())
@@ -673,7 +342,7 @@ impl App {
                 .as_ref()
                 .and_then(
                     |c| match c.request_sync(&IpcRequest::GetRulesConfig).ok()? {
-                        IpcResponse::RulesConfig(r) => Some(r),
+                        IpcResponse::RulesConfig(r) => Some(*r),
                         _ => None,
                     },
                 )
@@ -766,55 +435,55 @@ impl App {
         };
 
         // Auto-reconnecting daemon event stream (survives vortexd restarts cleanly)
-        if !cfg!(test) {
-            if let Some(ref client) = ipc_client {
-                let sock = client.sock_path.clone();
-                let ev_tx = a.tx.clone();
-                let active_flag = daemon_stream_active;
-                let stop_flag = stream_stop;
-                thread::spawn(move || {
-                    let mut backoff = Duration::from_secs(1);
-                    while !stop_flag.load(Ordering::Relaxed) {
-                        match std::os::unix::net::UnixStream::connect(&sock) {
-                            Ok(mut stream) => {
-                                if vortex_core::ipc::write_frame_sync(
-                                    &mut stream,
-                                    &IpcRequest::SubscribeEvents,
-                                )
-                                .is_ok()
-                                {
-                                    active_flag.store(true, Ordering::Relaxed);
-                                    backoff = Duration::from_secs(1);
-                                    while !stop_flag.load(Ordering::Relaxed) {
-                                        match vortex_core::ipc::read_frame_sync::<
-                                            _,
-                                            vortex_core::ipc::DaemonEvent,
-                                        >(&mut stream)
-                                        {
-                                            Ok(ev) => {
-                                                if ev_tx.send(Msg::DaemonEvent(ev)).is_err() {
-                                                    active_flag.store(false, Ordering::Relaxed);
-                                                    return;
-                                                }
+        if !cfg!(test)
+            && let Some(ref client) = ipc_client
+        {
+            let sock = client.sock_path.clone();
+            let ev_tx = a.tx.clone();
+            let active_flag = daemon_stream_active;
+            let stop_flag = stream_stop;
+            thread::spawn(move || {
+                let mut backoff = Duration::from_secs(1);
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match std::os::unix::net::UnixStream::connect(&sock) {
+                        Ok(mut stream) => {
+                            if vortex_core::ipc::write_frame_sync(
+                                &mut stream,
+                                &IpcRequest::SubscribeEvents,
+                            )
+                            .is_ok()
+                            {
+                                active_flag.store(true, Ordering::Relaxed);
+                                backoff = Duration::from_secs(1);
+                                while !stop_flag.load(Ordering::Relaxed) {
+                                    match vortex_core::ipc::read_frame_sync::<
+                                        _,
+                                        vortex_core::ipc::DaemonEvent,
+                                    >(&mut stream)
+                                    {
+                                        Ok(ev) => {
+                                            if ev_tx.send(Msg::DaemonEvent(ev)).is_err() {
+                                                active_flag.store(false, Ordering::Relaxed);
+                                                return;
                                             }
-                                            Err(_) => break,
                                         }
+                                        Err(_) => break,
                                     }
-                                    active_flag.store(false, Ordering::Relaxed);
                                 }
-                            }
-                            Err(_) => {
                                 active_flag.store(false, Ordering::Relaxed);
                             }
                         }
-                        if stop_flag.load(Ordering::Relaxed) {
-                            break;
+                        Err(_) => {
+                            active_flag.store(false, Ordering::Relaxed);
                         }
-                        thread::sleep(backoff);
-                        backoff = (backoff * 2).min(Duration::from_secs(15));
                     }
-                });
-            }
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_secs(15));
+                }
+            });
         }
 
         a.rebuild();
@@ -823,11 +492,11 @@ impl App {
                 .session
                 .as_ref()
                 .map(|s| s.id.clone())
-                .or_else(store::last);
-            if let Some(id) = want {
-                if let Some(i) = a.view.iter().position(|&i| a.profiles[i].id == id) {
-                    a.list.select(Some(i));
-                }
+                .or_else(storage::last);
+            if let Some(id) = want
+                && let Some(i) = a.view.iter().position(|&i| a.profiles[i].id == id)
+            {
+                a.list.select(Some(i));
             }
             if let Some(s) = &a.session {
                 a.base = tunnel::bytes(&s.iface).unwrap_or((0, 0));
@@ -964,12 +633,12 @@ impl App {
             thread::spawn(move || {
                 let profiles = match client.request_sync(&IpcRequest::GetProfiles) {
                     Ok(IpcResponse::Profiles(p)) => p,
-                    _ => store::load_all(),
+                    _ => storage::load_all(),
                 };
                 let _ = tx.send(Msg::ProfilesLoaded(profiles));
             });
         } else {
-            self.apply_profiles(store::load_all());
+            self.apply_profiles(storage::load_all());
         }
     }
 
@@ -1028,15 +697,12 @@ impl App {
         }
         let ipc_opt = active_ipc();
         let is_proxy_only = self.op_mode.is_proxy()
-            || std::env::var("VORTEX_MODE")
-                .map(|m| m.eq_ignore_ascii_case("proxy"))
-                .unwrap_or(false);
+            || std::env::var("VORTEX_MODE").is_ok_and(|m| m.eq_ignore_ascii_case("proxy"));
 
         if ipc_opt.is_none() && !is_proxy_only {
             let preflight = vortex_core::privilege::run_preflight_check();
             let standalone_xray = std::env::var("VORTEX_XRAY_STANDALONE")
-                .ok()
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             let has_backend_caps = if standalone_xray && p.needs_xray_core() {
                 preflight.xray_has_caps
             } else {
@@ -1047,8 +713,12 @@ impl App {
                 println!(
                     "\r\n\x1b[1;36m◈ VORTEX // ELEVATION REQUIRED FOR SYSTEM TUN TUNNEL\x1b[0m"
                 );
-                println!("  sing-box/xray requires root privileges (or CAP_NET_ADMIN) to configure network interfaces.");
-                println!("  (Tip: Run `vortex setup` to grant passwordless capabilities so you won't be prompted.)\r\n");
+                println!(
+                    "  sing-box/xray requires root privileges (or CAP_NET_ADMIN) to configure network interfaces."
+                );
+                println!(
+                    "  (Tip: Run `vortex setup` to grant passwordless capabilities so you won't be prompted.)\r\n"
+                );
                 let status = Command::new("sudo").arg("-v").status();
                 let _ = enable_raw_mode();
                 let _ = execute!(
@@ -1128,7 +798,7 @@ impl App {
                     Err(e) => Err(format!("{e:#}")),
                 }
             } else {
-                store::import(&s).map_err(|e| format!("{e:#}"))
+                storage::import(&s).map_err(|e| format!("{e:#}"))
             };
             let _ = tx.send(Msg::Imported(r));
         });
@@ -1136,7 +806,7 @@ impl App {
 
     pub(crate) fn delete(&mut self) {
         let Some(p) = self.cur().cloned() else { return };
-        if self.session.as_ref().map(|s| s.id == p.id).unwrap_or(false) {
+        if self.session.as_ref().is_some_and(|s| s.id == p.id) {
             return self.toast("disconnect first", false);
         }
         if let Some(client) = active_ipc() {
@@ -1148,7 +818,7 @@ impl App {
                     Ok(IpcResponse::Ok) => {
                         let profiles = match client.request_sync(&IpcRequest::GetProfiles) {
                             Ok(IpcResponse::Profiles(ps)) => ps,
-                            _ => store::load_all(),
+                            _ => storage::load_all(),
                         };
                         let _ = tx.send(Msg::ProfilesLoaded(profiles));
                         let _ = tx.send(Msg::Toast(format!("deleted {pname}"), true));
@@ -1165,9 +835,9 @@ impl App {
                 }
             });
         } else {
-            match store::remove(&p.id) {
+            match storage::remove(&p.id) {
                 Ok(()) => {
-                    self.apply_profiles(store::load_all());
+                    self.apply_profiles(storage::load_all());
                     self.toast(format!("deleted {}", p.name), true);
                 }
                 Err(e) => self.toast(format!("{e}"), false),
@@ -1196,7 +866,7 @@ impl App {
                     Ok(IpcResponse::Ok) => {
                         let profiles = match client.request_sync(&IpcRequest::GetProfiles) {
                             Ok(IpcResponse::Profiles(ps)) => ps,
-                            _ => store::load_all(),
+                            _ => storage::load_all(),
                         };
                         let _ = tx.send(Msg::ProfilesLoaded(profiles));
                         let _ = tx.send(Msg::Toast(format!("renamed -> {trimmed}"), true));
@@ -1213,12 +883,12 @@ impl App {
                 }
             });
         } else {
-            match store::rename(&id, &trimmed) {
+            match storage::rename(&id, &trimmed) {
                 Ok(()) => {
                     if let Some(s) = self.session.as_mut().filter(|s| s.id == id) {
                         s.name = trimmed;
                     }
-                    self.apply_profiles(store::load_all());
+                    self.apply_profiles(storage::load_all());
                     self.toast("renamed", true);
                 }
                 Err(e) => self.toast(format!("{e:#}"), false),
@@ -1245,7 +915,7 @@ impl App {
                     _ => Err("unexpected daemon response".to_string()),
                 }
             } else {
-                store::update_all_subs()
+                storage::update_all_subs()
                     .map(|results| {
                         let mut total = 0usize;
                         let mut errs = Vec::new();
@@ -1282,7 +952,7 @@ impl App {
                     _ => Err("unexpected daemon response".to_string()),
                 }
             } else {
-                store::update_sub(&id)
+                storage::update_sub(&id)
                     .map(|(_, count)| (count, Vec::new()))
                     .map_err(|e| format!("{e:#}"))
             };
@@ -1298,10 +968,10 @@ impl App {
             return;
         }
         let sub = self.subs.remove(i);
-        if !self.subs.is_empty() {
-            self.subs_list.select(Some(i.min(self.subs.len() - 1)));
-        } else {
+        if self.subs.is_empty() {
             self.subs_list.select(None);
+        } else {
+            self.subs_list.select(Some(i.min(self.subs.len() - 1)));
         }
 
         if let Some(client) = active_ipc() {
@@ -1316,11 +986,11 @@ impl App {
                     Ok(IpcResponse::SubRemoved { removed_profiles }) => {
                         let profiles = match client.request_sync(&IpcRequest::GetProfiles) {
                             Ok(IpcResponse::Profiles(ps)) => ps,
-                            _ => store::load_all(),
+                            _ => storage::load_all(),
                         };
                         let subs = match client.request_sync(&IpcRequest::GetSubs) {
                             Ok(IpcResponse::Subs(s)) => s,
-                            _ => store::load_subs(),
+                            _ => storage::load_subs(),
                         };
                         let _ = tx.send(Msg::ProfilesLoaded(profiles));
                         let _ = tx.send(Msg::SubsLoaded(subs));
@@ -1332,7 +1002,7 @@ impl App {
                         ));
                     }
                     Ok(IpcResponse::Ok) => {
-                        let profiles = store::load_all();
+                        let profiles = storage::load_all();
                         let _ = tx.send(Msg::ProfilesLoaded(profiles));
                         let _ = tx.send(Msg::Toast(
                             format!("PURGED SUBSCRIPTION [{sub_name}]"),
@@ -1351,9 +1021,9 @@ impl App {
                 }
             });
         } else {
-            match store::remove_sub(&sub.id, true) {
+            match storage::remove_sub(&sub.id, true) {
                 Ok(removed) => {
-                    self.apply_profiles(store::load_all());
+                    self.apply_profiles(storage::load_all());
                     self.toast(
                         format!("PURGED SUBSCRIPTION [{}] ({removed} node(s))", sub.name),
                         true,
@@ -1389,27 +1059,25 @@ impl App {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let get_text = || -> Option<String> {
-                if let Ok(u) = std::env::var("SUDO_USER") {
-                    if !u.is_empty() && u != "root" {
-                        if let Ok(o) = Command::new("sudo")
-                            .args(["-n", "-u", &u, "wl-paste", "-n"])
-                            .output()
-                        {
-                            if o.status.success() {
-                                let s = String::from_utf8_lossy(&o.stdout).to_string();
-                                if !s.trim().is_empty() {
-                                    return Some(s);
-                                }
-                            }
-                        }
+                if let Ok(u) = std::env::var("SUDO_USER")
+                    && !u.is_empty()
+                    && u != "root"
+                    && let Ok(o) = Command::new("sudo")
+                        .args(["-n", "-u", &u, "wl-paste", "-n"])
+                        .output()
+                    && o.status.success()
+                {
+                    let s = String::from_utf8_lossy(&o.stdout).to_string();
+                    if !s.trim().is_empty() {
+                        return Some(s);
                     }
                 }
-                if let Ok(o) = Command::new("wl-paste").arg("-n").output() {
-                    if o.status.success() {
-                        let s = String::from_utf8_lossy(&o.stdout).to_string();
-                        if !s.trim().is_empty() {
-                            return Some(s);
-                        }
+                if let Ok(o) = Command::new("wl-paste").arg("-n").output()
+                    && o.status.success()
+                {
+                    let s = String::from_utf8_lossy(&o.stdout).to_string();
+                    if !s.trim().is_empty() {
+                        return Some(s);
                     }
                 }
                 None
@@ -1418,7 +1086,7 @@ impl App {
             let res = if let Some(s) = get_text() {
                 Ok((s, false))
             } else {
-                match store::scan_clipboard_qr() {
+                match crate::desktop::scan_clipboard_qr() {
                     Ok(s) => Ok((s, true)),
                     Err(_) => Err("clipboard empty — or paste with ctrl+shift+v".to_string()),
                 }
@@ -1604,7 +1272,7 @@ impl App {
                     self.rtt_busy = false;
                     self.rtt = r;
                     if let Some(ms) = r {
-                        push(&mut self.rtt_hist, ms as u64);
+                        push(&mut self.rtt_hist, u64::from(ms));
                     }
                 }
                 Msg::Flows(flows) => {
@@ -1767,7 +1435,7 @@ impl App {
             thread::spawn(move || {
                 let subs = match client.request_sync(&IpcRequest::GetSubs) {
                     Ok(IpcResponse::Subs(s)) => s,
-                    _ => store::load_subs(),
+                    _ => storage::load_subs(),
                 };
                 let _ = tx.send(Msg::SubsLoaded(subs));
             });
@@ -1779,7 +1447,7 @@ impl App {
             let tx = self.tx.clone();
             thread::spawn(move || {
                 let cfg = match client.request_sync(&IpcRequest::GetRulesConfig) {
-                    Ok(IpcResponse::RulesConfig(r)) => r,
+                    Ok(IpcResponse::RulesConfig(r)) => *r,
                     _ => vortex_core::routing::RulesConfig::load(),
                 };
                 let _ = tx.send(Msg::RulesLoaded(cfg));
@@ -1792,8 +1460,7 @@ impl App {
         if self
             .toast
             .as_ref()
-            .map(|t| t.2.elapsed() > Duration::from_secs(5))
-            .unwrap_or(false)
+            .is_some_and(|t| t.2.elapsed() > Duration::from_secs(5))
         {
             self.toast = None;
             changed = true;
@@ -2099,14 +1766,11 @@ impl App {
                         if clicked_row < self.view.len() {
                             self.focused_panel = 1;
                             self.list.select(Some(clicked_row));
-                            let double_click = self
-                                .last_click
-                                .map(|(c, r, t)| {
-                                    c == m.column
-                                        && r == m.row
-                                        && t.elapsed() < Duration::from_millis(450)
-                                })
-                                .unwrap_or(false);
+                            let double_click = self.last_click.is_some_and(|(c, r, t)| {
+                                c == m.column
+                                    && r == m.row
+                                    && t.elapsed() < Duration::from_millis(450)
+                            });
                             self.last_click = Some((m.column, m.row, Instant::now()));
                             if double_click {
                                 self.connect();
@@ -2133,7 +1797,7 @@ impl App {
         false
     }
 
-    /// Primary key event handler: delegates purely to keymap::map_key and apply.
+    /// Primary key event handler: delegates purely to `keymap::map_key` and apply.
     pub fn handle_key(&mut self, k: KeyEvent) -> bool {
         if let Some(action) = keymap::map_key(&self.mode, k) {
             self.apply(action)
@@ -2212,11 +1876,7 @@ impl App {
                 if self.mode == Mode::Rules {
                     let len = self.rules_cfg.custom_rules.len();
                     if len > 0 {
-                        let next = self
-                            .rules_list
-                            .selected()
-                            .map(|i| (i + 1) % len)
-                            .unwrap_or(0);
+                        let next = self.rules_list.selected().map_or(0, |i| (i + 1) % len);
                         self.rules_list.select(Some(next));
                     }
                 } else if self.show_flows && self.focused_panel == 3 {
@@ -2226,11 +1886,7 @@ impl App {
                         .filter(|fl| self.flows_filter.matches_flow(fl))
                         .count();
                     if len > 0 {
-                        let next = self
-                            .flows_list
-                            .selected()
-                            .map(|i| (i + 1) % len)
-                            .unwrap_or(0);
+                        let next = self.flows_list.selected().map_or(0, |i| (i + 1) % len);
                         self.flows_list.select(Some(next));
                     }
                 } else if self.show_log && self.focused_panel == 2 {
@@ -2246,8 +1902,7 @@ impl App {
                         let prev = self
                             .rules_list
                             .selected()
-                            .map(|i| if i == 0 { len - 1 } else { i - 1 })
-                            .unwrap_or(0);
+                            .map_or(0, |i| if i == 0 { len - 1 } else { i - 1 });
                         self.rules_list.select(Some(prev));
                     }
                 } else if self.show_flows && self.focused_panel == 3 {
@@ -2260,8 +1915,7 @@ impl App {
                         let prev = self
                             .flows_list
                             .selected()
-                            .map(|i| if i == 0 { len - 1 } else { i - 1 })
-                            .unwrap_or(0);
+                            .map_or(0, |i| if i == 0 { len - 1 } else { i - 1 });
                         self.flows_list.select(Some(prev));
                     }
                 } else if self.show_log && self.focused_panel == 2 {
@@ -2336,26 +1990,30 @@ impl App {
                 }
             }
             Action::CopyConfig => {
-                let target_data = if self.mode == Mode::Qr {
-                    self.qr_profile.as_ref().map(|p| p.data.clone())
+                let target_id = if self.mode == Mode::Qr {
+                    self.qr_profile.as_ref().map(|p| p.id.clone())
                 } else {
-                    self.cur().map(|p| p.data.clone())
+                    self.cur().map(|p| p.id.clone())
                 };
-                if let Some(data) = target_data {
+                if let Some(id) = target_id {
                     let tx = self.tx.clone();
                     thread::spawn(move || {
-                        let msg = match store::copy_to_clipboard(&data) {
-                            Ok(()) => Msg::Toast("PAYLOAD COPIED TO SYSTEM CLIPBOARD".into(), true),
-                            Err(e) => Msg::Toast(format!("CLIPBOARD COPY FAILED: {e}"), false),
+                        let res = crate::cli::profiles::load_local_profile(&id)
+                            .and_then(|p| crate::desktop::copy_to_clipboard(&p.data));
+                        let msg = match res {
+                            Ok(()) => Msg::Toast("Link copied to clipboard".into(), true),
+                            Err(e) => Msg::Toast(format!("Copy failed: {e}"), false),
                         };
                         let _ = tx.send(msg);
                     });
                 }
             }
             Action::ShowQr => {
-                if let Some(p) = self.cur().cloned() {
-                    let qr = store::generate_qr(&p.data).map_err(|e| format!("{e}"));
-                    self.qr_profile = Some(p);
+                if let Some(p_meta) = self.cur().cloned() {
+                    let qr = crate::cli::profiles::load_local_profile(&p_meta.id)
+                        .and_then(|p| crate::desktop::generate_qr(&p.data))
+                        .map_err(|e| format!("{e}"));
+                    self.qr_profile = Some(p_meta);
                     self.qr_code = Some(qr);
                     self.qr_exported = None;
                     self.mode = Mode::Qr;
@@ -2409,7 +2067,7 @@ impl App {
                 if active_ipc().is_some() {
                     self.refresh_subs_async();
                 } else if !cfg!(test) {
-                    self.subs = store::load_subs();
+                    self.subs = storage::load_subs();
                 }
                 self.subs_list = ListState::default();
                 if !self.subs.is_empty() {
@@ -2430,13 +2088,13 @@ impl App {
                 self.mode = Mode::Rules;
             }
             Action::ToggleRule => {
-                if let Some(idx) = self.rules_list.selected() {
-                    if idx < self.rules_cfg.custom_rules.len() {
-                        self.rules_cfg.custom_rules[idx].enabled =
-                            !self.rules_cfg.custom_rules[idx].enabled;
-                        self.persist_rules_cfg();
-                        self.toast("ROUTING RULE STATUS TOGGLED", true);
-                    }
+                if let Some(idx) = self.rules_list.selected()
+                    && idx < self.rules_cfg.custom_rules.len()
+                {
+                    self.rules_cfg.custom_rules[idx].enabled =
+                        !self.rules_cfg.custom_rules[idx].enabled;
+                    self.persist_rules_cfg();
+                    self.toast("ROUTING RULE STATUS TOGGLED", true);
                 }
             }
             Action::ToggleFlows => {
@@ -2620,7 +2278,7 @@ impl App {
                                 }
                             } else {
                                 tunnel::kill_flow(&id)
-                                    .map(|_| id)
+                                    .map(|()| id)
                                     .map_err(|e| format!("{e:#}"))
                             };
                             let _ = tx.send(Msg::FlowKilled(res));
@@ -2725,19 +2383,19 @@ impl App {
                     let tx = self.tx.clone();
                     thread::spawn(move || {
                         let hist = match client.request_sync(&IpcRequest::GetHistory) {
-                            Ok(IpcResponse::History(h)) => h,
+                            Ok(IpcResponse::History(h)) => *h,
                             _ => vortex_core::history::TrafficHistory::load(),
                         };
                         let subs = match client.request_sync(&IpcRequest::GetSubs) {
                             Ok(IpcResponse::Subs(s)) => s,
-                            _ => store::load_subs(),
+                            _ => storage::load_subs(),
                         };
                         let _ = tx.send(Msg::AnalyticsLoaded(hist, subs));
                     });
                 } else {
                     if !cfg!(test) {
                         self.history_cache = vortex_core::history::TrafficHistory::load();
-                        self.subs = store::load_subs();
+                        self.subs = storage::load_subs();
                     }
                     self.mode = Mode::Analytics;
                 }
@@ -2761,17 +2419,19 @@ impl App {
                         }
                     });
                 }
-                self.toast(format!("FAILOVER POLICY: {:?}", next), true);
+                self.toast(format!("FAILOVER POLICY: {next:?}"), true);
             }
             Action::ExportConfig => {
-                if let Some(p) = &self.qr_profile {
-                    match store::export_to_file(p) {
+                if let Some(p_meta) = &self.qr_profile {
+                    match crate::cli::profiles::load_local_profile(&p_meta.id)
+                        .and_then(|p| crate::desktop::export_to_file(&p))
+                    {
                         Ok(path) => {
                             let p_str = path.display().to_string();
-                            self.toast(format!("EXPORTED TO {p_str}"), true);
+                            self.toast(format!("Exported to {p_str}"), true);
                             self.qr_exported = Some(p_str);
                         }
-                        Err(e) => self.toast(format!("EXPORT FAILED: {e}"), false),
+                        Err(e) => self.toast(format!("Export failed: {e}"), false),
                     }
                 }
             }
@@ -2914,7 +2574,7 @@ impl App {
                 "update" | "upgrade" => {
                     if let Some(c) = active_ipc() {
                         match c.request_sync(&IpcRequest::CoreUpdate {
-                            target: "xray".into(),
+                            target: vortex_core::ipc::CoreTarget::Xray,
                         }) {
                             Ok(IpcResponse::CoreAction {
                                 ok: true, message, ..
@@ -2938,7 +2598,7 @@ impl App {
                 "install" => {
                     if let Some(c) = active_ipc() {
                         match c.request_sync(&IpcRequest::CoreInstall {
-                            target: "xray".into(),
+                            target: vortex_core::ipc::CoreTarget::Xray,
                         }) {
                             Ok(IpcResponse::CoreAction {
                                 ok: true, message, ..
@@ -3214,7 +2874,7 @@ pub fn run() -> Result<()> {
             let fd = WAKE_WRITE_FD.load(Ordering::Relaxed);
             if fd >= 0 {
                 let byte: u8 = 1;
-                let _ = unsafe { libc::write(fd, &byte as *const u8 as *const libc::c_void, 1) };
+                let _ = unsafe { libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1) };
             }
         }
     }
@@ -3226,11 +2886,12 @@ pub fn run() -> Result<()> {
             let fd = WAKE_WRITE_FD.load(Ordering::Relaxed);
             if fd >= 0 {
                 let byte: u8 = 1;
-                let _ = unsafe { libc::write(fd, &byte as *const u8 as *const libc::c_void, 1) };
+                let _ = unsafe { libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1) };
             }
         }
     }
 
+    // SAFETY: Both handlers only perform atomic stores and a 1-byte `write` to the self-pipe.
     unsafe {
         libc::signal(libc::SIGINT, sig_cleanup as *const () as usize);
         libc::signal(libc::SIGTERM, sig_cleanup as *const () as usize);
@@ -3355,328 +3016,4 @@ pub(crate) fn restore() -> Result<()> {
 
 // ───────────────────────── drawing ─────────────────────────
 
-pub(crate) fn draw(f: &mut Frame, app: &mut App) {
-    let area = f.area();
-    app.last_area = area;
-
-    // Guard tiny terminals cleanly so widgets never overlap or panic.
-    if area.width < 52 || area.height < 14 {
-        let p = pal();
-        let msg = vec![
-            Line::from(Span::styled("⚡ VORTEX", Style::new().fg(p.cyan).bold())),
-            Line::from(Span::styled(
-                format!("Terminal too small ({}x{})", area.width, area.height),
-                Style::new().fg(p.yellow),
-            )),
-            Line::from(Span::styled(
-                "Minimum required: 52x14",
-                Style::new().fg(p.fg_dim),
-            )),
-        ];
-        f.render_widget(Paragraph::new(msg).alignment(Alignment::Center), area);
-        return;
-    }
-
-    let header_h = if area.height >= 16 { 2 } else { 1 };
-    let footer_h = 1;
-    let rows = Layout::vertical([
-        Constraint::Length(header_h),
-        Constraint::Min(3),
-        Constraint::Length(footer_h),
-    ])
-    .split(area);
-
-    header(f, rows[0], app);
-    if area.width >= 84 {
-        let cols = Layout::horizontal([Constraint::Percentage(44), Constraint::Percentage(56)])
-            .split(rows[1]);
-        profiles(f, cols[0], app);
-        info(f, cols[1], app);
-    } else if app.show_log || app.show_flows || app.focused_panel != 1 {
-        app.list_inner_area = Rect::default();
-        info(f, rows[1], app);
-    } else {
-        profiles(f, rows[1], app);
-    }
-    footer(f, rows[2], app);
-
-    let mode = app.mode.clone();
-    match &mode {
-        Mode::Add(s) => popup(
-            f,
-            area,
-            "Import Profile or Subscription",
-            "VLESS · VMess · Trojan · SS · Hy2 · TUIC · AnyTLS · JSON · Clash YAML · Sub URL",
-            s,
-        ),
-        Mode::Edit(s) => popup(
-            f,
-            area,
-            "Rename Profile",
-            "Enter a new display name for this profile",
-            s,
-        ),
-        Mode::CommandPalette(s) => command_palette_popup(f, area, s),
-        Mode::RuleAdd(s) => popup(
-            f,
-            area,
-            "Add Routing Rule",
-            "domain (example.com) · direct:domain · block:domain · app:firefox",
-            s,
-        ),
-        Mode::RuleExplain(s) => popup(
-            f,
-            area,
-            "Explain Route",
-            "Enter a domain, IPv4/IPv6 address, or process name (e.g. youtube.com)",
-            s,
-        ),
-        Mode::Confirm(kind) => confirm_popup(f, area, app, *kind),
-        Mode::Help => help(f, area, &mut app.help_scroll),
-        Mode::Qr => {
-            if let Some(p) = &app.qr_profile {
-                if let Some(qr) = &app.qr_code {
-                    qr_popup(f, area, p, qr, app.qr_exported.as_deref());
-                }
-            }
-        }
-        Mode::Subs => subs_popup(f, area, &mut app.subs_list, &app.subs),
-        Mode::Recon => {
-            if let Some(res) = &app.recon_report {
-                recon_popup(f, area, res);
-            }
-        }
-        Mode::Speed => speed_popup(f, area, app.speed_result.as_ref(), app.speed_running),
-        Mode::Rules => rules_popup(f, area, &app.rules_cfg, &mut app.rules_list),
-        Mode::ModeSelect => mode_select_popup(f, area, app.op_mode),
-        Mode::Leaks => leaks_popup(f, area, app.leak_report.as_ref(), app.leak_running),
-        Mode::Analytics => {
-            analytics_popup(f, area, &app.history_cache, &app.subs, app.selection_mode)
-        }
-        _ => {}
-    }
-}
-
-pub(crate) fn footer(f: &mut Frame, a: Rect, app: &App) {
-    if a.height == 0 {
-        return;
-    }
-    let p = pal();
-    if let Some((m, ok, _)) = &app.toast {
-        let (badge, col) = if *ok {
-            (" ✓ ", p.green)
-        } else {
-            (" ✕ ", p.red)
-        };
-        let msg = trunc(m, (a.width as usize).saturating_sub(6)).into_owned();
-        let line = Line::from(vec![
-            Span::styled(badge, Style::new().fg(p.accent_fg).bg(col).bold()),
-            Span::raw(" "),
-            Span::styled(msg, Style::new().fg(col).bold()),
-        ]);
-        f.render_widget(Paragraph::new(line), a);
-        return;
-    }
-    match &app.mode {
-        Mode::Search(q) => {
-            let line = Line::from(vec![
-                Span::styled(" SEARCH ", Style::new().fg(p.accent_fg).bg(p.accent).bold()),
-                Span::styled(format!(" \"{q}\"█  "), Style::new().fg(p.fg_bright).bold()),
-                Span::styled(" Enter ", Style::new().fg(p.accent).bg(p.surface).bold()),
-                Span::styled(" keep  ", Style::new().fg(p.fg_dim)),
-                Span::styled(" Esc ", Style::new().fg(p.fg_dim).bg(p.surface).bold()),
-                Span::styled(" clear", Style::new().fg(p.fg_dim)),
-            ]);
-            f.render_widget(Paragraph::new(line), a);
-        }
-        Mode::Confirm(ConfirmKind::DeleteNode)
-        | Mode::Confirm(ConfirmKind::DeleteSub)
-        | Mode::Confirm(ConfirmKind::DeleteRule) => {
-            let label = match app.mode {
-                Mode::Confirm(ConfirmKind::DeleteSub) => "delete subscription",
-                Mode::Confirm(ConfirmKind::DeleteRule) => "remove rule",
-                _ => "delete profile",
-            };
-            let line = Line::from(vec![
-                Span::styled(" CONFIRM ", Style::new().fg(p.accent_fg).bg(p.red).bold()),
-                Span::raw(" "),
-                Span::styled(" y ", Style::new().fg(p.green).bg(p.surface).bold()),
-                Span::styled(format!(" {label}  "), Style::new().fg(p.fg_dim)),
-                Span::styled(" n/Esc ", Style::new().fg(p.red).bg(p.surface).bold()),
-                Span::styled(" cancel", Style::new().fg(p.fg_dim)),
-            ]);
-            f.render_widget(Paragraph::new(line), a);
-        }
-        Mode::Confirm(ConfirmKind::QuitWhileConnected) => {
-            let line = Line::from(vec![
-                Span::styled(
-                    " TUNNEL ACTIVE ",
-                    Style::new().fg(p.accent_fg).bg(p.yellow).bold(),
-                ),
-                Span::raw(" "),
-                Span::styled(" y ", Style::new().fg(p.green).bg(p.surface).bold()),
-                Span::styled(" disconnect & quit  ", Style::new().fg(p.fg_dim)),
-                Span::styled(" b ", Style::new().fg(p.purple).bg(p.surface).bold()),
-                Span::styled(" keep in background  ", Style::new().fg(p.fg_dim)),
-                Span::styled(" n/Esc ", Style::new().fg(p.red).bg(p.surface).bold()),
-                Span::styled(" cancel", Style::new().fg(p.fg_dim)),
-            ]);
-            f.render_widget(Paragraph::new(line), a);
-        }
-        _ => {
-            let is_connected = app.session.is_some();
-            let space_desc = if is_connected {
-                "Disconnect"
-            } else {
-                "Connect"
-            };
-            let mode_desc = match app.op_mode {
-                OperationalMode::Tunnel => "Mode:TUN",
-                OperationalMode::Proxy => "Mode:PROXY",
-            };
-            let hints: Vec<(&str, &str)> = if a.width >= 116 {
-                vec![
-                    ("Enter", "Connect"),
-                    ("Space", space_desc),
-                    ("m", mode_desc),
-                    ("K", "Shield"),
-                    ("f", "Flows"),
-                    ("R", "Rules"),
-                    ("S", "Subs"),
-                    ("l", "Logs"),
-                    (":", "Cmd"),
-                    ("?", "Help"),
-                    ("q", "Quit"),
-                ]
-            } else {
-                vec![
-                    ("Enter", "Connect"),
-                    ("m", mode_desc),
-                    ("K", "Shield"),
-                    ("f", "Flows"),
-                    (":", "Cmd"),
-                    ("?", "Help"),
-                    ("q", "Quit"),
-                ]
-            };
-
-            let mut spans = vec![Span::raw(" ")];
-            for (k, d) in hints {
-                spans.push(Span::styled(
-                    format!(" {k} "),
-                    Style::new().fg(p.accent).bg(p.surface).bold(),
-                ));
-                spans.push(Span::styled(format!(" {d}  "), Style::new().fg(p.fg_dim)));
-            }
-            f.render_widget(Paragraph::new(Line::from(spans)), a);
-        }
-    }
-}
-
-#[cfg(all(test, unix))]
-mod cpu_and_tty_tests {
-    use super::*;
-    use std::ffi::CStr;
-
-    fn open_test_pty() -> Option<(RawFd, RawFd)> {
-        unsafe {
-            let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
-            if master < 0 {
-                return None;
-            }
-            if libc::grantpt(master) != 0 || libc::unlockpt(master) != 0 {
-                libc::close(master);
-                return None;
-            }
-            let ptr = libc::ptsname(master);
-            if ptr.is_null() {
-                libc::close(master);
-                return None;
-            }
-            let slave_path = CStr::from_ptr(ptr);
-            let slave = libc::open(slave_path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
-            if slave < 0 {
-                libc::close(master);
-                return None;
-            }
-            let mut term: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(slave, &mut term) == 0 {
-                libc::cfmakeraw(&mut term);
-                let _ = libc::tcsetattr(slave, libc::TCSANOW, &term);
-            }
-            Some((master, slave))
-        }
-    }
-
-    #[test]
-    fn test_fd_hung_up_detects_closed_peer() {
-        let mut fds = [0i32; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let (read_fd, write_fd) = (fds[0], fds[1]);
-        assert!(!fd_hung_up(read_fd));
-        unsafe { libc::close(write_fd) };
-        assert!(fd_hung_up(read_fd));
-        unsafe { libc::close(read_fd) };
-    }
-
-    #[test]
-    fn test_probe_tty_input_on_live_and_closed_pty() {
-        let Some((master, slave)) = open_test_pty() else {
-            return;
-        };
-
-        assert_eq!(probe_tty_input(slave), TtyInputState::Idle);
-
-        let key = *b"x";
-        let written =
-            unsafe { libc::write(master, key.as_ptr() as *const libc::c_void, key.len()) };
-        assert_eq!(written, 1);
-        assert_eq!(probe_tty_input(slave), TtyInputState::Ready);
-
-        let mut buf = [0u8; 4];
-        let read = unsafe { libc::read(slave, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        assert_eq!(read, 1);
-        assert_eq!(probe_tty_input(slave), TtyInputState::Idle);
-
-        // Closing PTY master must immediately report Disconnected so crossterm never spins at 100% CPU
-        unsafe { libc::close(master) };
-        assert_eq!(probe_tty_input(slave), TtyInputState::Disconnected);
-        assert!(fd_hung_up(slave));
-        unsafe { libc::close(slave) };
-    }
-
-    #[test]
-    fn test_wake_pipe_wakes_poll_immediately_and_drains() {
-        let wake = WakePipe::new(false).expect("pipe");
-        let mut pfd = libc::pollfd {
-            fd: wake.read_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
-
-        wake.wake();
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 50) }, 1);
-        assert_ne!(pfd.revents & libc::POLLIN, 0);
-
-        wake.drain();
-        pfd.revents = 0;
-        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
-    }
-
-    #[test]
-    fn test_next_wait_timeout_cuts_idle_wakeups() {
-        let mut app = App::new();
-        app.pending.clear();
-        app.busy = None;
-        app.session = None;
-        app.toast = None;
-        app.show_flows = false;
-        app.show_log = false;
-
-        assert_eq!(next_wait_timeout(&app, true), Duration::from_millis(90));
-        assert_eq!(next_wait_timeout(&app, false), Duration::from_millis(5000));
-        app.show_flows = true;
-        assert_eq!(next_wait_timeout(&app, false), Duration::from_millis(1000));
-    }
-}
+pub(crate) use super::view::draw;

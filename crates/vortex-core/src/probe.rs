@@ -1,11 +1,11 @@
-use crate::model::{format_host_port, parse_host_port, CoreEngine, Profile, ProfilePayloadKind};
+use crate::model::{CoreEngine, Profile, ProfilePayloadKind, format_host_port, parse_host_port};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
@@ -94,7 +94,7 @@ impl NodeMetrics {
         let valid: Vec<f64> = self
             .rtt_history
             .iter()
-            .filter_map(|&x| x.map(|v| v as f64))
+            .filter_map(|&x| x.map(f64::from))
             .collect();
         if valid.len() < 2 {
             return 0.0;
@@ -116,7 +116,7 @@ impl NodeMetrics {
 
     /// Computes overall node quality score (lower is better; heavy penalty for loss).
     pub fn score(&self, weights: &ScoringWeights) -> f64 {
-        let rtt = self.median_rtt().unwrap_or(3000) as f64;
+        let rtt = f64::from(self.median_rtt().unwrap_or(3000));
         let jitter = self.jitter_stddev();
         let loss = self.packet_loss_rate();
 
@@ -126,15 +126,7 @@ impl NodeMetrics {
     }
 }
 
-fn is_safe_host_or_sni(s: &str) -> bool {
-    let trimmed = s.trim();
-    !trimmed.is_empty()
-        && !trimmed.starts_with('-')
-        && trimmed.len() <= 255
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'_'))
-}
+pub use crate::net::is_safe_host_or_sni;
 
 /// Measures TCP handshake latency to the server endpoint with a timeout (IPv6-safe).
 pub async fn probe_tcp_connect(server: &str, default_port: u16, timeout: Duration) -> Option<u32> {
@@ -165,25 +157,25 @@ pub async fn probe_real_delay(
     target_url: &str,
     timeout: Duration,
 ) -> Option<u32> {
-    let mut cmd = std::process::Command::new("curl");
-    cmd.args([
-        "-fsSL",
-        "-o",
-        "/dev/null",
-        "-w",
-        "%{time_total}",
-        "--max-time",
-        &timeout.as_secs().max(2).to_string(),
-    ]);
-    if let Some(proxy) = proxy_addr {
-        cmd.args(["-x", proxy]);
+    let parsed = url::Url::parse(target_url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
     }
-    cmd.arg("--").arg(target_url);
+    let url_owned = parsed.to_string();
+    let proxy_owned = proxy_addr.map(str::to_string);
+    let max_t = timeout.max(Duration::from_secs(2));
 
-    let output = tokio::task::spawn_blocking(move || cmd.output())
-        .await
-        .ok()?
-        .ok()?;
+    let output = tokio::task::spawn_blocking(move || {
+        let mut req = crate::http::HttpRequest::get(&url_owned);
+        req.timeout = max_t;
+        req.proxy = proxy_owned.as_deref();
+        req.discard_body = true;
+        req.write_out = Some("%{time_total}");
+        req.send()
+    })
+    .await
+    .ok()?
+    .ok()?;
     if output.status.success() {
         let s = String::from_utf8_lossy(&output.stdout);
         let secs: f64 = s.trim().parse().ok()?;
@@ -363,7 +355,7 @@ pub async fn probe_singbox_batch(
     let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
         return results;
     };
-    let clash_port = listener.local_addr().map(|a| a.port()).unwrap_or(19091);
+    let clash_port = listener.local_addr().map_or(19091, |a| a.port());
     drop(listener);
 
     let seq = BATCH_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -380,8 +372,7 @@ pub async fn probe_singbox_batch(
     };
 
     let secret = crate::crypto::generate_secure_token()
-        .map(|z| z.to_string())
-        .unwrap_or_else(|_| format!("vortex-probe-{seq}"));
+        .map_or_else(|_| format!("vortex-probe-{seq}"), |z| z.to_string());
     let conf_path = tmp_dir.join("probe.json");
     let cfg = crate::backends::SingBoxBackend::build_probe_config(outbounds, clash_port, &secret);
     if crate::crypto::atomic_write_mode(
@@ -477,7 +468,7 @@ pub fn load_metrics_map() -> HashMap<String, NodeMetrics> {
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-pub fn save_metrics_map(map: &HashMap<String, NodeMetrics>) -> anyhow::Result<()> {
+pub fn save_metrics_map(map: &HashMap<String, NodeMetrics>) -> crate::error::Result<()> {
     let p = default_metrics_path();
     let json = serde_json::to_string_pretty(map)?;
     crate::crypto::atomic_write_mode(&p, json.as_bytes(), 0o600)?;
@@ -512,10 +503,7 @@ pub fn select_best_node<'a>(
             let mut scored: Vec<(&Profile, f64)> = profiles
                 .iter()
                 .map(|p| {
-                    let sc = metrics_map
-                        .get(&p.id)
-                        .map(|m| m.score(weights))
-                        .unwrap_or(999.0);
+                    let sc = metrics_map.get(&p.id).map_or(999.0, |m| m.score(weights));
                     (p, sc)
                 })
                 .collect();
@@ -552,8 +540,7 @@ pub fn select_best_node<'a>(
 pub fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Computes backoff duration with exponential factor and jitter (overflow-safe).

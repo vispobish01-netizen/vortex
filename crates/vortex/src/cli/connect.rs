@@ -1,11 +1,11 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::{
     os::unix::process::CommandExt,
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
 };
 use vortex_core::ipc::{IpcRequest, IpcResponse};
-use vortex_core::{ping, storage, store, tunnel};
+use vortex_core::{ping, storage, tunnel};
 
 use super::get_ipc;
 use super::notify::{send_notification, which_exists};
@@ -24,33 +24,32 @@ pub fn handle_best() -> Result<()> {
         bail!("no profiles yet — run `vortex add <link>`");
     }
 
-    if let Some(client) = get_ipc() {
-        if let Ok(IpcResponse::Probe(results)) =
+    if let Some(client) = get_ipc()
+        && let Ok(IpcResponse::Probe(results)) =
             client.request_sync(&IpcRequest::RunProbe { profile_id: None })
-        {
-            let res_map: std::collections::HashMap<_, _> = results
-                .into_iter()
-                .map(|r| (r.profile_id, (r.rtt_ms, r.real_delay_ms)))
-                .collect();
+    {
+        let res_map: std::collections::HashMap<_, _> = results
+            .into_iter()
+            .map(|r| (r.profile_id, (r.rtt_ms, r.real_delay_ms)))
+            .collect();
 
-            let mut scored: Vec<(&store::Profile, u32)> = profiles
-                .iter()
-                .filter_map(|p| {
-                    let (lat, real) = res_map.get(&p.id).cloned().unwrap_or((None, None));
-                    let score = real.or(lat)?;
-                    Some((p, score))
-                })
-                .collect();
+        let mut scored: Vec<(&vortex_core::model::Profile, u32)> = profiles
+            .iter()
+            .filter_map(|p| {
+                let (lat, real) = res_map.get(&p.id).copied().unwrap_or((None, None));
+                let score = real.or(lat)?;
+                Some((p, score))
+            })
+            .collect();
 
-            scored.sort_by_key(|(_, s)| *s);
-            for (p, s) in scored.iter().take(5) {
-                let flag = detect_country_flag(&p.name);
-                println!("{:>4} ms  {flag} [{:<5}] {}", s, p.kind.tag(), p.name);
-            }
+        scored.sort_by_key(|(_, s)| *s);
+        for (p, s) in scored.iter().take(5) {
+            let flag = detect_country_flag(&p.name);
+            println!("{:>4} ms  {flag} [{:<5}] {}", s, p.kind.tag(), p.name);
+        }
 
-            if let Some((best, _)) = scored.first() {
-                return connect_profile(best);
-            }
+        if let Some((best, _)) = scored.first() {
+            return connect_profile(best);
         }
     }
 
@@ -101,13 +100,13 @@ pub fn reexec_sudo(args: &[String], force_direct: bool) -> Result<()> {
     bail!("could not run sudo: {err}");
 }
 
-pub fn connect_cli(p: &store::Profile) -> Result<()> {
+pub fn connect_cli(p: &vortex_core::model::Profile) -> Result<()> {
     let s = tunnel::connect(p)?;
     println!("connected: {} ({})", s.name, s.kind.tag());
     Ok(())
 }
 
-pub fn connect_profile(p: &store::Profile) -> Result<()> {
+pub fn connect_profile(p: &vortex_core::model::Profile) -> Result<()> {
     if let Some(client) = get_ipc() {
         let req = IpcRequest::Connect {
             profile_id: p.id.clone(),
@@ -132,7 +131,7 @@ pub fn connect_profile(p: &store::Profile) -> Result<()> {
                     || e_lower.contains("root")
                     || e_lower.contains("operation not permitted")
                     || e_lower.contains("permission denied"))
-                    && unsafe { libc::geteuid() != 0 }
+                    && !vortex_core::net::is_root()
                     && !storage::get_mode_preference().is_proxy()
                 {
                     return reexec_sudo(&["up".into(), p.id.clone()], true);
@@ -143,7 +142,7 @@ pub fn connect_profile(p: &store::Profile) -> Result<()> {
         }
     }
 
-    if unsafe { libc::geteuid() } != 0 && !storage::get_mode_preference().is_proxy() {
+    if !vortex_core::net::is_root() && !storage::get_mode_preference().is_proxy() {
         let preflight = vortex_core::privilege::run_preflight_check();
         let caps_ok =
             preflight.singbox_has_caps || (!preflight.singbox_found && preflight.xray_has_caps);
@@ -190,13 +189,9 @@ pub fn handle_down() -> Result<()> {
         return Ok(());
     }
 
-    let is_proxy_sess = sess
-        .as_ref()
-        .map(|s| s.iface.contains(':'))
-        .unwrap_or(false)
-        && !has_tun;
+    let is_proxy_sess = sess.as_ref().is_some_and(|s| s.iface.contains(':')) && !has_tun;
 
-    if !is_proxy_sess && unsafe { libc::geteuid() } != 0 {
+    if !is_proxy_sess && !vortex_core::net::is_root() {
         let preflight = vortex_core::privilege::run_preflight_check();
         if !preflight.can_sudo_passwordless {
             return reexec_sudo(&["down".into()], true);
@@ -230,20 +225,20 @@ pub fn handle_toggle() -> Result<()> {
         if all.is_empty() {
             bail!("no profiles imported yet — use `vortex add <link>`");
         }
-        let target_profile =
-            match store::last().and_then(|id| all.iter().find(|p| p.id == id).cloned()) {
-                Some(p) => p,
-                None => {
-                    let ranked = ping::measure_all(all);
-                    match ranked
-                        .into_iter()
-                        .find(|(_, r)| matches!(r, ping::Ping::Ms(_)))
-                    {
-                        Some((p, _)) => p,
-                        None => bail!("no reachable profile available to connect"),
-                    }
-                }
-            };
+        let target_profile = if let Some(p) =
+            storage::last().and_then(|id| all.iter().find(|p| p.id == id).cloned())
+        {
+            p
+        } else {
+            let ranked = ping::measure_all(all);
+            match ranked
+                .into_iter()
+                .find(|(_, r)| matches!(r, ping::Ping::Ms(_)))
+            {
+                Some((p, _)) => p,
+                None => bail!("no reachable profile available to connect"),
+            }
+        };
 
         connect_profile(&target_profile)
     }
@@ -346,12 +341,12 @@ pub fn handle_pick(args: &[String]) -> Result<()> {
             if selected.is_empty() {
                 return Ok(());
             }
-            if let Some(num_str) = selected.split('.').next() {
-                if let Ok(idx) = num_str.trim().parse::<usize>() {
-                    if idx >= 1 && idx <= all.len() {
-                        return connect_profile(&all[idx - 1]);
-                    }
-                }
+            if let Some(num_str) = selected.split('.').next()
+                && let Ok(idx) = num_str.trim().parse::<usize>()
+                && idx >= 1
+                && idx <= all.len()
+            {
+                return connect_profile(&all[idx - 1]);
             }
             let p = find(&selected)?;
             return connect_profile(&p);
@@ -468,6 +463,11 @@ pub fn handle_exec(args: &[String]) -> Result<()> {
     };
 
     EXEC_INTERRUPTED.store(false, Ordering::SeqCst);
+    // SAFETY: `handle_exec_signal` only sets an `AtomicBool` (async-signal-safe).
+    #[expect(
+        unsafe_code,
+        reason = "install SIGINT/SIGTERM handler for child cleanup"
+    )]
     unsafe {
         libc::signal(
             libc::SIGINT,

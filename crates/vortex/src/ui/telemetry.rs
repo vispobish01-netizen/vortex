@@ -1,10 +1,16 @@
-use super::*;
-use crate::cli::status::detect_country_flag;
-use ratatui::{prelude::*, widgets::*};
+use super::{
+    App, SPIN, display_width, draw_rtt_braille, draw_traffic_braille, flows_table, fmt_bytes,
+    fmt_dur, fmt_rate, hrule, kind_color, kv_row, meter_bar, ms_color, pal, panel, trunc,
+};
+use crate::fmt::detect_country_flag;
+use ratatui::{
+    prelude::*,
+    widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap},
+};
+use vortex_core::model::Kind;
 use vortex_core::model::{CoreEngine, OperationalMode};
 use vortex_core::ping::Ping;
 use vortex_core::probe::SelectionMode;
-use vortex_core::store::{self, Kind};
 use vortex_core::tunnel;
 
 pub(crate) fn header(f: &mut Frame, a: Rect, app: &mut App) {
@@ -131,7 +137,7 @@ pub(crate) fn header(f: &mut Frame, a: Rect, app: &mut App) {
                     format!("sing-box + Xray {xray_ver}")
                 }
             }
-            Some("xray") | Some("xray-bridge") => {
+            Some("xray" | "xray-bridge") => {
                 if xray_ver.is_empty() {
                     "Xray-core".to_string()
                 } else {
@@ -374,9 +380,10 @@ pub(crate) fn info(f: &mut Frame, area: Rect, app: &mut App) {
         Some(s) => app.profiles.iter().find(|pr| pr.id == s.id).or(sel),
         None => sel,
     };
-    let transport_str = cur_p
-        .map(|pr| pr.display_transport())
-        .unwrap_or_else(|| "—".to_string());
+    let transport_str = cur_p.map_or_else(
+        || "—".to_string(),
+        vortex_core::model::Profile::display_transport,
+    );
     let (sec_str, is_warn_sec) = if let Some(pr) = cur_p {
         let s_disp = pr.display_security();
         let is_warn = pr.security == vortex_core::model::Security::None;
@@ -424,234 +431,232 @@ pub(crate) fn info(f: &mut Frame, area: Rect, app: &mut App) {
     ])
     .split(inner);
 
-    match &app.session {
-        Some(s) => {
-            let sec = cur_p
-                .map(|pr| pr.display_security())
-                .unwrap_or_else(|| "TLS 1.3".into());
-            let cipher_tag = if sec.to_ascii_lowercase().contains("reality") {
-                "REALITY · TLS 1.3"
-            } else if s.kind == Kind::Hy2 || s.kind == Kind::Tuic {
-                "QUIC · TLS 1.3"
-            } else if sec.to_ascii_lowercase().contains("tls") {
-                "TLS 1.3"
-            } else {
-                "AEAD"
-            };
-            f.render_widget(
-                Paragraph::new(route_pipeline(
-                    &s.iface,
-                    &s.name,
-                    cipher_tag,
-                    &app.ip,
-                    top_rows[0].width as usize,
-                )),
-                top_rows[0],
-            );
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    hrule(top_rows[1].width as usize),
-                    Style::new().fg(p.border),
-                )),
-                top_rows[1],
-            );
+    if let Some(s) = &app.session {
+        let sec = cur_p.map_or_else(
+            || "TLS 1.3".into(),
+            vortex_core::model::Profile::display_security,
+        );
+        let cipher_tag = if sec.to_ascii_lowercase().contains("reality") {
+            "REALITY · TLS 1.3"
+        } else if s.kind == Kind::Hy2 || s.kind == Kind::Tuic {
+            "QUIC · TLS 1.3"
+        } else if sec.to_ascii_lowercase().contains("tls") {
+            "TLS 1.3"
+        } else {
+            "AEAD"
+        };
+        f.render_widget(
+            Paragraph::new(route_pipeline(
+                &s.iface,
+                &s.name,
+                cipher_tag,
+                &app.ip,
+                top_rows[0].width as usize,
+            )),
+            top_rows[0],
+        );
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                hrule(top_rows[1].width as usize),
+                Style::new().fg(p.border),
+            )),
+            top_rows[1],
+        );
 
-            let cols = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)])
-                .split(top_rows[2]);
-            let lw = (cols[0].width as usize).saturating_sub(12).max(8);
-            let rw = (cols[1].width as usize).saturating_sub(12).max(8);
+        let cols = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)])
+            .split(top_rows[2]);
+        let lw = (cols[0].width as usize).saturating_sub(12).max(8);
+        let rw = (cols[1].width as usize).saturating_sub(12).max(8);
 
-            let left_kv = vec![
-                kv_row("Target", trunc(&name, lw).into_owned(), p.fg_bright, 9),
-                kv_row(
-                    "Protocol",
-                    format!("{} · {transport_str}", s.kind.tag()),
-                    kind_color(s.kind),
-                    9,
-                ),
-                kv_row(
-                    "Security",
-                    if is_warn_sec {
-                        format!("⚠ {sec_str}")
-                    } else {
-                        sec_str.clone()
-                    },
-                    if is_warn_sec { p.yellow } else { p.cyan },
-                    9,
-                ),
-                kv_row("Endpoint", trunc(&ep_str, lw).into_owned(), p.fg, 9),
-            ];
-            let right_kv = vec![
-                kv_row(
-                    "Exit IP",
-                    if app.ip.is_empty() {
-                        "resolving…".to_string()
-                    } else {
-                        trunc(&app.ip, rw).into_owned()
-                    },
-                    p.green,
-                    8,
-                ),
-                kv_row(
-                    "Latency",
-                    match app.rtt {
-                        Some(ms) => format!("{ms} ms"),
-                        None => "probing…".to_string(),
-                    },
-                    app.rtt.map(ms_color).unwrap_or(p.fg_dim),
-                    8,
-                ),
-                kv_row(
-                    "Uptime",
-                    fmt_dur(tunnel::now().saturating_sub(s.since)),
-                    p.fg,
-                    8,
-                ),
-                kv_row(
-                    "Shield",
-                    if app.shield_armed {
-                        "Armed (kill-switch)"
-                    } else {
-                        "Off"
-                    },
-                    if app.shield_armed { p.green } else { p.fg_dim },
-                    8,
-                ),
-            ];
-            f.render_widget(Paragraph::new(left_kv), cols[0]);
-            f.render_widget(Paragraph::new(right_kv), cols[1]);
+        let left_kv = vec![
+            kv_row("Target", trunc(&name, lw).into_owned(), p.fg_bright, 9),
+            kv_row(
+                "Protocol",
+                format!("{} · {transport_str}", s.kind.tag()),
+                kind_color(s.kind),
+                9,
+            ),
+            kv_row(
+                "Security",
+                if is_warn_sec {
+                    format!("⚠ {sec_str}")
+                } else {
+                    sec_str.clone()
+                },
+                if is_warn_sec { p.yellow } else { p.cyan },
+                9,
+            ),
+            kv_row("Endpoint", trunc(&ep_str, lw).into_owned(), p.fg, 9),
+        ];
+        let right_kv = vec![
+            kv_row(
+                "Exit IP",
+                if app.ip.is_empty() {
+                    "resolving…".to_string()
+                } else {
+                    trunc(&app.ip, rw).into_owned()
+                },
+                p.green,
+                8,
+            ),
+            kv_row(
+                "Latency",
+                match app.rtt {
+                    Some(ms) => format!("{ms} ms"),
+                    None => "probing…".to_string(),
+                },
+                app.rtt.map_or(p.fg_dim, ms_color),
+                8,
+            ),
+            kv_row(
+                "Uptime",
+                fmt_dur(tunnel::now().saturating_sub(s.since)),
+                p.fg,
+                8,
+            ),
+            kv_row(
+                "Shield",
+                if app.shield_armed {
+                    "Armed (kill-switch)"
+                } else {
+                    "Off"
+                },
+                if app.shield_armed { p.green } else { p.fg_dim },
+                8,
+            ),
+        ];
+        f.render_widget(Paragraph::new(left_kv), cols[0]);
+        f.render_widget(Paragraph::new(right_kv), cols[1]);
 
-            let foot_line = if is_warn_sec {
-                Line::from(vec![
-                    Span::styled(" ⚠ ", Style::new().fg(p.yellow).bold()),
-                    Span::styled(
-                        "Unencrypted transport — TLS or Reality recommended",
-                        Style::new().fg(p.yellow),
-                    ),
-                ])
-            } else {
-                Line::from(vec![
-                    Span::styled(" Space ", Style::new().fg(p.accent).bg(p.surface).bold()),
-                    Span::styled(" Disconnect  ", Style::new().fg(p.fg_dim)),
-                    Span::styled(" f ", Style::new().fg(p.accent).bg(p.surface).bold()),
-                    Span::styled(" Flows  ", Style::new().fg(p.fg_dim)),
-                    Span::styled(" w ", Style::new().fg(p.accent).bg(p.surface).bold()),
-                    Span::styled(" Speed  ", Style::new().fg(p.fg_dim)),
-                    Span::styled(" L ", Style::new().fg(p.accent).bg(p.surface).bold()),
-                    Span::styled(" Leaks", Style::new().fg(p.fg_dim)),
-                ])
-            };
-            f.render_widget(Paragraph::new(foot_line), top_rows[3]);
-        }
-        None => {
-            let banner = Line::from(vec![
-                Span::styled(" DIRECT ", Style::new().fg(p.yellow).bg(p.surface).bold()),
+        let foot_line = if is_warn_sec {
+            Line::from(vec![
+                Span::styled(" ⚠ ", Style::new().fg(p.yellow).bold()),
                 Span::styled(
-                    " Traffic is not tunneled · press ",
-                    Style::new().fg(p.fg_dim),
+                    "Unencrypted transport — TLS or Reality recommended",
+                    Style::new().fg(p.yellow),
                 ),
-                Span::styled("Enter", Style::new().fg(p.accent).bold()),
-                Span::styled(" to connect", Style::new().fg(p.fg_dim)),
-            ]);
-            f.render_widget(Paragraph::new(banner), top_rows[0]);
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    hrule(top_rows[1].width as usize),
-                    Style::new().fg(p.border),
-                )),
-                top_rows[1],
-            );
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled(" Space ", Style::new().fg(p.accent).bg(p.surface).bold()),
+                Span::styled(" Disconnect  ", Style::new().fg(p.fg_dim)),
+                Span::styled(" f ", Style::new().fg(p.accent).bg(p.surface).bold()),
+                Span::styled(" Flows  ", Style::new().fg(p.fg_dim)),
+                Span::styled(" w ", Style::new().fg(p.accent).bg(p.surface).bold()),
+                Span::styled(" Speed  ", Style::new().fg(p.fg_dim)),
+                Span::styled(" L ", Style::new().fg(p.accent).bg(p.surface).bold()),
+                Span::styled(" Leaks", Style::new().fg(p.fg_dim)),
+            ])
+        };
+        f.render_widget(Paragraph::new(foot_line), top_rows[3]);
+    } else {
+        let banner = Line::from(vec![
+            Span::styled(" DIRECT ", Style::new().fg(p.yellow).bg(p.surface).bold()),
+            Span::styled(
+                " Traffic is not tunneled · press ",
+                Style::new().fg(p.fg_dim),
+            ),
+            Span::styled("Enter", Style::new().fg(p.accent).bold()),
+            Span::styled(" to connect", Style::new().fg(p.fg_dim)),
+        ]);
+        f.render_widget(Paragraph::new(banner), top_rows[0]);
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                hrule(top_rows[1].width as usize),
+                Style::new().fg(p.border),
+            )),
+            top_rows[1],
+        );
 
-            let cols = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)])
-                .split(top_rows[2]);
-            let lw = (cols[0].width as usize).saturating_sub(12).max(8);
-            let id = sel.map(|pr| pr.id.as_str()).unwrap_or("");
-            let engine_desc = match cur_p.map(|pr| pr.effective_engine()) {
-                Some(CoreEngine::Xray) => "sing-box + Xray",
-                _ => "sing-box",
-            };
-            let left_kv = vec![
-                kv_row("Target", trunc(&name, lw).into_owned(), p.fg_bright, 9),
-                kv_row(
-                    "Protocol",
-                    format!("{} · {transport_str}", kind.tag()),
-                    kind_color(kind),
-                    9,
-                ),
-                kv_row(
-                    "Security",
-                    if is_warn_sec {
-                        format!("⚠ {sec_str}")
-                    } else {
-                        sec_str.clone()
-                    },
-                    if is_warn_sec { p.yellow } else { p.cyan },
-                    9,
-                ),
-                kv_row("Endpoint", trunc(&ep_str, lw).into_owned(), p.fg, 9),
-            ];
-            let right_kv = vec![
-                kv_row(
-                    "Probe RTT",
-                    match app.pings.get(id) {
-                        Some(Ping::Ms(ms)) => format!("{ms} ms"),
-                        Some(Ping::Timeout) => "timeout".to_string(),
-                        None => "not tested".to_string(),
-                    },
-                    match app.pings.get(id) {
-                        Some(Ping::Ms(ms)) => ms_color(*ms),
-                        Some(Ping::Timeout) => p.red,
-                        None => p.fg_dim,
-                    },
-                    9,
-                ),
-                kv_row("Engine", engine_desc, p.cyan, 9),
-                kv_row(
-                    "Mode",
-                    if app.op_mode.is_proxy() {
-                        "Proxy (:1080)"
-                    } else {
-                        "Tunnel (vx0)"
-                    },
-                    if app.op_mode.is_proxy() {
-                        p.yellow
-                    } else {
-                        p.cyan
-                    },
-                    9,
-                ),
-                kv_row(
-                    "Shield",
-                    if app.shield_armed { "Auto-arm" } else { "Off" },
-                    if app.shield_armed { p.green } else { p.fg_dim },
-                    9,
-                ),
-            ];
-            f.render_widget(Paragraph::new(left_kv), cols[0]);
-            f.render_widget(Paragraph::new(right_kv), cols[1]);
+        let cols = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)])
+            .split(top_rows[2]);
+        let lw = (cols[0].width as usize).saturating_sub(12).max(8);
+        let id = sel.map_or("", |pr| pr.id.as_str());
+        let engine_desc = match cur_p.map(vortex_core::model::Profile::effective_engine) {
+            Some(CoreEngine::Xray) => "sing-box + Xray",
+            _ => "sing-box",
+        };
+        let left_kv = vec![
+            kv_row("Target", trunc(&name, lw).into_owned(), p.fg_bright, 9),
+            kv_row(
+                "Protocol",
+                format!("{} · {transport_str}", kind.tag()),
+                kind_color(kind),
+                9,
+            ),
+            kv_row(
+                "Security",
+                if is_warn_sec {
+                    format!("⚠ {sec_str}")
+                } else {
+                    sec_str.clone()
+                },
+                if is_warn_sec { p.yellow } else { p.cyan },
+                9,
+            ),
+            kv_row("Endpoint", trunc(&ep_str, lw).into_owned(), p.fg, 9),
+        ];
+        let right_kv = vec![
+            kv_row(
+                "Probe RTT",
+                match app.pings.get(id) {
+                    Some(Ping::Ms(ms)) => format!("{ms} ms"),
+                    Some(Ping::Timeout) => "timeout".to_string(),
+                    None => "not tested".to_string(),
+                },
+                match app.pings.get(id) {
+                    Some(Ping::Ms(ms)) => ms_color(*ms),
+                    Some(Ping::Timeout) => p.red,
+                    None => p.fg_dim,
+                },
+                9,
+            ),
+            kv_row("Engine", engine_desc, p.cyan, 9),
+            kv_row(
+                "Mode",
+                if app.op_mode.is_proxy() {
+                    "Proxy (:1080)"
+                } else {
+                    "Tunnel (vx0)"
+                },
+                if app.op_mode.is_proxy() {
+                    p.yellow
+                } else {
+                    p.cyan
+                },
+                9,
+            ),
+            kv_row(
+                "Shield",
+                if app.shield_armed { "Auto-arm" } else { "Off" },
+                if app.shield_armed { p.green } else { p.fg_dim },
+                9,
+            ),
+        ];
+        f.render_widget(Paragraph::new(left_kv), cols[0]);
+        f.render_widget(Paragraph::new(right_kv), cols[1]);
 
-            let action_bar = if is_warn_sec {
-                Line::from(vec![
-                    Span::styled(" ⚠ ", Style::new().fg(p.yellow).bold()),
-                    Span::styled(
-                        "No TLS/Reality encryption on this node",
-                        Style::new().fg(p.yellow),
-                    ),
-                ])
-            } else {
-                Line::from(vec![
-                    Span::styled(" Enter ", Style::new().fg(p.accent_fg).bg(p.accent).bold()),
-                    Span::styled(" Connect  ", Style::new().fg(p.fg_dim)),
-                    Span::styled(" t ", Style::new().fg(p.accent).bg(p.surface).bold()),
-                    Span::styled(" Ping  ", Style::new().fg(p.fg_dim)),
-                    Span::styled(" i ", Style::new().fg(p.accent).bg(p.surface).bold()),
-                    Span::styled(" Recon  ", Style::new().fg(p.fg_dim)),
-                    Span::styled(" s ", Style::new().fg(p.accent).bg(p.surface).bold()),
-                    Span::styled(" QR", Style::new().fg(p.fg_dim)),
-                ])
-            };
-            f.render_widget(Paragraph::new(action_bar), top_rows[3]);
-        }
+        let action_bar = if is_warn_sec {
+            Line::from(vec![
+                Span::styled(" ⚠ ", Style::new().fg(p.yellow).bold()),
+                Span::styled(
+                    "No TLS/Reality encryption on this node",
+                    Style::new().fg(p.yellow),
+                ),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled(" Enter ", Style::new().fg(p.accent_fg).bg(p.accent).bold()),
+                Span::styled(" Connect  ", Style::new().fg(p.fg_dim)),
+                Span::styled(" t ", Style::new().fg(p.accent).bg(p.surface).bold()),
+                Span::styled(" Ping  ", Style::new().fg(p.fg_dim)),
+                Span::styled(" i ", Style::new().fg(p.accent).bg(p.surface).bold()),
+                Span::styled(" Recon  ", Style::new().fg(p.fg_dim)),
+                Span::styled(" s ", Style::new().fg(p.accent).bg(p.surface).bold()),
+                Span::styled(" QR", Style::new().fg(p.fg_dim)),
+            ])
+        };
+        f.render_widget(Paragraph::new(action_bar), top_rows[3]);
     }
 
     // ── Bottom-right pane: Flows / Live Braille Traffic+RTT Graphs / Selected Node Parameters
@@ -693,10 +698,9 @@ pub(crate) fn info(f: &mut Frame, area: Rect, app: &mut App) {
 
         let dn = app.down.last().copied().unwrap_or(0);
         let upn = app.up.last().copied().unwrap_or(0);
-        let tot = app
-            .last
-            .map(|(r, t)| (r.saturating_sub(app.base.0), t.saturating_sub(app.base.1)))
-            .unwrap_or((0, 0));
+        let tot = app.last.map_or((0, 0), |(r, t)| {
+            (r.saturating_sub(app.base.0), t.saturating_sub(app.base.1))
+        });
 
         let mut constraints = vec![Constraint::Length(1), Constraint::Length(1)];
         if split_opt.is_some() {
@@ -803,7 +807,7 @@ pub(crate) fn info(f: &mut Frame, area: Rect, app: &mut App) {
         let inner = blk.inner(parts[1]).inner(Margin::new(1, 0));
         f.render_widget(blk, parts[1]);
 
-        let details = sel.map(store::details).unwrap_or_default();
+        let details = sel.map(crate::desktop::details).unwrap_or_default();
         let val_w = (inner.width as usize).saturating_sub(16).max(10);
         let mut lines: Vec<Line> = details
             .into_iter()

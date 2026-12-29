@@ -1,206 +1,11 @@
 use anyhow::Result;
 use vortex_core::ipc::{IpcRequest, IpcResponse};
 use vortex_core::model::OperationalMode;
-use vortex_core::{ping, shield, storage, tunnel};
+use vortex_core::{shield, storage, tunnel};
 
 use super::get_ipc;
 
-pub fn fmt_ping(r: ping::Ping) -> String {
-    match r {
-        ping::Ping::Ms(m) => format!("{m:>5} ms"),
-        ping::Ping::Timeout => "  timeout".into(),
-    }
-}
-
-pub fn trunc_str(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let truncated: String = s.chars().take(max.saturating_sub(1)).collect();
-        format!("{truncated}…")
-    }
-}
-
-/// Detects a country flag emoji from an existing leading flag or country/city keyword/ISO code.
-/// Two-letter ISO codes are matched strictly as standalone tokens (split on non-alphanumeric
-/// boundaries) so ordinary English words like `"Node"`, `"Default"`, `"Server"`, `"Auto"`,
-/// `"Free"`, `"China"`, or `"Ireland"` never trigger false-positive flags.
-pub fn detect_country_flag(name: &str) -> String {
-    let trimmed = name.trim();
-    let mut chars = trimmed.chars();
-    if let (Some(c1), Some(c2)) = (chars.next(), chars.next()) {
-        if ('\u{1F1E6}'..='\u{1F1FF}').contains(&c1) && ('\u{1F1E6}'..='\u{1F1FF}').contains(&c2) {
-            let mut flag_str = String::new();
-            flag_str.push(c1);
-            flag_str.push(c2);
-            return flag_str;
-        }
-    }
-
-    let lower = trimmed.to_lowercase();
-    // Tokenize on non-alphanumeric delimiters; also strip trailing digits (e.g. `de01` -> `de`)
-    let tokens: Vec<String> = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .flat_map(|t| {
-            let alpha = t.trim_end_matches(|c: char| c.is_ascii_digit());
-            if !alpha.is_empty() && alpha != t {
-                vec![t.to_string(), alpha.to_string()]
-            } else {
-                vec![t.to_string()]
-            }
-        })
-        .collect();
-
-    let has_code = |code: &str| tokens.iter().any(|t| t == code);
-
-    // 1. Full country / city keywords first (unambiguous)
-    let flag = if lower.contains("germany")
-        || lower.contains("frankfurt")
-        || lower.contains("berlin")
-    {
-        "🇩🇪"
-    } else if lower.contains("united states")
-        || lower.contains("america")
-        || lower.contains("ashburn")
-        || lower.contains("los angeles")
-        || lower.contains("new york")
-        || lower.contains("chicago")
-        || lower.contains("miami")
-        || lower.contains("seattle")
-        || lower.contains("dallas")
-    {
-        "🇺🇸"
-    } else if lower.contains("netherlands") || lower.contains("amsterdam") {
-        "🇳🇱"
-    } else if lower.contains("france") || lower.contains("paris") {
-        "🇫🇷"
-    } else if lower.contains("united kingdom")
-        || lower.contains("london")
-        || lower.contains("england")
-    {
-        "🇬🇧"
-    } else if lower.contains("turkey") || lower.contains("istanbul") {
-        "🇹🇷"
-    } else if lower.contains("singapore") {
-        "🇸🇬"
-    } else if lower.contains("japan") || lower.contains("tokyo") || lower.contains("osaka") {
-        "🇯🇵"
-    } else if lower.contains("canada") || lower.contains("toronto") || lower.contains("montreal") {
-        "🇨🇦"
-    } else if lower.contains("finland") || lower.contains("helsinki") {
-        "🇫🇮"
-    } else if lower.contains("sweden") || lower.contains("stockholm") {
-        "🇸🇪"
-    } else if lower.contains("switzerland") || lower.contains("zurich") {
-        "🇨🇭"
-    } else if lower.contains("ireland") || lower.contains("dublin") {
-        "🇮🇪"
-    } else if lower.contains("china") || lower.contains("shanghai") || lower.contains("beijing") {
-        "🇨🇳"
-    } else if lower.contains("iran") || lower.contains("tehran") {
-        "🇮🇷"
-    } else if lower.contains("dubai") || has_code("uae") {
-        "🇦🇪"
-    } else if lower.contains("poland") || lower.contains("warsaw") {
-        "🇵🇱"
-    } else if lower.contains("spain") || lower.contains("madrid") {
-        "🇪🇸"
-    } else if lower.contains("italy") || lower.contains("milan") || lower.contains("rome") {
-        "🇮🇹"
-    } else if lower.contains("russia") || lower.contains("moscow") {
-        "🇷🇺"
-    } else if lower.contains("ukraine") || lower.contains("kyiv") {
-        "🇺🇦"
-    } else if lower.contains("hong kong") {
-        "🇭🇰"
-    } else if lower.contains("taiwan") || lower.contains("taipei") {
-        "🇹🇼"
-    } else if lower.contains("korea") || lower.contains("seoul") {
-        "🇰🇷"
-    } else if lower.contains("india") || lower.contains("mumbai") {
-        "🇮🇳"
-    } else if lower.contains("australia") || lower.contains("sydney") {
-        "🇦🇺"
-    } else if lower.contains("brazil") || lower.contains("sao paulo") {
-        "🇧🇷"
-    } else if lower.contains("austria") || lower.contains("vienna") {
-        "🇦🇹"
-    } else if lower.contains("norway") || lower.contains("oslo") {
-        "🇳🇴"
-    } else if lower.contains("denmark") || lower.contains("copenhagen") {
-        "🇩🇰"
-    } else if lower.contains("belgium") || lower.contains("brussels") {
-        "🇧🇪"
-    }
-    // 2. Standalone 2-letter ISO country codes
-    else if has_code("de") {
-        "🇩🇪"
-    } else if has_code("us") || has_code("usa") {
-        "🇺🇸"
-    } else if has_code("nl") {
-        "🇳🇱"
-    } else if has_code("fr") {
-        "🇫🇷"
-    } else if has_code("gb") || has_code("uk") {
-        "🇬🇧"
-    } else if has_code("tr") {
-        "🇹🇷"
-    } else if has_code("sg") {
-        "🇸🇬"
-    } else if has_code("jp") {
-        "🇯🇵"
-    } else if has_code("ca") {
-        "🇨🇦"
-    } else if has_code("fi") {
-        "🇫🇮"
-    } else if has_code("se") {
-        "🇸🇪"
-    } else if has_code("ch") {
-        "🇨🇭"
-    } else if has_code("ie") {
-        "🇮🇪"
-    } else if has_code("cn") {
-        "🇨🇳"
-    } else if has_code("ir") {
-        "🇮🇷"
-    } else if has_code("ae") {
-        "🇦🇪"
-    } else if has_code("pl") {
-        "🇵🇱"
-    } else if has_code("es") {
-        "🇪🇸"
-    } else if has_code("it") {
-        "🇮🇹"
-    } else if has_code("ru") {
-        "🇷🇺"
-    } else if has_code("ua") {
-        "🇺🇦"
-    } else if has_code("hk") {
-        "🇭🇰"
-    } else if has_code("tw") {
-        "🇹🇼"
-    } else if has_code("kr") {
-        "🇰🇷"
-    } else if has_code("in") {
-        "🇮🇳"
-    } else if has_code("au") {
-        "🇦🇺"
-    } else if has_code("br") {
-        "🇧🇷"
-    } else if has_code("at") {
-        "🇦🇹"
-    } else if has_code("no") {
-        "🇳🇴"
-    } else if has_code("dk") {
-        "🇩🇰"
-    } else if has_code("be") {
-        "🇧🇪"
-    } else {
-        "🌐"
-    };
-    flag.to_string()
-}
+pub use crate::fmt::{detect_country_flag, fmt_ping, trunc_str};
 
 pub fn format_node_with_flag(name: &str, max_len: usize) -> String {
     let flag = detect_country_flag(name);
@@ -606,9 +411,11 @@ mod tests {
             format_status_error_json("internal error: connection to <daemon> & socket failed");
         let err_parsed: serde_json::Value = serde_json::from_str(&err_val.to_string()).unwrap();
         assert_eq!(err_parsed["text"], "vortex ?");
-        assert!(err_parsed["tooltip"]
-            .as_str()
-            .unwrap()
-            .contains("&lt;daemon&gt; &amp; socket failed"));
+        assert!(
+            err_parsed["tooltip"]
+                .as_str()
+                .unwrap()
+                .contains("&lt;daemon&gt; &amp; socket failed")
+        );
     }
 }

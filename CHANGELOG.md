@@ -5,6 +5,25 @@ All notable changes to `vortex` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-29
+
+### Security & Correctness
+- **Xray `xdrive` transport fix:** Automatically enables `mux` (with non-negative concurrency and non-`skip` `xudpProxyUDP443`) on `Transport::Xdrive` outbounds so real `xray` validation succeeds.
+- **Redacted IPC profiles:** `IpcRequest::GetProfiles` now returns redacted profiles (`data`, `reality_public_key`, `reality_short_id`, `obfs`, `ech`, `post_quantum`, `fragment`). Local CLI/TUI secret operations (`qr`, `conf`, clipboard copy, export) read the target profile directly from encrypted local storage.
+- **Cancel-safe framed IPC:** Split `UnixStream` in `vortexd` into separate read/write halves with a dedicated broadcast writer task so incoming events never cancel `read_frame_async` mid-frame.
+- **Fail-closed kill-switch lifecycle:** Removed firewall disarm and subprocess execution from the `vortexd` panic hook; graceful shutdown preserves active kill-switch rules when persistent shield preference is enabled.
+- **Unified TUN subnets:** Consolidated `SINGBOX_TUN_*` and `XRAY_TUN_*` constants in `vortex_core::net`, fixing the DNS-leak check flagging `172.27.0.2` / `fdfe:dcba:9877::1` as private LAN leaks.
+- **Privilege & crypto hardening:** Replaced predictable `/tmp` paths in `privilege.rs` with random `create_new(true)` files and RAII unlink guards; replaced non-thread-safe `getpwnam`/`getpwuid`/`getgrnam` with `getpwnam_r`/`getpwuid_r`/`getgrnam_r`; replaced raw `libc::flock` with `std::fs::File::lock()`; made `Profile::drop` zeroize all secret fields; failed closed on `clash_secret` and STUN transaction ID entropy failures; tightened subscription URL SSRF checks (RFC1918, CGNAT, IPv4-mapped IPv6); enforced `--proto`/`--proto-redir` and `https://` in shared `vortex_core::http`.
+- **Failover & mode-switch reporting:** Emit `DaemonEvent::FailoverTriggered` only after reconnect succeeds; report rollback/restore errors on `SetMode` failure; check `VORTEX_SOCK` before `VORTEX_SOCKET` in Qt GUI.
+
+### Architecture & Hygiene
+- Migrated workspace to **Rust Edition 2024**, `resolver = "3"`, `rust-version = "1.89"`, `[workspace.dependencies]`, and `[workspace.lints]`.
+- Upgraded `thiserror` to `2`, removed `anyhow`, `regex`, `qrcode`/`rqrr`/`image`, and the `store.rs` facade from `vortex-core` (moved desktop QR/clipboard/export helpers to `crates/vortex/src/desktop.rs`).
+- Added shared `core_install`, `http`, and `net` modules in `vortex-core`, typed `CoreTarget`/`HistoryFormat` IPC enums, boxed large IPC variants, and `Session::backend_label`.
+- Replaced the hand-rolled Clash YAML parser with `serde_yaml_ng` and unified standard URI parsing in `parser.rs`.
+- Migrated `vortex` CLI to `clap` + `clap_complete`, moved formatting helpers to `crates/vortex/src/fmt.rs`, and split `vortexd` (`auth`, `server`, `dispatch`, `main`), `cli/diagnostics.rs` (`network`, `ops`), and `ui/event_loop.rs` (`tty`, `view`).
+- Added terminal TUI screenshot (`docs/assets/tui-dashboard.png`) and removed stale `docs/PLAN.md` and `docs/BACKEND_AUDIT.md`.
+
 ## [0.4.2] - 2026-12-12
 
 ### Added

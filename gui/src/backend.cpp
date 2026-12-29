@@ -201,6 +201,8 @@ Backend::~Backend() {
 QString Backend::resolveSocketPath(const QString &overridePath) {
     if (!overridePath.isEmpty())
         return overridePath;
+    if (const QString env = qEnvironmentVariable("VORTEX_SOCK"); !env.isEmpty())
+        return env;
     if (const QString env = qEnvironmentVariable("VORTEX_SOCKET"); !env.isEmpty())
         return env;
     const QString xdg = qEnvironmentVariable("XDG_RUNTIME_DIR");

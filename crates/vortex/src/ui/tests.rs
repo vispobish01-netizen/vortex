@@ -6,9 +6,9 @@ use ratatui::prelude::*;
 use ratatui::widgets::*;
 use vortex_core::benchmark::SpeedResult;
 use vortex_core::model::OperationalMode;
+use vortex_core::model::{Kind, Profile, Security, Transport};
 use vortex_core::ping::Ping;
 use vortex_core::recon::ReconReport;
-use vortex_core::store::{self, Kind, Profile, Security, Transport};
 use vortex_core::tunnel::{self, ActiveFlow, Session};
 
 fn prof(id: &str, name: &str, kind: Kind, data: &str) -> Profile {
@@ -122,7 +122,7 @@ fn test_quit_while_connected_modal_does_not_clip_options() {
 #[test]
 fn test_confirm_delete_sub_and_rule_flow() {
     let mut app = App::new();
-    app.subs = vec![store::Subscription {
+    app.subs = vec![vortex_core::model::Subscription {
         id: "sub-1".into(),
         name: "Provider A".into(),
         url: "https://example.com/sub".into(),
@@ -179,7 +179,7 @@ fn connected_layout_renders_properly() {
         sidecar_pid: None,
         backend: Some("sing-box+xray".into()),
         since: tunnel::now().saturating_sub(120),
-        conf: "".into(),
+        conf: String::new(),
     });
     app.down = vec![1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
     app.up = vec![512, 1024, 2048, 4096, 8192, 16384, 32768];
@@ -204,7 +204,7 @@ fn test_qr_modal_render() {
         Kind::Vless,
         "vless://u@example.com:443?security=reality#Frankfurt",
     );
-    let qr = store::generate_qr(&p.data).map_err(|e| format!("{e}"));
+    let qr = crate::desktop::generate_qr(&p.data).map_err(|e| format!("{e}"));
     app.qr_profile = Some(p);
     app.qr_code = Some(qr);
     app.qr_exported = Some("~/vortex-test-qr.conf".into());
@@ -221,7 +221,7 @@ fn test_subs_modal_render() {
     let mut app = App::new();
     let mut list = ListState::default();
     list.select(Some(0));
-    let subs = vec![store::Subscription {
+    let subs = vec![vortex_core::model::Subscription {
         id: "vip-node".into(),
         name: "VIP Dedicated Nodes".into(),
         url: "https://example.com/sub/token".into(),
@@ -344,7 +344,7 @@ fn test_speed_modal_render() {
     let out = render(90, 20, &mut app);
     assert!(out.contains("Bandwidth Benchmark"));
     assert!(out.contains("101.80 Mbps"));
-    assert!(out.contains("Gigabit / Ultra-Fast"));
+    assert!(out.contains("High throughput"));
 }
 
 #[test]
@@ -465,7 +465,7 @@ fn test_traffic_panel_split() {
         sidecar_pid: None,
         backend: Some("sing-box+xray".into()),
         since: tunnel::now().saturating_sub(60),
-        conf: "".into(),
+        conf: String::new(),
     });
     app.flows = vec![
         ActiveFlow {

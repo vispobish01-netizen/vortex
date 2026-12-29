@@ -1,26 +1,25 @@
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use vortex_core::ipc::{IpcRequest, IpcResponse};
 
 use super::get_ipc;
 
 pub fn handle_xray(args: &[String]) -> Result<()> {
-    let sub = args.get(1).map(String::as_str).unwrap_or("help");
+    let sub = args.get(1).map_or("help", String::as_str);
     match sub {
         "install" => {
-            println!("\x1b[1;36m⚡ VORTEX // XRAY-CORE AUTOMATED LIFECYCLE INSTALLER\x1b[0m");
+            println!("\x1b[1;36mXray-core installer\x1b[0m");
             println!("  Querying GitHub releases API for latest stable Xray-core...");
-            if let Some(client) = get_ipc() {
-                if let Ok(IpcResponse::CoreAction { ok, message, .. }) =
+            if let Some(client) = get_ipc()
+                && let Ok(IpcResponse::CoreAction { ok, message, .. }) =
                     client.request_sync(&IpcRequest::CoreInstall {
-                        target: "xray".into(),
+                        target: vortex_core::ipc::CoreTarget::Xray,
                     })
-                {
-                    if ok {
-                        println!("\x1b[1;32m✔ {message}\x1b[0m");
-                        return Ok(());
-                    }
-                    bail!("{message}");
+            {
+                if ok {
+                    println!("\x1b[1;32m✔ {message}\x1b[0m");
+                    return Ok(());
                 }
+                bail!("{message}");
             }
             let tag = vortex_core::xray::install_xray(None)?;
             println!("\x1b[1;32m✔ Xray-core {tag} installed successfully!\x1b[0m");
@@ -38,18 +37,17 @@ pub fn handle_xray(args: &[String]) -> Result<()> {
         "update" => {
             println!("\x1b[1;36m⚡ VORTEX // XRAY-CORE UPDATER & ASSET SYNCHRONIZATION\x1b[0m");
             println!("  Checking upstream releases...");
-            if let Some(client) = get_ipc() {
-                if let Ok(IpcResponse::CoreAction { ok, message, .. }) =
+            if let Some(client) = get_ipc()
+                && let Ok(IpcResponse::CoreAction { ok, message, .. }) =
                     client.request_sync(&IpcRequest::CoreUpdate {
-                        target: "xray".into(),
+                        target: vortex_core::ipc::CoreTarget::Xray,
                     })
-                {
-                    if ok {
-                        println!("\x1b[1;32m✔ {message}\x1b[0m");
-                        return Ok(());
-                    }
-                    bail!("{message}");
+            {
+                if ok {
+                    println!("\x1b[1;32m✔ {message}\x1b[0m");
+                    return Ok(());
                 }
+                bail!("{message}");
             }
             let tag = vortex_core::xray::install_xray(None)?;
             println!("\x1b[1;32m✔ Xray-core is up to date: {tag}\x1b[0m");
@@ -59,48 +57,19 @@ pub fn handle_xray(args: &[String]) -> Result<()> {
         }
         "version" => {
             println!("\x1b[1;36m⚡ VORTEX // XRAY-CORE ENGINE STATUS\x1b[0m");
-            if let Some(client) = get_ipc() {
-                if let Ok(IpcResponse::CoreInfo {
+            if let Some(client) = get_ipc()
+                && let Ok(IpcResponse::CoreInfo {
                     xray_version,
                     xray_path,
                     xray_managed,
                     ..
                 }) = client.request_sync(&IpcRequest::CoreVersion)
-                {
-                    match xray_path {
-                        Some(path) => {
-                            println!("  Active Binary : {path}");
-                            println!(
-                                "  Source        : {}",
-                                if xray_managed {
-                                    "Managed (~/.local/share/vortex/xray)"
-                                } else {
-                                    "System PATH / OS package"
-                                }
-                            );
-                            println!(
-                                "  Version       : \x1b[1;32m{}\x1b[0m",
-                                xray_version.unwrap_or_else(|| "unknown".into())
-                            );
-                        }
-                        None => {
-                            println!("  Active Binary : \x1b[1;31mNone found\x1b[0m");
-                            println!("  Status        : Not installed. Run `vortex xray install`");
-                        }
-                    }
-                    return Ok(());
-                }
-            }
-            let installed_ver = vortex_core::xray::resolve_installed_version();
-            let bin_path_res = vortex_core::xray::resolve_xray_binary();
-            match bin_path_res {
-                Ok(path) => {
-                    let bin_ver = vortex_core::xray::get_binary_version(&path);
-                    let is_managed = path.starts_with(vortex_core::xray::xray_data_dir());
-                    println!("  Active Binary : {}", path.display());
+            {
+                if let Some(path) = xray_path {
+                    println!("  Active Binary : {path}");
                     println!(
                         "  Source        : {}",
-                        if is_managed {
+                        if xray_managed {
                             "Managed (~/.local/share/vortex/xray)"
                         } else {
                             "System PATH / OS package"
@@ -108,32 +77,53 @@ pub fn handle_xray(args: &[String]) -> Result<()> {
                     );
                     println!(
                         "  Version       : \x1b[1;32m{}\x1b[0m",
-                        bin_ver.unwrap_or_else(|| "unknown".into())
+                        xray_version.unwrap_or_else(|| "unknown".into())
                     );
-                }
-                Err(_) => {
+                } else {
                     println!("  Active Binary : \x1b[1;31mNone found\x1b[0m");
                     println!("  Status        : Not installed. Run `vortex xray install`");
                 }
+                return Ok(());
+            }
+            let installed_ver = vortex_core::xray::resolve_installed_version();
+            let bin_path_res = vortex_core::xray::resolve_xray_binary();
+            if let Ok(path) = bin_path_res {
+                let bin_ver = vortex_core::xray::get_binary_version(&path);
+                let is_managed = path.starts_with(vortex_core::xray::xray_data_dir());
+                println!("  Active Binary : {}", path.display());
+                println!(
+                    "  Source        : {}",
+                    if is_managed {
+                        "Managed (~/.local/share/vortex/xray)"
+                    } else {
+                        "System PATH / OS package"
+                    }
+                );
+                println!(
+                    "  Version       : \x1b[1;32m{}\x1b[0m",
+                    bin_ver.unwrap_or_else(|| "unknown".into())
+                );
+            } else {
+                println!("  Active Binary : \x1b[1;31mNone found\x1b[0m");
+                println!("  Status        : Not installed. Run `vortex xray install`");
             }
             if let Some(m_ver) = installed_ver {
                 println!("  Managed Copy  : {m_ver}");
             }
         }
         "rollback" => {
-            println!("\x1b[1;36m⚡ VORTEX // XRAY-CORE ATOMIC ROLLBACK\x1b[0m");
-            if let Some(client) = get_ipc() {
-                if let Ok(IpcResponse::CoreAction { ok, message, .. }) =
+            println!("\x1b[1;36mXray-core rollback\x1b[0m");
+            if let Some(client) = get_ipc()
+                && let Ok(IpcResponse::CoreAction { ok, message, .. }) =
                     client.request_sync(&IpcRequest::CoreRollback {
-                        target: "xray".into(),
+                        target: vortex_core::ipc::CoreTarget::Xray,
                     })
-                {
-                    if ok {
-                        println!("\x1b[1;32m✔ {message}\x1b[0m");
-                        return Ok(());
-                    }
-                    bail!("{message}");
+            {
+                if ok {
+                    println!("\x1b[1;32m✔ {message}\x1b[0m");
+                    return Ok(());
                 }
+                bail!("{message}");
             }
             let prev = vortex_core::xray::rollback_xray()?;
             println!("\x1b[1;32m✔ Rolled back active Xray version to {prev}\x1b[0m");
@@ -154,7 +144,9 @@ pub fn handle_xray(args: &[String]) -> Result<()> {
                     p.display()
                 );
             } else {
-                println!("  [\x1b[1;31m✗\x1b[0m] Binary Resolved  : None found (run `vortex xray install`)");
+                println!(
+                    "  [\x1b[1;31m✗\x1b[0m] Binary Resolved  : None found (run `vortex xray install`)"
+                );
             }
 
             if report.binary_executable {
@@ -166,13 +158,17 @@ pub fn handle_xray(args: &[String]) -> Result<()> {
             if report.geoip_found {
                 println!("  [\x1b[1;32m✓\x1b[0m] GeoIP Routing    : geoip.dat present");
             } else {
-                println!("  [\x1b[1;33m!\x1b[0m] GeoIP Routing    : geoip.dat missing (run `vortex xray update`)");
+                println!(
+                    "  [\x1b[1;33m!\x1b[0m] GeoIP Routing    : geoip.dat missing (run `vortex xray update`)"
+                );
             }
 
             if report.geosite_found {
                 println!("  [\x1b[1;32m✓\x1b[0m] GeoSite Routing  : geosite.dat present");
             } else {
-                println!("  [\x1b[1;33m!\x1b[0m] GeoSite Routing  : geosite.dat missing (run `vortex xray update`)");
+                println!(
+                    "  [\x1b[1;33m!\x1b[0m] GeoSite Routing  : geosite.dat missing (run `vortex xray update`)"
+                );
             }
 
             if report.tun_device_available {
@@ -184,7 +180,9 @@ pub fn handle_xray(args: &[String]) -> Result<()> {
             if report.nftables_available {
                 println!("  [\x1b[1;32m✓\x1b[0m] Stealth Shield   : nftables available");
             } else {
-                println!("  [\x1b[1;33m!\x1b[0m] Stealth Shield   : nftables not found (legacy fallback)");
+                println!(
+                    "  [\x1b[1;33m!\x1b[0m] Stealth Shield   : nftables not found (legacy fallback)"
+                );
             }
 
             println!("--------------------------------------------------");
@@ -207,13 +205,12 @@ pub fn handle_xray(args: &[String]) -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("Usage: vortex xray test <config.json>"))?;
             let path = std::path::Path::new(path_str);
             if !path.exists() {
-                bail!("Config file {:?} does not exist", path);
+                bail!("Config file {path:?} does not exist");
             }
             let xray_bin = vortex_core::xray::resolve_xray_binary()?;
             vortex_core::xray::validate_xray_config_file(&xray_bin, path)?;
             println!(
-                "\x1b[1;32m✔ Configuration {:?} is valid and accepted by Xray-core\x1b[0m",
-                path
+                "\x1b[1;32m✔ Configuration {path:?} is valid and accepted by Xray-core\x1b[0m"
             );
         }
         _ => {

@@ -1,5 +1,4 @@
-use anyhow::{Context, Result};
-use regex::Regex;
+use crate::error::{Result, ResultExt, VortexError};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -266,16 +265,14 @@ impl RulesConfig {
     pub fn cached_tls_fragment() -> bool {
         let path = rules_file_path();
         let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if let Ok(guard) = tls_frag_cache().lock() {
-            if let Some((cp, cm, val)) = guard.as_ref() {
-                if *cp == path && *cm == mtime {
-                    return *val;
-                }
-            }
+        if let Ok(guard) = tls_frag_cache().lock()
+            && let Some((cp, cm, val)) = guard.as_ref()
+            && *cp == path
+            && *cm == mtime
+        {
+            return *val;
         }
-        let val = Self::load_from(&path)
-            .map(|c| c.presets.tls_fragment)
-            .unwrap_or(false);
+        let val = Self::load_from(&path).is_ok_and(|c| c.presets.tls_fragment);
         if let Ok(mut guard) = tls_frag_cache().lock() {
             *guard = Some((path, mtime, val));
         }
@@ -285,13 +282,21 @@ impl RulesConfig {
     /// Loads rules from the given path or defaults to `~/.config/vortex/rules.toml`.
     /// Performs one-time migration of custom domains from legacy `routing.json` if present.
     pub fn load_from(path: &Path) -> Result<Self> {
-        let mut cfg = if !path.exists() {
-            Self::default()
+        let mut cfg = if path.exists() {
+            let content = fs::read_to_string(path).map_err(|e| {
+                VortexError::Config(format!(
+                    "{}: {e}",
+                    format!("Failed to read rules config from {path:?}")
+                ))
+            })?;
+            toml::from_str(&content).map_err(|e| {
+                VortexError::Config(format!(
+                    "{}: {e}",
+                    format!("Failed to parse TOML from {path:?}")
+                ))
+            })?
         } else {
-            let content = fs::read_to_string(path)
-                .with_context(|| format!("Failed to read rules config from {path:?}"))?;
-            toml::from_str(&content)
-                .with_context(|| format!("Failed to parse TOML from {path:?}"))?
+            Self::default()
         };
 
         for r in &mut cfg.custom_rules {
@@ -302,32 +307,30 @@ impl RulesConfig {
 
         let mut migrated = false;
         let legacy_candidates = [
-            path.parent()
-                .map(|p| p.join("routing.json"))
-                .unwrap_or_else(|| PathBuf::from("/etc/vortex/routing.json")),
+            path.parent().map_or_else(
+                || PathBuf::from("/etc/vortex/routing.json"),
+                |p| p.join("routing.json"),
+            ),
             PathBuf::from("/etc/vortex/routing.json"),
         ];
         for legacy_path in legacy_candidates {
             if legacy_path.exists() {
-                if let Ok(raw) = fs::read_to_string(&legacy_path) {
-                    if let Ok(leg) = serde_json::from_str::<LegacyRoutingJson>(&raw) {
-                        if !leg.bypass_lan && cfg.presets.bypass_lan {
-                            cfg.presets.bypass_lan = false;
-                            migrated = true;
-                        }
-                        for d in leg.direct_domains {
-                            if !DEFAULT_LEGACY_DOMAINS.contains(&d.as_str()) {
-                                migrated |= cfg.add_domain_rule_in_memory(
-                                    "cli_direct",
-                                    RuleAction::Direct,
-                                    &d,
-                                );
-                            }
-                        }
-                        for d in leg.blocked_domains {
+                if let Ok(raw) = fs::read_to_string(&legacy_path)
+                    && let Ok(leg) = serde_json::from_str::<LegacyRoutingJson>(&raw)
+                {
+                    if !leg.bypass_lan && cfg.presets.bypass_lan {
+                        cfg.presets.bypass_lan = false;
+                        migrated = true;
+                    }
+                    for d in leg.direct_domains {
+                        if !DEFAULT_LEGACY_DOMAINS.contains(&d.as_str()) {
                             migrated |=
-                                cfg.add_domain_rule_in_memory("cli_block", RuleAction::Block, &d);
+                                cfg.add_domain_rule_in_memory("cli_direct", RuleAction::Direct, &d);
                         }
+                    }
+                    for d in leg.blocked_domains {
+                        migrated |=
+                            cfg.add_domain_rule_in_memory("cli_block", RuleAction::Block, &d);
                     }
                 }
                 let _ = fs::rename(&legacy_path, legacy_path.with_extension("json.migrated"));
@@ -432,11 +435,12 @@ impl RulesConfig {
         if trimmed.is_empty() {
             return false;
         }
-        if let Ok(idx1) = trimmed.parse::<usize>() {
-            if idx1 >= 1 && idx1 <= self.custom_rules.len() {
-                self.custom_rules.remove(idx1 - 1);
-                return true;
-            }
+        if let Ok(idx1) = trimmed.parse::<usize>()
+            && idx1 >= 1
+            && idx1 <= self.custom_rules.len()
+        {
+            self.custom_rules.remove(idx1 - 1);
+            return true;
         }
         let before = self.custom_rules.len();
         self.custom_rules.retain(|r| r.id != trimmed);
@@ -513,10 +517,13 @@ impl RulesConfig {
 
     /// Saves rules atomically with strict 0600 permissions and refreshes the in-process cache.
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        let serialized =
-            toml::to_string_pretty(self).context("Failed to serialize RulesConfig to TOML")?;
-        crate::crypto::atomic_write_mode(path, serialized.as_bytes(), 0o600)
-            .map_err(|e| anyhow::anyhow!("Failed to save rules config to {path:?}: {e}"))?;
+        let serialized = toml::to_string_pretty(self).err_ctx(
+            VortexError::Config,
+            "Failed to serialize RulesConfig to TOML",
+        )?;
+        crate::crypto::atomic_write_mode(path, serialized.as_bytes(), 0o600).map_err(|e| {
+            VortexError::Config(format!("Failed to save rules config to {path:?}: {e}"))
+        })?;
         if let Ok(mut guard) = tls_frag_cache().lock() {
             *guard = None;
         }
@@ -658,17 +665,16 @@ impl RulesConfig {
                     let s = spec.trim();
                     if let Ok(p) = s.parse::<u16>() {
                         single_ports.push(p);
-                    } else if let Some((a, b)) = s.split_once('-').or_else(|| s.split_once(':')) {
-                        if let (Ok(start), Ok(end)) =
+                    } else if let Some((a, b)) = s.split_once('-').or_else(|| s.split_once(':'))
+                        && let (Ok(start), Ok(end)) =
                             (a.trim().parse::<u16>(), b.trim().parse::<u16>())
-                        {
-                            let (lo, hi) = if start <= end {
-                                (start, end)
-                            } else {
-                                (end, start)
-                            };
-                            port_ranges.push(format!("{lo}:{hi}"));
-                        }
+                    {
+                        let (lo, hi) = if start <= end {
+                            (start, end)
+                        } else {
+                            (end, start)
+                        };
+                        port_ranges.push(format!("{lo}:{hi}"));
                     }
                 }
                 if !single_ports.is_empty() {
@@ -701,7 +707,7 @@ impl RulesConfig {
     }
 
     /// Evaluates target destination using the same AND/OR semantics as sing-box:
-    /// OR within destination matchers (domains / ip_cidrs), AND across distinct categories
+    /// OR within destination matchers (domains / `ip_cidrs`), AND across distinct categories
     /// (destination, port, protocol, process).
     pub fn explain(
         &self,
@@ -812,13 +818,9 @@ impl RulesConfig {
                             dest_reason = Some(format!("domain keyword '{k}'"));
                             break;
                         }
-                        DomainMatcher::Regex(rx) => {
-                            if let Ok(re) = Regex::new(rx) {
-                                if re.is_match(&t) {
-                                    dest_reason = Some(format!("domain regex '{rx}'"));
-                                    break;
-                                }
-                            }
+                        DomainMatcher::Regex(rx) if glob_or_pattern_match(rx, &t) => {
+                            dest_reason = Some(format!("domain pattern '{rx}'"));
+                            break;
                         }
                         _ => {}
                     }
@@ -905,7 +907,7 @@ pub fn ip_matches_cidr(target: &str, cidr: &str) -> bool {
         return false;
     };
     let Some((net_str, prefix_str)) = cidr.split_once('/') else {
-        return cidr.parse::<IpAddr>().map(|c| c == ip).unwrap_or(false);
+        return cidr.parse::<IpAddr>().is_ok_and(|c| c == ip);
     };
     let Ok(net_ip) = net_str.trim().parse::<IpAddr>() else {
         return false;
@@ -939,13 +941,61 @@ fn port_matches_spec(port: u16, spec: &str) -> bool {
     if let Ok(exact) = s.parse::<u16>() {
         return port == exact;
     }
-    if let Some((a, b)) = s.split_once('-').or_else(|| s.split_once(':')) {
-        if let (Ok(lo), Ok(hi)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) {
-            let (start, end) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-            return port >= start && port <= end;
-        }
+    if let Some((a, b)) = s.split_once('-').or_else(|| s.split_once(':'))
+        && let (Ok(lo), Ok(hi)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>())
+    {
+        let (start, end) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        return port >= start && port <= end;
     }
     false
+}
+
+/// Lightweight domain pattern matcher avoiding a full `regex` engine dependency.
+/// Supports `^`/`$` anchors, `\.` escaped dots, `.*` / `*` wildcards, and literal substring match.
+fn glob_or_pattern_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.trim().to_ascii_lowercase();
+    let t = text.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    let anchored_start = p.starts_with('^');
+    let anchored_end = p.ends_with('$');
+    let core = p
+        .trim_start_matches('^')
+        .trim_end_matches('$')
+        .replace("\\.", ".")
+        .replace(".*", "*")
+        .replace("[^.]*", "*")
+        .replace(".+", "*");
+    if !core.contains('*') {
+        return match (anchored_start, anchored_end) {
+            (true, true) => t == core,
+            (true, false) => t.starts_with(&core),
+            (false, true) => t.ends_with(&core),
+            (false, false) => t.contains(&core),
+        };
+    }
+    let parts: Vec<&str> = core.split('*').collect();
+    let mut pos = 0usize;
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if i == 0 && anchored_start {
+            if !t[pos..].starts_with(part) {
+                return false;
+            }
+            pos += part.len();
+        } else if let Some(idx) = t[pos..].find(part) {
+            pos += idx + part.len();
+        } else {
+            return false;
+        }
+    }
+    if anchored_end && let Some(last) = parts.last().filter(|s| !s.is_empty()) {
+        return t.ends_with(last);
+    }
+    true
 }
 
 #[cfg(test)]

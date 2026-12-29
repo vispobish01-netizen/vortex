@@ -6,7 +6,7 @@ use crate::model::{
 };
 use crate::probe::{NodeMetrics, SelectionMode};
 use crate::routing::{ExplainResult, RulesConfig};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -18,51 +18,51 @@ pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 pub const SYSTEM_SOCKET_PATH: &str = "/run/vortex/vortex.sock";
 
 pub fn default_socket_path() -> PathBuf {
-    if let Ok(path) = std::env::var("VORTEX_SOCK") {
-        if !path.is_empty() {
-            return PathBuf::from(path);
-        }
+    if let Ok(path) = std::env::var("VORTEX_SOCK")
+        && !path.is_empty()
+    {
+        return PathBuf::from(path);
     }
-    if unsafe { libc::geteuid() == 0 } {
+    if crate::net::is_root() {
         return PathBuf::from(SYSTEM_SOCKET_PATH);
     }
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir).join("vortex.sock");
-        }
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir).join("vortex.sock");
     }
-    let uid = unsafe { libc::getuid() };
+    let uid = crate::net::real_uid();
     PathBuf::from(format!("/run/user/{uid}/vortex.sock"))
 }
 
 pub fn active_socket_path() -> PathBuf {
-    if let Ok(path) = std::env::var("VORTEX_SOCK") {
-        if !path.is_empty() {
-            return PathBuf::from(path);
-        }
+    if let Ok(path) = std::env::var("VORTEX_SOCK")
+        && !path.is_empty()
+    {
+        return PathBuf::from(path);
     }
-    if unsafe { libc::geteuid() == 0 } {
+    if crate::net::is_root() {
         let sys = PathBuf::from(SYSTEM_SOCKET_PATH);
         if sys.exists() {
             return sys;
         }
         // When invoked via `sudo vortex`, allow finding the invoking user's systemd user daemon socket
-        if let Ok(sudo_uid) = std::env::var("SUDO_UID") {
-            if let Ok(uid) = sudo_uid.trim().parse::<u32>() {
-                let user_sock = PathBuf::from(format!("/run/user/{uid}/vortex.sock"));
-                if user_sock.exists() {
-                    return user_sock;
-                }
+        if let Ok(sudo_uid) = std::env::var("SUDO_UID")
+            && let Ok(uid) = sudo_uid.trim().parse::<u32>()
+        {
+            let user_sock = PathBuf::from(format!("/run/user/{uid}/vortex.sock"));
+            if user_sock.exists() {
+                return user_sock;
             }
         }
         return default_socket_path();
     }
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !dir.is_empty() {
-            let p = PathBuf::from(&dir).join("vortex.sock");
-            if p.exists() {
-                return p;
-            }
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
+        && !dir.is_empty()
+    {
+        let p = PathBuf::from(&dir).join("vortex.sock");
+        if p.exists() {
+            return p;
         }
     }
     let sys = PathBuf::from(SYSTEM_SOCKET_PATH);
@@ -70,6 +70,24 @@ pub fn active_socket_path() -> PathBuf {
         return sys;
     }
     default_socket_path()
+}
+
+/// Target core binary for install/update/rollback IPC commands.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CoreTarget {
+    #[serde(alias = "singbox", alias = "")]
+    SingBox,
+    Xray,
+    All,
+}
+
+/// Output format for traffic history exports.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryFormat {
+    Json,
+    Csv,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -134,7 +152,7 @@ pub enum IpcRequest {
     ReloadRouting,
     GetHistory,
     ExportHistory {
-        format: String,
+        format: HistoryFormat,
         since_secs: Option<u64>,
     },
     SetSelectionMode {
@@ -151,20 +169,19 @@ pub enum IpcRequest {
         ip: Option<String>,
     },
     CoreInstall {
-        target: String,
+        target: CoreTarget,
     },
     CoreUpdate {
-        target: String,
+        target: CoreTarget,
     },
     CoreRollback {
-        target: String,
+        target: CoreTarget,
     },
     CoreVersion,
     CoreDoctor,
     CoreRulesUpdate,
 }
 
-#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "status", content = "payload")]
 pub enum IpcResponse {
@@ -175,7 +192,7 @@ pub enum IpcResponse {
         version: u32,
         app_version: String,
     },
-    Status(DaemonStatus),
+    Status(Box<DaemonStatus>),
     Profiles(Vec<Profile>),
     ProfileAdded {
         count: usize,
@@ -198,11 +215,11 @@ pub enum IpcResponse {
     Probe(Vec<ProbeResult>),
     Leak(LeakReport),
     Recon(ReconReport),
-    RulesConfig(RulesConfig),
+    RulesConfig(Box<RulesConfig>),
     ExplainRoute(ExplainResult),
     SelectionMode(SelectionMode),
     NodeMetrics(HashMap<String, NodeMetrics>),
-    History(TrafficHistory),
+    History(Box<TrafficHistory>),
     Export(String),
     CoreInfo {
         singbox_version: Option<String>,
@@ -228,11 +245,10 @@ pub enum IpcResponse {
     },
 }
 
-#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "event", content = "data")]
 pub enum DaemonEvent {
-    StatusChanged(DaemonStatus),
+    StatusChanged(Box<DaemonStatus>),
     TrafficStats {
         rx_bytes_sec: u64,
         tx_bytes_sec: u64,
@@ -479,10 +495,10 @@ mod tests {
             );
             write_frame_async(
                 &mut server,
-                &IpcResponse::Status(DaemonStatus {
+                &IpcResponse::Status(Box::new(DaemonStatus {
                     connected: true,
                     ..Default::default()
-                }),
+                })),
             )
             .await
             .unwrap();

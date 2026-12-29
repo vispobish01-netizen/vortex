@@ -9,13 +9,106 @@ default-members = [
     "crates/vortexd",
     "crates/vortex",
 ]
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
-version = "0.4.2"
-edition = "2021"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/vispobish01-netizen/vortex"
+
+[workspace.dependencies]
+vortex-core = { path = "crates/vortex-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+thiserror = "2"
+anyhow = "1"
+tokio = { version = "1" }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+percent-encoding = "2"
+base64 = "0.22"
+toml = "0.8"
+libc = "0.2"
+sha2 = "0.10"
+age = "0.12.1"
+zeroize = { version = "1.8", features = ["derive"] }
+tempfile = "3"
+clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+ratatui = "0.28"
+crossterm = "0.28"
+unicode-width = "0.1"
+qrcode = { version = "0.14.1", default-features = false }
+rqrr = "0.11.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+unexpected_cfgs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+items_after_statements = "allow"
+missing_fields_in_debug = "allow"
+format_push_string = "allow"
+unreadable_literal = "allow"
+implicit_hasher = "allow"
+too_many_arguments = "allow"
+needless_pass_by_value = "allow"
+unnecessary_wraps = "allow"
+unused_self = "allow"
+format_in_format_args = "allow"
+assigning_clones = "allow"
+trivially_copy_pass_by_ref = "allow"
+case_sensitive_file_extension_comparisons = "allow"
+verbose_bit_mask = "allow"
+match_same_arms = "allow"
+match_wildcard_for_single_variants = "allow"
+single_match_else = "allow"
+large_enum_variant = "allow"
+doc_markdown = "allow"
+wildcard_imports = "allow"
+used_underscore_binding = "allow"
+fn_params_excessive_bools = "allow"
+ref_option = "allow"
+if_not_else = "allow"
+option_if_let_else = "allow"
+manual_string_new = "allow"
+redundant_else = "allow"
+uninlined_format_args = "allow"
+map_unwrap_or = "allow"
+struct_field_names = "allow"
+inline_always = "allow"
+needless_raw_string_hashes = "allow"
+default_trait_access = "allow"
+unnecessary_debug_formatting = "allow"
+branches_sharing_code = "allow"
+suboptimal_flops = "allow"
+cast_lossless = "allow"
+ignored_unit_patterns = "allow"
+semicolon_if_nothing_returned = "allow"
+unnested_or_patterns = "allow"
+bool_to_int_with_if = "allow"
+format_collect = "allow"
 
 [profile.dev]
 debug = "line-tables-only"

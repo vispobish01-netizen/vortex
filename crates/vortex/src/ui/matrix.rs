@@ -1,7 +1,13 @@
-use super::*;
-use crate::cli::status::detect_country_flag;
+use super::{
+    App, SPIN, SortMode, TransportFilter, display_width, kind_badge, kind_color, pad_right, pal,
+    panel, spaces, trunc,
+};
+use crate::fmt::detect_country_flag;
 use crate::keymap::Mode;
-use ratatui::{prelude::*, widgets::*};
+use ratatui::{
+    prelude::*,
+    widgets::{List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
+};
 use vortex_core::ping::Ping;
 
 fn starts_with_flag_emoji(name: &str) -> bool {

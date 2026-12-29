@@ -1,9 +1,12 @@
+#![expect(
+    unsafe_code,
+    reason = "POSIX reentrant getpwnam_r/getpwuid_r and lchown"
+)]
 use crate::error::VortexError;
 use age::secrecy::{ExposeSecret, SecretString};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -23,50 +26,74 @@ fn lookup_passwd_home(username: &str) -> Option<PathBuf> {
         return None;
     }
     let c_user = CString::new(username).ok()?;
-    unsafe {
-        let pw = libc::getpwnam(c_user.as_ptr());
-        if pw.is_null() || (*pw).pw_dir.is_null() {
-            return None;
-        }
-        let dir = CStr::from_ptr((*pw).pw_dir);
-        let path = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
-        if path.is_absolute() && path != Path::new("/") {
-            Some(path)
-        } else {
-            None
-        }
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `c_user` is a valid NUL-terminated string, `pwd` and `buf` are valid writable
+    // buffers for the duration of the call, and `getpwnam_r` is thread-safe.
+    let rc = unsafe {
+        libc::getpwnam_r(
+            c_user.as_ptr(),
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &raw mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return None;
     }
+    // SAFETY: `rc == 0` and `result != null` guarantees `pwd` is initialized and `pw_dir`
+    // points into `buf` (still alive) if non-null.
+    let pw = unsafe { pwd.assume_init() };
+    if pw.pw_dir.is_null() {
+        return None;
+    }
+    let dir = unsafe { CStr::from_ptr(pw.pw_dir) };
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
+    (path.is_absolute() && path != Path::new("/")).then_some(path)
 }
 
 fn lookup_uid_home(uid: u32) -> Option<PathBuf> {
-    unsafe {
-        let pw = libc::getpwuid(uid);
-        if pw.is_null() || (*pw).pw_dir.is_null() {
-            return None;
-        }
-        let dir = CStr::from_ptr((*pw).pw_dir);
-        let path = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
-        if path.is_absolute() && path != Path::new("/") {
-            Some(path)
-        } else {
-            None
-        }
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `pwd` and `buf` are valid writable buffers; `getpwuid_r` is thread-safe.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &raw mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return None;
     }
+    // SAFETY: `rc == 0` and `result != null` guarantees `pwd` is initialized and `pw_dir`
+    // points into `buf` (still alive) if non-null.
+    let pw = unsafe { pwd.assume_init() };
+    if pw.pw_dir.is_null() {
+        return None;
+    }
+    let dir = unsafe { CStr::from_ptr(pw.pw_dir) };
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
+    (path.is_absolute() && path != Path::new("/")).then_some(path)
 }
 
 pub fn user_home_dir() -> PathBuf {
-    let euid = unsafe { libc::geteuid() };
-    if euid == 0 {
-        if let Ok(u) = std::env::var("SUDO_USER") {
-            if let Some(home) = lookup_passwd_home(&u) {
-                return home;
-            }
-        }
+    let euid = crate::net::effective_uid();
+    if euid == 0
+        && let Ok(u) = std::env::var("SUDO_USER")
+        && let Some(home) = lookup_passwd_home(&u)
+    {
+        return home;
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home);
-        }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home);
     }
     if let Some(home) = lookup_uid_home(euid) {
         return home;
@@ -75,31 +102,30 @@ pub fn user_home_dir() -> PathBuf {
 }
 
 pub fn user_data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("VORTEX_DATA_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir);
-        }
+    if let Ok(dir) = std::env::var("VORTEX_DATA_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
     }
-    if unsafe { libc::geteuid() == 0 } {
-        if let Ok(u) = std::env::var("SUDO_USER") {
-            if let Some(home) = lookup_passwd_home(&u) {
-                return home.join(".local/share/vortex");
-            }
-        }
+    if crate::net::is_root()
+        && let Ok(u) = std::env::var("SUDO_USER")
+        && let Some(home) = lookup_passwd_home(&u)
+    {
+        return home.join(".local/share/vortex");
     }
-    if let Ok(data_home) = std::env::var("XDG_DATA_HOME") {
-        if !data_home.is_empty() {
-            return PathBuf::from(data_home).join("vortex");
-        }
+    if let Ok(data_home) = std::env::var("XDG_DATA_HOME")
+        && !data_home.is_empty()
+    {
+        return PathBuf::from(data_home).join("vortex");
     }
     user_home_dir().join(".local/share/vortex")
 }
 
 pub fn user_config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("VORTEX_CONFIG_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir);
-        }
+    if let Ok(dir) = std::env::var("VORTEX_CONFIG_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
     }
     let candidate = user_home_dir().join(".config").join("vortex");
     if candidate.exists() || user_home_dir().as_path() != Path::new("/root") {
@@ -141,7 +167,7 @@ fn resolve_sudo_uid_gid() -> Option<(u32, u32)> {
 /// or user runtime tree. Never follows symlinks (`lchown`) and never touches system root dirs
 /// such as `/tmp`, `/etc`, `/run`, or `/`.
 pub fn fix_file_ownership(path: &Path) {
-    if unsafe { libc::geteuid() != 0 } || is_protected_system_path(path) {
+    if !crate::net::is_root() || is_protected_system_path(path) {
         return;
     }
 
@@ -156,8 +182,7 @@ pub fn fix_file_ownership(path: &Path) {
     let home = user_home_dir();
     let allowed_by_home = home != Path::new("/root") && path.starts_with(&home);
     let allowed_by_run = resolve_sudo_uid_gid()
-        .map(|(uid, _)| path.starts_with(PathBuf::from(format!("/run/user/{uid}"))))
-        .unwrap_or(false);
+        .is_some_and(|(uid, _)| path.starts_with(PathBuf::from(format!("/run/user/{uid}"))));
 
     if !allowed_by_home && !allowed_by_run {
         return;
@@ -170,21 +195,23 @@ pub fn fix_file_ownership(path: &Path) {
             if is_protected_system_path(anc) {
                 break;
             }
-            if let Ok(m) = fs::symlink_metadata(anc) {
-                if !m.file_type().is_symlink() && m.uid() != 0 {
-                    target_uid_gid = Some((m.uid(), m.gid()));
-                    break;
-                }
+            if let Ok(m) = fs::symlink_metadata(anc)
+                && !m.file_type().is_symlink()
+                && m.uid() != 0
+            {
+                target_uid_gid = Some((m.uid(), m.gid()));
+                break;
             }
             cur = anc.parent();
         }
     }
 
-    if let Some((uid, gid)) = target_uid_gid {
-        if let Ok(c_str) = CString::new(path.as_os_str().as_bytes()) {
-            unsafe {
-                libc::lchown(c_str.as_ptr(), uid, gid);
-            }
+    if let Some((uid, gid)) = target_uid_gid
+        && let Ok(c_str) = CString::new(path.as_os_str().as_bytes())
+    {
+        // SAFETY: `c_str` is a valid NUL-terminated path; `lchown` does not follow symlinks.
+        unsafe {
+            libc::lchown(c_str.as_ptr(), uid, gid);
         }
     }
 }
@@ -193,7 +220,7 @@ pub fn fix_file_ownership(path: &Path) {
 /// so unprivileged `vortex` / `vortexd` are never locked out after `sudo vortex` runs.
 /// Strictly refuses to follow symlinks or escape the user's home directory.
 pub fn repair_user_tree_ownership(dir: &Path) {
-    if unsafe { libc::geteuid() != 0 } {
+    if !crate::net::is_root() {
         return;
     }
     let Ok(canon_home) = fs::canonicalize(user_home_dir()) else {
@@ -224,15 +251,16 @@ pub fn repair_user_tree_ownership(dir: &Path) {
         if meta.uid() == 0 {
             fix_file_ownership(&p);
         }
-        if meta.file_type().is_dir() {
-            if let Ok(sub) = fs::read_dir(&p) {
-                for sub_entry in sub.flatten() {
-                    let sp = sub_entry.path();
-                    if let Ok(sm) = fs::symlink_metadata(&sp) {
-                        if !sm.file_type().is_symlink() && sm.uid() == 0 {
-                            fix_file_ownership(&sp);
-                        }
-                    }
+        if meta.file_type().is_dir()
+            && let Ok(sub) = fs::read_dir(&p)
+        {
+            for sub_entry in sub.flatten() {
+                let sp = sub_entry.path();
+                if let Ok(sm) = fs::symlink_metadata(&sp)
+                    && !sm.file_type().is_symlink()
+                    && sm.uid() == 0
+                {
+                    fix_file_ownership(&sp);
                 }
             }
         }
@@ -271,8 +299,7 @@ pub fn atomic_write_mode(path: &Path, content: &[u8], mode: u32) -> Result<(), V
 
     let base_name = path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "vortex".into());
+        .map_or_else(|| "vortex".into(), |n| n.to_string_lossy().into_owned());
 
     let mut attempt = 0u32;
     let (mut file, tmp_path) = loop {
@@ -288,7 +315,6 @@ pub fn atomic_write_mode(path: &Path, content: &[u8], mode: u32) -> Result<(), V
             Ok(f) => break (f, candidate),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
                 attempt += 1;
-                continue;
             }
             Err(e) => return Err(VortexError::Io(e)),
         }
@@ -322,17 +348,9 @@ pub fn atomic_write_mode(path: &Path, content: &[u8], mode: u32) -> Result<(), V
     Ok(())
 }
 
-/// RAII advisory exclusive file lock (`flock`) protecting concurrent read-modify-write ops.
+/// RAII advisory exclusive file lock protecting concurrent read-modify-write ops.
 pub struct FileLock {
-    file: File,
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
+    _file: File,
 }
 
 pub fn acquire_file_lock(lock_path: &Path) -> Result<FileLock, VortexError> {
@@ -348,11 +366,8 @@ pub fn acquire_file_lock(lock_path: &Path) -> Result<FileLock, VortexError> {
         .mode(0o600)
         .open(lock_path)?;
     fix_file_ownership(lock_path);
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(VortexError::Io(std::io::Error::last_os_error()));
-    }
-    Ok(FileLock { file })
+    file.lock()?;
+    Ok(FileLock { _file: file })
 }
 
 /// Generates a 256-bit cryptographically random hex token from `/dev/urandom` (fails closed).
@@ -364,7 +379,8 @@ pub fn generate_secure_token() -> Result<Zeroizing<String>, VortexError> {
         .map_err(|e| VortexError::Crypto(format!("Failed to read random entropy: {e}")))?;
     let mut hex = Zeroizing::new(String::with_capacity(64));
     for b in bytes {
-        hex.push_str(&format!("{b:02x}"));
+        use std::fmt::Write as _;
+        let _ = write!(&mut *hex, "{b:02x}");
     }
     bytes.zeroize();
     Ok(hex)
@@ -473,21 +489,17 @@ pub fn encrypt_fast(plaintext: &str) -> Result<Vec<u8>, VortexError> {
 }
 
 pub fn decrypt_auto(ciphertext: &[u8]) -> Result<String, VortexError> {
-    let header_slice = &ciphertext[..ciphertext.len().min(512)];
-    if header_slice.windows(9).any(|w| w == b"-> X25519") {
-        let id = get_or_create_x25519_identity()?;
-        let plain = age::decrypt(&id, ciphertext)
-            .map_err(|e| VortexError::Crypto(format!("x25519 decryption failed: {e}")))?;
-        return String::from_utf8(plain)
-            .map_err(|e| VortexError::Crypto(format!("Decrypted payload is not UTF-8: {e}")));
+    // Parse the age header via the real decryptor rather than raw byte substring matching.
+    if let Ok(decryptor) = age::Decryptor::new_buffered(ciphertext)
+        && let Ok(id) = get_or_create_x25519_identity()
+        && let Ok(mut reader) = decryptor.decrypt(std::iter::once(&id as &dyn age::Identity))
+    {
+        let mut plaintext = String::new();
+        reader.read_to_string(&mut plaintext)?;
+        return Ok(plaintext);
     }
-    if header_slice.windows(9).any(|w| w == b"-> scrypt") {
-        let key = read_legacy_master_key()?;
-        return decrypt_secret(ciphertext, &key);
-    }
-    Err(VortexError::Crypto(
-        "Unrecognized age recipient header".into(),
-    ))
+    let key = read_legacy_master_key()?;
+    decrypt_secret(ciphertext, &key)
 }
 
 pub fn decrypt_secret(ciphertext: &[u8], passphrase: &str) -> Result<String, VortexError> {

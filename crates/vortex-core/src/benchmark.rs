@@ -1,9 +1,8 @@
-use anyhow::{bail, Result};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use crate::error::{Result, VortexError};
+use crate::http::HttpRequest;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -21,40 +20,15 @@ fn active_socks_proxy() -> Option<String> {
 
 fn measure_upload(proxy: Option<&str>, timeout_secs: u64) -> Option<(f64, f64)> {
     let payload_size = 2 * 1024 * 1024usize;
-    let t_str = timeout_secs.max(4).to_string();
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fsSL",
-        "--max-time",
-        &t_str,
-        "-X",
-        "POST",
-        "--data-binary",
-        "@-",
-        "-w",
-        "%{time_total}:%{speed_upload}",
-        "-o",
-        "/dev/null",
-    ]);
-    if let Some(p) = proxy {
-        cmd.args(["-x", p]);
-    }
-    cmd.arg("https://speed.cloudflare.com/__up");
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let chunk = vec![b'0'; 65536];
-        for _ in 0..(payload_size / chunk.len()) {
-            if stdin.write_all(&chunk).is_err() {
-                break;
-            }
-        }
-    }
-    let out = child.wait_with_output().ok()?;
+    let body = vec![b'0'; payload_size];
+    let mut req = HttpRequest::get("https://speed.cloudflare.com/__up");
+    req.timeout = Duration::from_secs(timeout_secs.max(4));
+    req.proxy = proxy;
+    req.discard_body = true;
+    req.https_only = true;
+    req.write_out = Some("%{time_total}:%{speed_upload}");
+    req.extra_args = &["-X", "POST", "--data-binary", "@-"];
+    let out = req.send_with_stdin(&body).ok()?;
     // Accept exit 0 or curl max-time (28) when bytes were transferred
     if !out.status.success() && out.status.code() != Some(28) {
         return None;
@@ -78,30 +52,24 @@ fn measure_loaded_latency(proxy: Option<&str>, done: &AtomicBool) -> Option<u32>
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fsSL",
-        "--max-time",
-        "3",
-        "-o",
-        "/dev/null",
-        "-w",
-        "%{time_total}",
-    ]);
-    if let Some(p) = proxy {
-        cmd.args(["-x", p]);
-    }
-    cmd.arg("http://cp.cloudflare.com/generate_204");
+    let mut req = HttpRequest::get("https://cp.cloudflare.com/generate_204");
+    req.timeout = Duration::from_secs(3);
+    req.proxy = proxy;
+    req.discard_body = true;
+    req.https_only = true;
+    req.write_out = Some("%{time_total}");
     let start = Instant::now();
-    let out = cmd.output().ok()?;
+    let out = req.send().ok()?;
     if !out.status.success() {
         return None;
     }
     let ms = String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse::<f64>()
-        .map(|s| (s * 1000.0).max(1.0) as u32)
-        .unwrap_or_else(|_| start.elapsed().as_millis().max(1) as u32);
+        .map_or_else(
+            |_| start.elapsed().as_millis().max(1) as u32,
+            |s| (s * 1000.0).max(1.0) as u32,
+        );
     Some(ms)
 }
 
@@ -119,7 +87,7 @@ pub fn run_speed_test_with_proxy(timeout_secs: u64, proxy: Option<&str>) -> Resu
         "https://speed.hetzner.de/100MB.bin",
     ];
 
-    let t_str = timeout_secs.max(2).to_string();
+    let dl_timeout = Duration::from_secs(timeout_secs.max(2));
 
     for url in endpoints {
         let download_done = Arc::new(AtomicBool::new(false));
@@ -128,20 +96,13 @@ pub fn run_speed_test_with_proxy(timeout_secs: u64, proxy: Option<&str>) -> Resu
         let lat_handle =
             std::thread::spawn(move || measure_loaded_latency(proxy_clone.as_deref(), &done_cl));
 
-        let mut cmd = Command::new("curl");
-        cmd.args([
-            "-fsSL",
-            "--max-time",
-            &t_str,
-            "-w",
-            "%{time_total}:%{size_download}:%{speed_download}",
-            "-o",
-            "/dev/null",
-        ]);
-        if let Some(p) = proxy {
-            cmd.args(["-x", p]);
-        }
-        let out = cmd.arg(url).output();
+        let mut req = HttpRequest::get(url);
+        req.timeout = dl_timeout;
+        req.proxy = proxy;
+        req.discard_body = true;
+        req.https_only = true;
+        req.write_out = Some("%{time_total}:%{size_download}:%{speed_download}");
+        let out = req.send();
         download_done.store(true, Ordering::Relaxed);
         let loaded_latency_ms = lat_handle.join().ok().flatten();
 
@@ -154,7 +115,7 @@ pub fn run_speed_test_with_proxy(timeout_secs: u64, proxy: Option<&str>) -> Resu
             let parts: Vec<&str> = s.split(':').collect();
             if parts.len() == 3 {
                 let duration: f64 = parts[0].parse().unwrap_or(0.0);
-                let bytes: u64 = parts[1].parse::<f64>().map(|b| b as u64).unwrap_or(0);
+                let bytes: u64 = parts[1].parse::<f64>().map_or(0, |b| b as u64);
                 let speed_bytes: f64 = parts[2].parse().unwrap_or(0.0);
 
                 if bytes > 1024 && duration > 0.0 && speed_bytes > 0.0 {
@@ -179,7 +140,9 @@ pub fn run_speed_test_with_proxy(timeout_secs: u64, proxy: Option<&str>) -> Resu
         }
     }
 
-    bail!("all speed test endpoints timed out or failed to transfer data")
+    Err(VortexError::Network(
+        "all speed test endpoints timed out or failed to transfer data".to_string(),
+    ))
 }
 
 #[cfg(test)]

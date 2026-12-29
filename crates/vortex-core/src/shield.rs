@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use crate::error::{Result, ResultExt, VortexError};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -26,10 +26,10 @@ fn read_shield_state_file() -> Option<String> {
     if let Ok(s) = fs::read_to_string(&p) {
         return Some(s);
     }
-    if p != Path::new(SHIELD_STATE) {
-        if let Ok(s) = fs::read_to_string(SHIELD_STATE) {
-            return Some(s);
-        }
+    if p != Path::new(SHIELD_STATE)
+        && let Ok(s) = fs::read_to_string(SHIELD_STATE)
+    {
+        return Some(s);
     }
     None
 }
@@ -83,15 +83,13 @@ fn is_nftables_active_inner(allow_sudo: bool) -> bool {
             return false;
         }
     }
-    if allow_sudo && unsafe { libc::geteuid() != 0 } && crate::privilege::check_sudo_passwordless()
-    {
+    if allow_sudo && !crate::net::is_root() && crate::privilege::check_sudo_passwordless() {
         return Command::new("sudo")
             .args(["-n", "nft", "list", "table", "inet", NFT_TABLE_NAME])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+            .is_ok_and(|s| s.success());
     }
     false
 }
@@ -117,15 +115,13 @@ fn is_iptables_active_inner(allow_sudo: bool) -> bool {
             return false;
         }
     }
-    if allow_sudo && unsafe { libc::geteuid() != 0 } && crate::privilege::check_sudo_passwordless()
-    {
+    if allow_sudo && !crate::net::is_root() && crate::privilege::check_sudo_passwordless() {
         return Command::new("sudo")
             .args(["-n", "iptables", "-C", "OUTPUT", "-j", "VORTEX_SHIELD"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+            .is_ok_and(|s| s.success());
     }
     false
 }
@@ -141,18 +137,17 @@ pub fn is_armed() -> bool {
     // may be armed; otherwise avoid spamming auth/journal logs with `sudo -n true` every tick.
     let state_claims_armed = read_shield_state_file()
         .and_then(|s| serde_json::from_str::<ShieldStatus>(&s).ok())
-        .map(|st| st.armed)
-        .unwrap_or(false);
+        .is_some_and(|st| st.armed);
     is_nftables_active_inner(state_claims_armed) || is_iptables_active_inner(state_claims_armed)
 }
 
 pub fn status() -> ShieldStatus {
     let live_armed = is_armed();
-    if let Some(s) = read_shield_state_file() {
-        if let Ok(mut st) = serde_json::from_str::<ShieldStatus>(&s) {
-            st.armed = live_armed;
-            return st;
-        }
+    if let Some(s) = read_shield_state_file()
+        && let Ok(mut st) = serde_json::from_str::<ShieldStatus>(&s)
+    {
+        st.armed = live_armed;
+        return st;
     }
     ShieldStatus {
         armed: live_armed,
@@ -238,10 +233,12 @@ pub fn generate_nftables_ruleset(
     out.push_str("        # 3. Allow authorized tunnel interfaces (standalone prefix rules)\n");
     out.push_str("        oifname \"vx*\" accept\n");
     out.push_str("        oifname \"tun*\" accept\n");
-    if let Some(ifc) = iface.and_then(sanitize_iface_name) {
-        if !ifc.starts_with("vx") && !ifc.starts_with("tun") && ifc != "lo" {
-            out.push_str(&format!("        oifname \"{ifc}\" accept\n"));
-        }
+    if let Some(ifc) = iface.and_then(sanitize_iface_name)
+        && !ifc.starts_with("vx")
+        && !ifc.starts_with("tun")
+        && ifc != "lo"
+    {
+        out.push_str(&format!("        oifname \"{ifc}\" accept\n"));
     }
     out.push('\n');
 
@@ -352,29 +349,38 @@ fn exec_nft_stdin(use_sudo: bool, ruleset: &str) -> Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("Failed to spawn 'nft'")?;
+        .err_ctx(VortexError::Privilege, "Failed to spawn 'nft'")?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(ruleset.as_bytes())
-            .context("Failed to write ruleset to nft stdin")?;
+        stdin.write_all(ruleset.as_bytes()).err_ctx(
+            VortexError::Privilege,
+            "Failed to write ruleset to nft stdin",
+        )?;
     }
 
-    let output = child.wait_with_output().context("nft failed to finish")?;
+    let output = child
+        .wait_with_output()
+        .err_ctx(VortexError::Privilege, "nft failed to finish")?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
-        bail!("nft error (exit status {}): {}", output.status, err.trim());
+        return Err(VortexError::Privilege(format!(
+            "nft error (exit status {}): {}",
+            output.status,
+            err.trim()
+        )));
     }
     Ok(())
 }
 
 pub fn apply_nftables(ruleset: &str) -> Result<()> {
     if !have("nft") {
-        bail!("nftables binary 'nft' not found in PATH");
+        return Err(VortexError::Privilege(
+            "nftables binary 'nft' not found in PATH".to_string(),
+        ));
     }
 
     if let Err(err) = exec_nft_stdin(false, ruleset) {
-        if unsafe { libc::geteuid() != 0 } && crate::privilege::check_sudo_passwordless() {
+        if !crate::net::is_root() && crate::privilege::check_sudo_passwordless() {
             exec_nft_stdin(true, ruleset)?;
         } else {
             return Err(err);
@@ -394,60 +400,63 @@ pub fn disarm_nftables() -> Result<()> {
         .args(["delete", "table", "inet", NFT_TABLE_NAME])
         .output();
 
-    if let Ok(ref o) = out {
-        if o.status.success() {
-            info!("Deleted nftables table '{NFT_TABLE_NAME}'");
-            return Ok(());
-        }
+    if let Ok(ref o) = out
+        && o.status.success()
+    {
+        info!("Deleted nftables table '{NFT_TABLE_NAME}'");
+        return Ok(());
     }
 
-    if unsafe { libc::geteuid() != 0 } && crate::privilege::check_sudo_passwordless() {
+    if !crate::net::is_root() && crate::privilege::check_sudo_passwordless() {
         let so = Command::new("sudo")
             .args(["-n", "nft", "delete", "table", "inet", NFT_TABLE_NAME])
             .output()
-            .context("sudo nft delete table failed")?;
+            .err_ctx(VortexError::Privilege, "sudo nft delete table failed")?;
         if so.status.success() {
             info!("Deleted nftables table '{NFT_TABLE_NAME}' via sudo");
             return Ok(());
         }
-        bail!(
+        return Err(VortexError::Privilege(format!(
             "Failed to delete nftables table '{NFT_TABLE_NAME}': {}",
             String::from_utf8_lossy(&so.stderr).trim()
-        );
+        )));
     }
 
-    bail!("Failed to delete nftables table '{NFT_TABLE_NAME}' (root or CAP_NET_ADMIN required)")
+    Err(VortexError::Privilege(format!(
+        "Failed to delete nftables table '{NFT_TABLE_NAME}' (root or CAP_NET_ADMIN required)"
+    )))
 }
 
 fn run_iptables_cmd(bin: &str, args: &[&str]) -> Result<()> {
-    let o = Command::new(bin)
-        .args(args)
-        .output()
-        .with_context(|| format!("{bin} execution failed"))?;
+    let o = Command::new(bin).args(args).output().map_err(|e| {
+        VortexError::Privilege(format!("{}: {e}", format!("{bin} execution failed")))
+    })?;
     if o.status.success() {
         return Ok(());
     }
-    if unsafe { libc::geteuid() != 0 } && crate::privilege::check_sudo_passwordless() {
+    if !crate::net::is_root() && crate::privilege::check_sudo_passwordless() {
         let so = Command::new("sudo")
             .arg("-n")
             .arg(bin)
             .args(args)
             .output()
-            .with_context(|| format!("sudo {bin} execution failed"))?;
+            .map_err(|e| {
+                VortexError::Privilege(format!("{}: {e}", format!("sudo {bin} execution failed")))
+            })?;
         if so.status.success() {
             return Ok(());
         }
-        bail!(
+        return Err(VortexError::Privilege(format!(
             "sudo {bin} {} failed: {}",
             args.join(" "),
             String::from_utf8_lossy(&so.stderr).trim()
-        );
+        )));
     }
-    bail!(
+    Err(VortexError::Privilege(format!(
         "{bin} {} failed: {}",
         args.join(" "),
         String::from_utf8_lossy(&o.stderr).trim()
-    )
+    )))
 }
 
 fn clear_iptables_chain(bin: &str) {
@@ -465,18 +474,21 @@ fn clear_iptables_chain(bin: &str) {
 
 /// Cleans up stale kill-switch rules atomically and removes state files only once cleared.
 pub fn cleanup_stale_rules() -> Result<()> {
-    if unsafe { libc::geteuid() != 0 } && !is_armed() {
+    if !crate::net::is_root() && !is_armed() {
         return Ok(());
     }
     disarm_nftables()?;
 
-    if is_iptables_active() || unsafe { libc::geteuid() == 0 } {
+    if is_iptables_active() || crate::net::is_root() {
         clear_iptables_chain("iptables");
         clear_iptables_chain("ip6tables");
     }
 
     if is_armed() {
-        bail!("Firewall kill-switch rules are still active in kernel (insufficient privileges)");
+        return Err(VortexError::Privilege(
+            "Firewall kill-switch rules are still active in kernel (insufficient privileges)"
+                .to_string(),
+        ));
     }
 
     let _ = fs::remove_file(shield_state_path());
@@ -497,7 +509,7 @@ pub fn arm_with_options(
     let backend = if have("nft") {
         let ruleset = generate_nftables_ruleset(clean_iface, server_endpoint, allow_lan);
         match apply_nftables(&ruleset) {
-            Ok(_) => {
+            Ok(()) => {
                 // Clean any legacy iptables chain if present
                 if is_iptables_active() {
                     clear_iptables_chain("iptables");
@@ -538,7 +550,10 @@ fn arm_iptables_fallback(
     allow_lan: bool,
 ) -> Result<()> {
     if !have("iptables") {
-        bail!("Neither 'nft' nor 'iptables' found — kill-switch requires firewall tooling");
+        return Err(VortexError::Privilege(
+            "Neither 'nft' nor 'iptables' found — kill-switch requires firewall tooling"
+                .to_string(),
+        ));
     }
 
     clear_iptables_chain("iptables");

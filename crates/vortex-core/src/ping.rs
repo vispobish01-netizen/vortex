@@ -1,9 +1,9 @@
 //! Latency measurement for profiles (server reachability) and for the live tunnel.
 //!
-//! * TCP-based protocols (VLESS / VMess / Trojan / Shadowsocks / AnyTLS): TCP handshake RTT.
+//! * TCP-based protocols (VLESS / `VMess` / Trojan / Shadowsocks / AnyTLS): TCP handshake RTT.
 //! * UDP/QUIC-native protocols (Hysteria2 / TUIC): ICMP echo RTT, falling back to TCP handshake.
 
-use crate::model::{parse_host_port, Kind, Profile};
+use crate::model::{Kind, Profile, parse_host_port};
 use std::{
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     process::{Command, Stdio},
@@ -93,7 +93,7 @@ pub fn measure(p: &Profile) -> Ping {
     } else {
         tcp_ms(&host, port, t)
     };
-    ms.map(Ping::Ms).unwrap_or(Ping::Timeout)
+    ms.map_or(Ping::Timeout, Ping::Ms)
 }
 
 /// One RTT sample through the live tunnel (or local SOCKS5 proxy in Proxy mode).
@@ -103,21 +103,13 @@ pub fn probe() -> Option<u32> {
     {
         let proxy_url = format!("socks5h://127.0.0.1:{}", crate::tunnel::PROXY_PORT);
         let t = Instant::now();
-        let out = Command::new("curl")
-            .args([
-                "-fsS",
-                "-o",
-                "/dev/null",
-                "--max-time",
-                "3",
-                "-x",
-                &proxy_url,
-                "http://cp.cloudflare.com/generate_204",
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
+        let mut req = crate::http::HttpRequest::get("https://cp.cloudflare.com/generate_204");
+        req.timeout = Duration::from_secs(3);
+        req.proxy = Some(&proxy_url);
+        req.discard_body = true;
+        req.follow_redirects = false;
+        req.https_only = true;
+        let out = req.send().ok()?;
         if out.status.success() {
             return Some((t.elapsed().as_millis() as u32).max(1));
         }
@@ -145,11 +137,13 @@ where
     for _ in 0..n {
         let q = q.clone();
         let done = done.clone();
-        thread::spawn(move || loop {
-            let job = q.lock().ok().and_then(|mut v| v.pop());
-            let Some(p) = job else { break };
-            let r = measure(&p);
-            done(p.id.clone(), r);
+        thread::spawn(move || {
+            loop {
+                let job = q.lock().ok().and_then(|mut v| v.pop());
+                let Some(p) = job else { break };
+                let r = measure(&p);
+                done(p.id.clone(), r);
+            }
         });
     }
 }

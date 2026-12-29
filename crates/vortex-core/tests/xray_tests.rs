@@ -1,4 +1,7 @@
+#![allow(clippy::unwrap_used)]
+
 use sha2::{Digest, Sha256, Sha512};
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use vortex_core::model::{CoreEngine, Kind, Security, Transport};
@@ -82,8 +85,8 @@ fn test_raw_xray_json_parsing() {
 
 #[test]
 fn test_classic_shadowsocks_outbound_generation() {
-    use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
     use vortex_core::xray::config::generate_xray_outbound;
 
     let encoded = STANDARD.encode("aes-256-gcm:supersecret@vpn.shadow.org:8388");
@@ -156,9 +159,11 @@ fn test_xray_config_generation_full_snapshot() {
     let rules = cfg["routing"]["rules"]
         .as_array()
         .expect("Routing rules must be an array");
-    assert!(rules
-        .iter()
-        .any(|r| r["outboundTag"] == "api" && r["inboundTag"] == serde_json::json!(["api-in"])));
+    assert!(
+        rules
+            .iter()
+            .any(|r| r["outboundTag"] == "api" && r["inboundTag"] == serde_json::json!(["api-in"]))
+    );
     assert!(rules.iter().any(|r| r["outboundTag"] == "proxy"));
 }
 

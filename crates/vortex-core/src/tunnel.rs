@@ -1,6 +1,10 @@
+#![expect(
+    unsafe_code,
+    reason = "POSIX access, waitpid, kill, and setsid pre_exec"
+)]
 use crate::backend::{resolve_backend, resolve_backend_for_session};
+use crate::error::{Result, VortexError};
 use crate::model::{Kind, Profile};
-use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -44,11 +48,27 @@ pub struct Session {
     pub conf: String,
 }
 
+impl Session {
+    /// Returns the canonical backend label for this session (`"sing-box"`, `"sing-box+xray"`, or `"xray"`).
+    pub fn backend_label(&self) -> &'static str {
+        match self.backend.as_deref() {
+            Some("sing-box+xray") => "sing-box+xray",
+            Some("sing-box") => "sing-box",
+            Some("xray" | "xray-bridge") => "xray",
+            _ if self.conf.ends_with("singbox.json") && self.sidecar_pid.is_some() => {
+                "sing-box+xray"
+            }
+            _ if self.conf.ends_with("singbox.json") => "sing-box",
+            _ if self.kind == Kind::Xray || self.conf.contains("xray") => "xray",
+            _ => "sing-box",
+        }
+    }
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn dir_is_writable(path: &Path) -> bool {
@@ -59,12 +79,12 @@ fn dir_is_writable(path: &Path) -> bool {
 }
 
 pub fn active_run_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("VORTEX_RUN_DIR") {
-        if !dir.is_empty() {
-            let p = PathBuf::from(dir);
-            let _ = fs::create_dir_all(&p);
-            return p;
-        }
+    if let Ok(dir) = std::env::var("VORTEX_RUN_DIR")
+        && !dir.is_empty()
+    {
+        let p = PathBuf::from(dir);
+        let _ = fs::create_dir_all(&p);
+        return p;
     }
     let default_run = Path::new(RUN);
     if default_run.is_dir() {
@@ -75,16 +95,16 @@ pub fn active_run_dir() -> PathBuf {
         let _ = fs::set_permissions(default_run, fs::Permissions::from_mode(0o755));
         return default_run.to_path_buf();
     }
-    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !dir.is_empty() {
-            let user_run = PathBuf::from(dir).join("vortex");
-            if fs::create_dir_all(&user_run).is_ok() {
-                let _ = fs::set_permissions(&user_run, fs::Permissions::from_mode(0o700));
-                return user_run;
-            }
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
+        && !dir.is_empty()
+    {
+        let user_run = PathBuf::from(dir).join("vortex");
+        if fs::create_dir_all(&user_run).is_ok() {
+            let _ = fs::set_permissions(&user_run, fs::Permissions::from_mode(0o700));
+            return user_run;
         }
     }
-    let uid = unsafe { libc::getuid() };
+    let uid = crate::net::real_uid();
     let tmp = PathBuf::from(format!("/tmp/vortex-{uid}"));
     if let Ok(meta) = fs::symlink_metadata(&tmp) {
         if !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid {
@@ -113,7 +133,7 @@ fn sess_path() -> PathBuf {
 fn write_session(s: &Session) -> Result<()> {
     let path = sess_path();
     let json = serde_json::to_string(s)?;
-    crate::crypto::atomic_write_mode(&path, json.as_bytes(), 0o644)?;
+    crate::crypto::atomic_write_mode(&path, json.as_bytes(), 0o600)?;
     crate::crypto::fix_file_ownership(&path);
     Ok(())
 }
@@ -127,9 +147,7 @@ pub fn write_secret_path(path: &Path, content: &str) -> Result<()> {
 
 pub fn is_proxy_only_mode(_p: &Profile) -> bool {
     crate::storage::get_mode_preference().is_proxy()
-        || std::env::var("VORTEX_MODE")
-            .map(|m| m.eq_ignore_ascii_case("proxy"))
-            .unwrap_or(false)
+        || std::env::var("VORTEX_MODE").is_ok_and(|m| m.eq_ignore_ascii_case("proxy"))
 }
 
 /// Returns true if the local mixed/SOCKS5 proxy port (`127.0.0.1:PROXY_PORT`) is accepting connections.
@@ -157,8 +175,7 @@ pub fn proc_alive(pid: u32) -> bool {
                 .next()
                 .and_then(|r| r.trim_start().chars().next())
         })
-        .map(|c| c != 'Z')
-        .unwrap_or(false)
+        .is_some_and(|c| c != 'Z')
 }
 
 pub fn ifaces() -> Vec<String> {
@@ -209,11 +226,10 @@ pub fn default_egress_interface() -> Option<String> {
 
 /// Reads the last `n` lines of a specific log file (bounded to last 64 KiB).
 pub fn tail_log_from(path: &Path, n: usize) -> Vec<String> {
-    let mut f = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return Vec::new(),
+    let Ok(mut f) = fs::File::open(path) else {
+        return Vec::new();
     };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let len = f.metadata().map_or(0, |m| m.len());
     let offset = len.saturating_sub(65536);
     if f.seek(SeekFrom::Start(offset)).is_err() {
         return Vec::new();
@@ -223,11 +239,11 @@ pub fn tail_log_from(path: &Path, n: usize) -> Vec<String> {
         return Vec::new();
     }
     let lines: Vec<&str> = buf.lines().collect();
-    let start = if offset > 0 && lines.len() > 1 { 1 } else { 0 };
+    let start = usize::from(offset > 0 && lines.len() > 1);
     let valid_lines = &lines[start..];
     valid_lines[valid_lines.len().saturating_sub(n)..]
         .iter()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect()
 }
 
@@ -243,18 +259,17 @@ pub fn tail_log(n: usize) -> Vec<String> {
 // ───────────────────────── session ─────────────────────────
 
 fn read_session() -> Option<Session> {
-    if let Ok(content) = fs::read_to_string(sess_path()) {
-        if let Ok(s) = serde_json::from_str(&content) {
-            return Some(s);
-        }
+    if let Ok(content) = fs::read_to_string(sess_path())
+        && let Ok(s) = serde_json::from_str(&content)
+    {
+        return Some(s);
     }
     let default_sess = Path::new(RUN).join("session.json");
-    if default_sess != sess_path() {
-        if let Ok(content) = fs::read_to_string(&default_sess) {
-            if let Ok(s) = serde_json::from_str(&content) {
-                return Some(s);
-            }
-        }
+    if default_sess != sess_path()
+        && let Ok(content) = fs::read_to_string(&default_sess)
+        && let Ok(s) = serde_json::from_str(&content)
+    {
+        return Some(s);
     }
     None
 }
@@ -266,19 +281,17 @@ pub fn load_session() -> Option<Session> {
         Some(p) => proc_alive(p),
         None => iface_exists(&s.iface),
     };
-    let sidecar_up = s.sidecar_pid.map(proc_alive).unwrap_or(true);
+    let sidecar_up = s.sidecar_pid.is_none_or(proc_alive);
     if main_up && sidecar_up {
         Some(s)
     } else {
-        if main_up {
-            if let Some(p) = s.pid {
-                kill_pid(p);
-            }
+        if main_up && let Some(p) = s.pid {
+            kill_pid(p);
         }
-        if let Some(sp) = s.sidecar_pid {
-            if proc_alive(sp) {
-                kill_pid(sp);
-            }
+        if let Some(sp) = s.sidecar_pid
+            && proc_alive(sp)
+        {
+            kill_pid(sp);
         }
         let _ = fs::remove_file(sess_path());
         let _ = fs::remove_file(Path::new(RUN).join("session.json"));
@@ -350,7 +363,11 @@ pub(crate) fn clash_http_request_on(
     stream.write_all(req.as_bytes()).ok()?;
 
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).ok()?;
+    // Cap Clash API responses to 4 MiB to prevent unbounded memory growth.
+    stream
+        .take(4 * 1024 * 1024)
+        .read_to_end(&mut response)
+        .ok()?;
 
     let hdr_end = response.windows(4).position(|w| w == b"\r\n\r\n")?;
     let header_str = String::from_utf8_lossy(&response[..hdr_end]);
@@ -390,25 +407,25 @@ pub fn bytes(iface: &str) -> Option<(u64, u64)> {
                 .parse()
                 .ok()
         };
-        if let (Some(rx), Some(tx)) = (r("rx_bytes"), r("tx_bytes")) {
-            if rx > 0 || tx > 0 {
-                return Some((rx, tx));
-            }
+        if let (Some(rx), Some(tx)) = (r("rx_bytes"), r("tx_bytes"))
+            && (rx > 0 || tx > 0)
+        {
+            return Some((rx, tx));
         }
     }
 
     // 2 & 3. Query sing-box Clash API or Xray gRPC stats for our TUN/proxy endpoint
     if iface == TUN_IF || iface.contains(':') {
-        if let Some((rx, tx)) = query_clash_traffic() {
-            if rx > 0 || tx > 0 || iface.contains(':') {
-                return Some((rx, tx));
-            }
+        if let Some((rx, tx)) = query_clash_traffic()
+            && (rx > 0 || tx > 0 || iface.contains(':'))
+        {
+            return Some((rx, tx));
         }
 
-        if let Some((rx, tx)) = crate::xray::backend::query_xray_stats() {
-            if rx > 0 || tx > 0 || iface.contains(':') {
-                return Some((rx, tx));
-            }
+        if let Some((rx, tx)) = crate::xray::backend::query_xray_stats()
+            && (rx > 0 || tx > 0 || iface.contains(':'))
+        {
+            return Some((rx, tx));
         }
     }
 
@@ -480,7 +497,7 @@ fn parse_ss_output(text: &str) -> Vec<ActiveFlow> {
             let peer = parts[peer_idx];
             let proc_info = parts.get(proc_idx).copied().unwrap_or("");
             let proc_name = if let Some((_, rest)) = proc_info.split_once("users:((\"") {
-                rest.split_once('"').map(|(n, _)| n).unwrap_or("unknown")
+                rest.split_once('"').map_or("unknown", |(n, _)| n)
             } else {
                 "kernel"
             };
@@ -503,59 +520,57 @@ fn parse_ss_output(text: &str) -> Vec<ActiveFlow> {
 }
 
 pub fn active_flows() -> Vec<ActiveFlow> {
-    if let Some((status, body)) = clash_http_request("GET", "/connections", 200) {
-        if (200..300).contains(&status) {
-            if let Ok(val) = serde_json::from_slice::<Value>(&body) {
-                if let Some(conns) = val["connections"].as_array() {
-                    let mut flows = vec![];
-                    for c in conns {
-                        let id = c["id"].as_str().unwrap_or("").to_string();
-                        let net = c["metadata"]["network"]
-                            .as_str()
-                            .unwrap_or("tcp")
-                            .to_string();
-                        let host = c["metadata"]["host"].as_str().unwrap_or("").to_string();
-                        let dst_ip = c["metadata"]["destinationIP"].as_str().unwrap_or("");
-                        let dst_p = c["metadata"]["destinationPort"].as_str().unwrap_or("");
-                        let destination = if !dst_ip.is_empty() {
-                            format!("{dst_ip}:{dst_p}")
-                        } else {
-                            host.clone()
-                        };
-                        let src_ip = c["metadata"]["sourceIP"].as_str().unwrap_or("");
-                        let src_p = c["metadata"]["sourcePort"].as_str().unwrap_or("");
-                        let source = format!("{src_ip}:{src_p}");
-                        let proc_path = c["metadata"]["processPath"].as_str().unwrap_or("");
-                        let process = if !proc_path.is_empty() {
-                            proc_path
-                                .rsplit('/')
-                                .next()
-                                .unwrap_or(proc_path)
-                                .to_string()
-                        } else {
-                            "system".to_string()
-                        };
-                        let upload = c["upload"].as_u64().unwrap_or(0);
-                        let download = c["download"].as_u64().unwrap_or(0);
+    if let Some((status, body)) = clash_http_request("GET", "/connections", 200)
+        && (200..300).contains(&status)
+        && let Ok(val) = serde_json::from_slice::<Value>(&body)
+        && let Some(conns) = val["connections"].as_array()
+    {
+        let mut flows = vec![];
+        for c in conns {
+            let id = c["id"].as_str().unwrap_or("").to_string();
+            let net = c["metadata"]["network"]
+                .as_str()
+                .unwrap_or("tcp")
+                .to_string();
+            let host = c["metadata"]["host"].as_str().unwrap_or("").to_string();
+            let dst_ip = c["metadata"]["destinationIP"].as_str().unwrap_or("");
+            let dst_p = c["metadata"]["destinationPort"].as_str().unwrap_or("");
+            let destination = if dst_ip.is_empty() {
+                host.clone()
+            } else {
+                format!("{dst_ip}:{dst_p}")
+            };
+            let src_ip = c["metadata"]["sourceIP"].as_str().unwrap_or("");
+            let src_p = c["metadata"]["sourcePort"].as_str().unwrap_or("");
+            let source = format!("{src_ip}:{src_p}");
+            let proc_path = c["metadata"]["processPath"].as_str().unwrap_or("");
+            let process = if proc_path.is_empty() {
+                "system".to_string()
+            } else {
+                proc_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(proc_path)
+                    .to_string()
+            };
+            let upload = c["upload"].as_u64().unwrap_or(0);
+            let download = c["download"].as_u64().unwrap_or(0);
 
-                        flows.push(ActiveFlow {
-                            id,
-                            network: net,
-                            host,
-                            destination,
-                            source,
-                            process,
-                            upload,
-                            download,
-                            duration_secs: None,
-                            rule: c["rule"].as_str().map(String::from),
-                        });
-                    }
-                    if !flows.is_empty() {
-                        return flows;
-                    }
-                }
-            }
+            flows.push(ActiveFlow {
+                id,
+                network: net,
+                host,
+                destination,
+                source,
+                process,
+                upload,
+                download,
+                duration_secs: None,
+                rule: c["rule"].as_str().map(String::from),
+            });
+        }
+        if !flows.is_empty() {
+            return flows;
         }
     }
 
@@ -563,12 +578,12 @@ pub fn active_flows() -> Vec<ActiveFlow> {
         ["-ntup", "state", "established"].as_slice(),
         ["-ntp", "state", "established"].as_slice(),
     ] {
-        if let Ok(o) = Command::new("ss").args(ss_args).output() {
-            if o.status.success() {
-                let flows = parse_ss_output(&String::from_utf8_lossy(&o.stdout));
-                if !flows.is_empty() {
-                    return flows;
-                }
+        if let Ok(o) = Command::new("ss").args(ss_args).output()
+            && o.status.success()
+        {
+            let flows = parse_ss_output(&String::from_utf8_lossy(&o.stdout));
+            if !flows.is_empty() {
+                return flows;
             }
         }
     }
@@ -579,13 +594,15 @@ pub fn active_flows() -> Vec<ActiveFlow> {
 fn validate_flow_id(id: &str) -> Result<&str> {
     let trimmed = id.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
-        bail!("Invalid flow ID length");
+        return Err(VortexError::Backend("Invalid flow ID length".to_string()));
     }
     if !trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        bail!("Flow ID contains illegal characters");
+        return Err(VortexError::Backend(
+            "Flow ID contains illegal characters".to_string(),
+        ));
     }
     Ok(trimmed)
 }
@@ -596,10 +613,12 @@ pub fn kill_flow(id: &str) -> Result<()> {
     let path = format!("/connections/{trimmed}");
     match clash_http_request("DELETE", &path, 300) {
         Some((status, _)) if (200..300).contains(&status) || status == 204 => Ok(()),
-        Some((status, _)) => {
-            bail!("Clash controller rejected kill for flow '{trimmed}' (HTTP {status})")
-        }
-        None => bail!("sing-box Clash controller (127.0.0.1:9090) unreachable"),
+        Some((status, _)) => Err(VortexError::Backend(format!(
+            "Clash controller rejected kill for flow '{trimmed}' (HTTP {status})"
+        ))),
+        None => Err(VortexError::Backend(
+            "sing-box Clash controller (127.0.0.1:9090) unreachable".to_string(),
+        )),
     }
 }
 
@@ -614,8 +633,11 @@ pub fn connect(p: &Profile) -> Result<Session> {
     let shield_wanted = crate::shield::is_enabled_preference() && !is_proxy_only;
 
     if shield_wanted {
-        crate::shield::arm(Some(TUN_IF), Some(&p.server))
-            .map_err(|e| anyhow::anyhow!("Kill-switch shield failed to arm before connect: {e}"))?;
+        crate::shield::arm(Some(TUN_IF), Some(&p.server)).map_err(|e| {
+            VortexError::Backend(format!(
+                "Kill-switch shield failed to arm before connect: {e}"
+            ))
+        })?;
     }
 
     let r_dir = active_run_dir();
@@ -627,17 +649,18 @@ pub fn connect(p: &Profile) -> Result<Session> {
         let _ = resolve_backend_for_session(&s).stop(&s);
         return Err(e);
     }
-    crate::store::set_last(&s.id);
+    crate::storage::set_last(&s.id);
 
-    if shield_wanted && s.iface != TUN_IF {
-        if let Err(e) = crate::shield::arm(Some(&s.iface), Some(&s.server)) {
-            let _ = resolve_backend_for_session(&s).stop(&s);
-            let _ = fs::remove_file(sess_path());
-            return Err(anyhow::anyhow!(
-                "Kill-switch shield failed to bind interface '{}': {e}",
-                s.iface
-            ));
-        }
+    if shield_wanted
+        && s.iface != TUN_IF
+        && let Err(e) = crate::shield::arm(Some(&s.iface), Some(&s.server))
+    {
+        let _ = resolve_backend_for_session(&s).stop(&s);
+        let _ = fs::remove_file(sess_path());
+        return Err(VortexError::Backend(format!(
+            "Kill-switch shield failed to bind interface '{}': {e}",
+            s.iface
+        )));
     }
 
     Ok(s)
@@ -789,15 +812,12 @@ pub fn disconnect() -> Result<()> {
         let _ = Command::new("ip")
             .args(["link", "delete", "dev", TUN_IF])
             .output();
-        if iface_exists(TUN_IF) && unsafe { libc::geteuid() != 0 } {
+        if iface_exists(TUN_IF) && !crate::net::is_root() {
             let _ = Command::new("sudo")
                 .args(["-n", "ip", "link", "delete", "dev", TUN_IF])
                 .output();
         }
     }
-    let _ = fs::remove_file(sess_path());
-    let _ = fs::remove_file(Path::new(RUN).join("session.json"));
-    let _ = fs::remove_file(run_path("clash_secret"));
     if crate::shield::is_armed() && !crate::shield::is_enabled_preference() {
         let _ = crate::shield::disarm();
     }
@@ -808,6 +828,7 @@ pub fn reap_pid(pid: u32) {
     if pid <= 1 || pid > i32::MAX as u32 {
         return;
     }
+    // SAFETY: `pid` is bounded to `(1, i32::MAX]`, so casting cannot wrap or target init/group.
     unsafe {
         let _ = libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG);
     }
@@ -818,6 +839,7 @@ pub fn kill_pid(pid: u32) {
     if pid <= 1 || pid > i32::MAX as u32 {
         return;
     }
+    // SAFETY: `pid` is bounded to `(1, i32::MAX]`, targeting a single non-init process.
     unsafe {
         libc::kill(pid as i32, libc::SIGTERM);
     }
@@ -829,6 +851,7 @@ pub fn kill_pid(pid: u32) {
         }
         sleep(Duration::from_millis(50));
     }
+    // SAFETY: `pid` is bounded to `(1, i32::MAX]`, targeting a single non-init process.
     unsafe {
         libc::kill(pid as i32, libc::SIGKILL);
     }
@@ -839,7 +862,7 @@ pub fn kill_pid(pid: u32) {
         }
         sleep(Duration::from_millis(20));
     }
-    if proc_alive(pid) && unsafe { libc::geteuid() != 0 } {
+    if proc_alive(pid) && !crate::net::is_root() {
         let _ = Command::new("sudo")
             .args(["-n", "kill", "-TERM", &pid.to_string()])
             .output();
@@ -854,6 +877,7 @@ pub fn kill_pid(pid: u32) {
 }
 
 pub fn spawn_detached_with_log(cmd: &mut Command, log: fs::File) -> Result<u32> {
+    // SAFETY: `setsid` is async-signal-safe and detaches only the newly forked child process.
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
@@ -871,10 +895,7 @@ pub fn spawn_detached_with_log(cmd: &mut Command, log: fs::File) -> Result<u32> 
 // ───────────────────────── kernel checks & sing-box sanitizers ─────────────────────────
 
 pub fn ipv6_supported() -> bool {
-    if fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6")
-        .ok()
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false)
+    if fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6").is_ok_and(|s| s.trim() == "1")
     {
         return false;
     }
@@ -891,30 +912,24 @@ pub fn sanitize_singbox_rules(rules: &mut Vec<Value>, rule_sets: &[Value]) {
 
     rules.retain_mut(|rule| {
         if let Some(obj) = rule.as_object_mut() {
-            if let Some(rs_val) = obj.get_mut("rule_set") {
-                if let Some(arr) = rs_val.as_array_mut() {
-                    arr.retain(|t| {
-                        t.as_str()
-                            .map(|s| defined_rule_sets.contains(s))
-                            .unwrap_or(false)
-                    });
-                    if arr.is_empty() {
-                        obj.remove("rule_set");
-                    }
+            if let Some(rs_val) = obj.get_mut("rule_set")
+                && let Some(arr) = rs_val.as_array_mut()
+            {
+                arr.retain(|t| t.as_str().is_some_and(|s| defined_rule_sets.contains(s)));
+                if arr.is_empty() {
+                    obj.remove("rule_set");
                 }
             }
             let is_matcherless_action = obj
                 .get("action")
                 .and_then(|v| v.as_str())
-                .map(|a| matches!(a, "sniff" | "resolve"))
-                .unwrap_or(false);
+                .is_some_and(|a| matches!(a, "sniff" | "resolve"));
             if is_matcherless_action {
                 return true;
             }
-            let has_matchers = obj
-                .keys()
-                .any(|k| k != "action" && k != "outbound" && k != "tag" && k != "description");
-            has_matchers
+
+            obj.keys()
+                .any(|k| k != "action" && k != "outbound" && k != "tag" && k != "description")
         } else {
             true
         }
@@ -974,71 +989,60 @@ pub fn start_ephemeral_proxy(
     let mut cleanup = TempDirCleanup(Some(temp_dir.clone()));
 
     let engine = profile.effective_engine();
-    let (mut cmd, http_port) = if engine == crate::model::CoreEngine::Xray
-        || profile.needs_xray_core()
-    {
-        let bin = crate::xray::resolve_xray_binary()?;
-        let (http_p, api_p) = crate::xray::XrayBackend::pick_two_free_ports();
-        let cfg = crate::xray::config::generate_xray_ephemeral_config(
-            profile, socks_port, http_p, api_p, None,
-        )?;
-        let conf_path = temp_dir.join("xray.json");
-        crate::crypto::atomic_write_mode(
-            &conf_path,
-            serde_json::to_string_pretty(&cfg)?.as_bytes(),
-            0o600,
-        )?;
-        let mut c = Command::new(bin);
-        if let Some(asset_dir) = crate::xray::install::geo_assets_dir() {
-            c.env("XRAY_LOCATION_ASSET", asset_dir);
-        }
-        c.args(["run", "-c"]).arg(&conf_path);
-        (c, http_p)
-    } else {
-        let bin = crate::privilege::resolve_singbox_binary()
-            .ok_or_else(|| anyhow::anyhow!("sing-box binary not found"))?;
-        let log_path = temp_dir.join("core.log");
-        let cfg = if profile.payload_kind == crate::model::ProfilePayloadKind::CustomConfig {
-            let mut val: Value = serde_json::from_str(profile.data.trim())?;
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "inbounds".to_string(),
-                    serde_json::json!([{
-                        "type": "mixed",
-                        "tag": "mixed-in",
-                        "listen": "127.0.0.1",
-                        "listen_port": socks_port
-                    }]),
-                );
-                obj.remove("experimental");
+    let (mut cmd, http_port) =
+        if engine == crate::model::CoreEngine::Xray || profile.needs_xray_core() {
+            let bin = crate::xray::resolve_xray_binary()?;
+            let (http_p, api_p) = crate::xray::XrayBackend::pick_two_free_ports();
+            let cfg = crate::xray::config::generate_xray_ephemeral_config(
+                profile, socks_port, http_p, api_p, None,
+            )?;
+            let conf_path = temp_dir.join("xray.json");
+            crate::crypto::atomic_write_mode(
+                &conf_path,
+                serde_json::to_string_pretty(&cfg)?.as_bytes(),
+                0o600,
+            )?;
+            let mut c = Command::new(bin);
+            if let Some(asset_dir) = crate::xray::install::geo_assets_dir() {
+                c.env("XRAY_LOCATION_ASSET", asset_dir);
             }
-            val
+            c.args(["run", "-c"]).arg(&conf_path);
+            (c, http_p)
         } else {
-            let (_, outbound, _, _) = crate::parser::singbox_outbound_from_str(&profile.data)?;
-            serde_json::json!({
-                "log": {"level": "error", "output": log_path.to_string_lossy()},
-                "dns": {
-                    "servers": [
-                        {"type": "udp", "tag": "bootstrap", "server": "1.1.1.1"},
-                        {"type": "https", "tag": "remote", "server": "1.1.1.1", "path": "/dns-query", "detour": "proxy"}
-                    ],
-                    "final": "remote"
-                },
-                "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": socks_port}],
-                "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
-                "route": {"default_domain_resolver": "bootstrap", "final": "proxy"}
-            })
+            let bin = crate::privilege::resolve_singbox_binary()
+                .ok_or_else(|| VortexError::Backend("sing-box binary not found".to_string()))?;
+            let log_path = temp_dir.join("core.log");
+            let cfg = if profile.payload_kind == crate::model::ProfilePayloadKind::CustomConfig {
+                let mut val: Value = serde_json::from_str(profile.data.trim())?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "inbounds".to_string(),
+                        serde_json::json!([{
+                            "type": "mixed",
+                            "tag": "mixed-in",
+                            "listen": "127.0.0.1",
+                            "listen_port": socks_port
+                        }]),
+                    );
+                    obj.remove("experimental");
+                }
+                val
+            } else {
+                let (_, outbound, _, _) = crate::parser::singbox_outbound_from_str(&profile.data)?;
+                crate::backends::singbox::SingBoxBackend::build_ephemeral_config(
+                    outbound, &log_path, socks_port,
+                )
+            };
+            let conf_path = temp_dir.join("singbox.json");
+            crate::crypto::atomic_write_mode(
+                &conf_path,
+                serde_json::to_string_pretty(&cfg)?.as_bytes(),
+                0o600,
+            )?;
+            let mut c = Command::new(bin);
+            c.args(["run", "-c"]).arg(&conf_path);
+            (c, socks_port)
         };
-        let conf_path = temp_dir.join("singbox.json");
-        crate::crypto::atomic_write_mode(
-            &conf_path,
-            serde_json::to_string_pretty(&cfg)?.as_bytes(),
-            0o600,
-        )?;
-        let mut c = Command::new(bin);
-        c.args(["run", "-c"]).arg(&conf_path);
-        (c, socks_port)
-    };
 
     let log = fs::File::create(temp_dir.join("exec.log"))?;
     let pid = spawn_detached_with_log(&mut cmd, log)?;
@@ -1046,7 +1050,10 @@ pub fn start_ephemeral_proxy(
         if !proc_alive(pid) {
             reap_pid(pid);
             let err = fs::read_to_string(temp_dir.join("exec.log")).unwrap_or_default();
-            bail!("Ephemeral proxy exited unexpectedly: {}", err.trim());
+            return Err(VortexError::Backend(format!(
+                "Ephemeral proxy exited unexpectedly: {}",
+                err.trim()
+            )));
         }
         if TcpStream::connect_timeout(
             &SocketAddr::from(([127, 0, 0, 1], socks_port)),
@@ -1066,7 +1073,9 @@ pub fn start_ephemeral_proxy(
     }
 
     kill_pid(pid);
-    bail!("Timed out waiting for ephemeral proxy on 127.0.0.1:{socks_port}");
+    Err(VortexError::Backend(format!(
+        "Timed out waiting for ephemeral proxy on 127.0.0.1:{socks_port}"
+    )))
 }
 
 #[cfg(test)]

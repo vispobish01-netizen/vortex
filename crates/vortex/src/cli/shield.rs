@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use vortex_core::ipc::{IpcRequest, IpcResponse};
 use vortex_core::{shield, tunnel};
 
@@ -42,7 +42,7 @@ fn apply_shield_action(args: &[String], enable: Option<bool>) -> Result<()> {
         }
     }
 
-    if unsafe { libc::geteuid() } != 0 {
+    if !vortex_core::net::is_root() {
         return reexec_sudo(args, false);
     }
 
@@ -70,7 +70,7 @@ fn apply_shield_action(args: &[String], enable: Option<bool>) -> Result<()> {
 
 pub fn handle_shield(args: &[String]) -> Result<()> {
     // Always default to read-only `status` when invoked with no subcommand (safe even when piped!)
-    let sub = args.get(1).map(String::as_str).unwrap_or("status");
+    let sub = args.get(1).map_or("status", String::as_str);
     match sub {
         "toggle" => apply_shield_action(args, None),
         "on" | "enable" | "arm" => apply_shield_action(args, Some(true)),
@@ -109,7 +109,9 @@ pub fn handle_shield(args: &[String]) -> Result<()> {
             if let Some(s) = srv {
                 println!("  Exempt Server   : {s}");
             }
-            println!("\n\x1b[2mToggle with `vortex shield on`, `vortex shield off`, or `vortex shield toggle`\x1b[0m");
+            println!(
+                "\n\x1b[2mToggle with `vortex shield on`, `vortex shield off`, or `vortex shield toggle`\x1b[0m"
+            );
             Ok(())
         }
         other => bail!("unknown shield action '{other}' — choices: on, off, toggle, status"),

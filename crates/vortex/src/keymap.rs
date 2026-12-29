@@ -509,12 +509,11 @@ pub fn parse_key_spec(s: &str) -> Option<(KeyCode, KeyModifiers)> {
         "delete" | "del" => KeyCode::Delete,
         "insert" | "ins" => KeyCode::Insert,
         other => {
-            if let Some(num_str) = other.strip_prefix('f') {
-                if let Ok(n) = num_str.parse::<u8>() {
-                    if (1..=12).contains(&n) {
-                        return Some((KeyCode::F(n), mods));
-                    }
-                }
+            if let Some(num_str) = other.strip_prefix('f')
+                && let Ok(n) = num_str.parse::<u8>()
+                && (1..=12).contains(&n)
+            {
+                return Some((KeyCode::F(n), mods));
             }
             let mut chars = rest.chars();
             let first = chars.next()?;
@@ -547,9 +546,8 @@ fn load_overrides() -> HashMap<(KeyCode, KeyModifiers), Action> {
     let Some(path) = user_config_path() else {
         return map;
     };
-    let content = match fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return map,
+    let Ok(content) = fs::read_to_string(&path) else {
+        return map;
     };
     let parsed: toml::Value = match toml::from_str(&content) {
         Ok(v) => v,
@@ -562,16 +560,16 @@ fn load_overrides() -> HashMap<(KeyCode, KeyModifiers), Action> {
                 toml::Value::String(s) => s.as_str(),
                 _ => continue,
             };
-            if let Some(act) = Action::from_snake_case(k) {
-                if let Some((code, mods)) = parse_key_spec(val_str) {
-                    map.insert((code, mods), act);
-                    continue;
-                }
+            if let Some(act) = Action::from_snake_case(k)
+                && let Some((code, mods)) = parse_key_spec(val_str)
+            {
+                map.insert((code, mods), act);
+                continue;
             }
-            if let Some(act) = Action::from_snake_case(val_str) {
-                if let Some((code, mods)) = parse_key_spec(k) {
-                    map.insert((code, mods), act);
-                }
+            if let Some(act) = Action::from_snake_case(val_str)
+                && let Some((code, mods)) = parse_key_spec(k)
+            {
+                map.insert((code, mods), act);
             }
         }
     };
@@ -599,25 +597,27 @@ fn lookup_override(
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
-    if !ctrl && !alt {
-        if let KeyCode::Char(c) = key.code {
-            // Terminals often attach SHIFT to shifted punctuation ('?', ':', '/') even when
-            // users write `"?"` in keys.toml. Never bypass modifier matching for letters or Ctrl/Alt.
-            if !c.is_ascii_alphabetic() && key.modifiers == KeyModifiers::SHIFT {
-                if let Some(&action) = overrides.get(&(KeyCode::Char(c), KeyModifiers::NONE)) {
-                    return Some(action);
-                }
-            }
-            // Match `"K"` (`('K', SHIFT)`) and `"shift+k"` (`('k', SHIFT)`) interchangeably.
-            if key.modifiers == KeyModifiers::SHIFT && c.is_ascii_alphabetic() {
-                let alt_c = if c.is_ascii_uppercase() {
-                    c.to_ascii_lowercase()
-                } else {
-                    c.to_ascii_uppercase()
-                };
-                if let Some(&action) = overrides.get(&(KeyCode::Char(alt_c), KeyModifiers::SHIFT)) {
-                    return Some(action);
-                }
+    if !ctrl
+        && !alt
+        && let KeyCode::Char(c) = key.code
+    {
+        // Terminals often attach SHIFT to shifted punctuation ('?', ':', '/') even when
+        // users write `"?"` in keys.toml. Never bypass modifier matching for letters or Ctrl/Alt.
+        if !c.is_ascii_alphabetic()
+            && key.modifiers == KeyModifiers::SHIFT
+            && let Some(&action) = overrides.get(&(KeyCode::Char(c), KeyModifiers::NONE))
+        {
+            return Some(action);
+        }
+        // Match `"K"` (`('K', SHIFT)`) and `"shift+k"` (`('k', SHIFT)`) interchangeably.
+        if key.modifiers == KeyModifiers::SHIFT && c.is_ascii_alphabetic() {
+            let alt_c = if c.is_ascii_uppercase() {
+                c.to_ascii_lowercase()
+            } else {
+                c.to_ascii_uppercase()
+            };
+            if let Some(&action) = overrides.get(&(KeyCode::Char(alt_c), KeyModifiers::SHIFT)) {
+                return Some(action);
             }
         }
     }
@@ -673,7 +673,7 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
                 KeyCode::Char('y') => Some(Action::CopyConfig),
                 KeyCode::Char('s') if !shift => Some(Action::ShowQr),
                 KeyCode::Char('o') => Some(Action::CycleSort),
-                KeyCode::Char('p') | KeyCode::Char('P') => Some(Action::CycleTransportFilter),
+                KeyCode::Char('p' | 'P') => Some(Action::CycleTransportFilter),
                 KeyCode::Char('t') if !shift => Some(Action::TestSelected),
                 KeyCode::Char('T') => Some(Action::TestAll),
                 KeyCode::Char('t') if shift => Some(Action::TestAll),
@@ -684,11 +684,11 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
                 KeyCode::Char('f') if !shift => Some(Action::ToggleFlows),
                 KeyCode::Char('F') => Some(Action::CycleFailoverMode),
                 KeyCode::Char('f') if shift => Some(Action::CycleFailoverMode),
-                KeyCode::Char('x') | KeyCode::Char('X') => Some(Action::KillFlow),
+                KeyCode::Char('x' | 'X') => Some(Action::KillFlow),
                 KeyCode::Char('l') if !shift => Some(Action::ToggleLog),
                 KeyCode::Char('L') => Some(Action::RunLeakAudit),
                 KeyCode::Char('l') if shift => Some(Action::RunLeakAudit),
-                KeyCode::Char('z') | KeyCode::Char('Z') => Some(Action::ToggleLogPause),
+                KeyCode::Char('z' | 'Z') => Some(Action::ToggleLogPause),
                 KeyCode::Char('H') => Some(Action::ShowAnalytics),
                 KeyCode::Char('h') if shift => Some(Action::ShowAnalytics),
                 KeyCode::Char(':') => Some(Action::OpenCommandPalette),
@@ -725,11 +725,9 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
                 return None;
             }
             match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => Some(Action::ConfirmYes),
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(Action::ConfirmNo),
-                KeyCode::Char('b') | KeyCode::Char('B')
-                    if *kind == ConfirmKind::QuitWhileConnected =>
-                {
+                KeyCode::Char('y' | 'Y') => Some(Action::ConfirmYes),
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(Action::ConfirmNo),
+                KeyCode::Char('b' | 'B') if *kind == ConfirmKind::QuitWhileConnected => {
                     Some(Action::ConfirmBackground)
                 }
                 _ => None,
@@ -740,9 +738,7 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
                 return None;
             }
             match key.code {
-                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter => {
-                    Some(Action::Cancel)
-                }
+                KeyCode::Esc | KeyCode::Char('?' | 'q') | KeyCode::Enter => Some(Action::Cancel),
                 KeyCode::Char('j') | KeyCode::Down | KeyCode::PageDown => {
                     Some(Action::ScrollHelpDown)
                 }
@@ -756,14 +752,8 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
             }
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
-                KeyCode::Char('y')
-                | KeyCode::Char('Y')
-                | KeyCode::Char('c')
-                | KeyCode::Char('C') => Some(Action::CopyConfig),
-                KeyCode::Char('s')
-                | KeyCode::Char('S')
-                | KeyCode::Char('e')
-                | KeyCode::Char('E') => Some(Action::ExportConfig),
+                KeyCode::Char('y' | 'Y' | 'c' | 'C') => Some(Action::CopyConfig),
+                KeyCode::Char('s' | 'S' | 'e' | 'E') => Some(Action::ExportConfig),
                 _ => None,
             }
         }
@@ -776,7 +766,7 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
                 KeyCode::Char('j') | KeyCode::Down => Some(Action::NextSub),
                 KeyCode::Char('k') | KeyCode::Up => Some(Action::PrevSub),
                 KeyCode::Enter | KeyCode::Char('u') => Some(Action::SyncSelectedSub),
-                KeyCode::Char('s') | KeyCode::Char('S') => Some(Action::UpdateSubs),
+                KeyCode::Char('s' | 'S') => Some(Action::UpdateSubs),
                 KeyCode::Char('a') => Some(Action::AddNode),
                 KeyCode::Char('d') => Some(Action::DeleteSub),
                 _ => None,
@@ -788,7 +778,7 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
             }
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Some(Action::Cancel),
-                KeyCode::Char('r') | KeyCode::Char('R') => Some(Action::RetryProbe),
+                KeyCode::Char('r' | 'R') => Some(Action::RetryProbe),
                 _ => None,
             }
         }
@@ -798,9 +788,7 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
             }
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
-                KeyCode::Char('r') | KeyCode::Char('R') | KeyCode::Enter => {
-                    Some(Action::RetrySpeedTest)
-                }
+                KeyCode::Char('r' | 'R') | KeyCode::Enter => Some(Action::RetrySpeedTest),
                 _ => None,
             }
         }
@@ -821,7 +809,7 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
                 KeyCode::Char('6') => Some(Action::TogglePreset(6)),
                 KeyCode::Char('7') => Some(Action::TogglePreset(7)),
                 KeyCode::Char('a') => Some(Action::AddRulePrompt),
-                KeyCode::Char('d') | KeyCode::Char('x') => Some(Action::DeleteRule),
+                KeyCode::Char('d' | 'x') => Some(Action::DeleteRule),
                 KeyCode::Char('e') => Some(Action::ExplainRulePrompt),
                 _ => None,
             }
@@ -832,8 +820,8 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
             }
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => Some(Action::Cancel),
-                KeyCode::Char('r') | KeyCode::Char('R') => Some(Action::RunLeakAudit),
-                KeyCode::Char('b') | KeyCode::Char('B') => Some(Action::RefreshBaselineIp),
+                KeyCode::Char('r' | 'R') => Some(Action::RunLeakAudit),
+                KeyCode::Char('b' | 'B') => Some(Action::RefreshBaselineIp),
                 _ => None,
             }
         }
@@ -852,15 +840,9 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
             }
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
-                KeyCode::Char('1') | KeyCode::Char('t') | KeyCode::Char('T') => {
-                    Some(Action::SetModeTunnel)
-                }
-                KeyCode::Char('2') | KeyCode::Char('p') | KeyCode::Char('P') => {
-                    Some(Action::SetModeProxy)
-                }
-                KeyCode::Char('m') | KeyCode::Char('M') | KeyCode::Char(' ') | KeyCode::Enter => {
-                    Some(Action::ToggleMode)
-                }
+                KeyCode::Char('1' | 't' | 'T') => Some(Action::SetModeTunnel),
+                KeyCode::Char('2' | 'p' | 'P') => Some(Action::SetModeProxy),
+                KeyCode::Char('m' | 'M' | ' ') | KeyCode::Enter => Some(Action::ToggleMode),
                 _ => None,
             }
         }
@@ -915,8 +897,8 @@ mod tests {
             Mode::Speed,
             Mode::Rules,
             Mode::CommandPalette("mode".into()),
-            Mode::RuleAdd("".into()),
-            Mode::RuleExplain("".into()),
+            Mode::RuleAdd(String::new()),
+            Mode::RuleExplain(String::new()),
             Mode::Leaks,
             Mode::Analytics,
             Mode::ModeSelect,
@@ -925,8 +907,7 @@ mod tests {
             assert_eq!(
                 map_key(mode, press_ctrl(KeyCode::Char('c'))),
                 Some(Action::ForceQuit),
-                "Failed ForceQuit check in mode {:?}",
-                mode
+                "Failed ForceQuit check in mode {mode:?}"
             );
         }
     }

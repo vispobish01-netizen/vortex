@@ -1,5 +1,8 @@
-use super::*;
-use ratatui::{prelude::*, widgets::*};
+use super::{App, fmt_bytes, hrule, meter_bar, pad_right, pal, panel};
+use ratatui::{
+    prelude::*,
+    widgets::{List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
+};
 use vortex_core::tunnel::ActiveFlow;
 
 pub(crate) fn extract_dst_port(flow: &ActiveFlow) -> String {
@@ -153,10 +156,10 @@ pub(crate) fn flows_table(f: &mut Frame, area: Rect, app: &mut App) {
         .map(|flow| {
             let proto = flow.network.to_ascii_uppercase();
             let port = extract_dst_port(flow);
-            let target = if !flow.host.is_empty() {
-                &flow.host
-            } else {
+            let target = if flow.host.is_empty() {
                 &flow.destination
+            } else {
+                &flow.host
             };
             let stats = if flow.download > 0 || flow.upload > 0 {
                 format!("↓{} ↑{}", fmt_bytes(flow.download), fmt_bytes(flow.upload))
@@ -171,11 +174,8 @@ pub(crate) fn flows_table(f: &mut Frame, area: Rect, app: &mut App) {
             };
             if inner.width >= 75 {
                 ListItem::new(Line::from(vec![
-                    Span::styled(
-                        format!(" {:<5} ", proto),
-                        Style::new().fg(proto_color).bold(),
-                    ),
-                    Span::styled(format!("{:<6}", port), Style::new().fg(p.fg_dim)),
+                    Span::styled(format!(" {proto:<5} "), Style::new().fg(proto_color).bold()),
+                    Span::styled(format!("{port:<6}"), Style::new().fg(p.fg_dim)),
                     Span::styled(
                         format!("{} ", pad_right(&flow.source, 15)),
                         Style::new().fg(p.fg_dim),
@@ -192,11 +192,8 @@ pub(crate) fn flows_table(f: &mut Frame, area: Rect, app: &mut App) {
                 ]))
             } else {
                 ListItem::new(Line::from(vec![
-                    Span::styled(
-                        format!(" {:<5} ", proto),
-                        Style::new().fg(proto_color).bold(),
-                    ),
-                    Span::styled(format!("{:<6}", port), Style::new().fg(p.fg_dim)),
+                    Span::styled(format!(" {proto:<5} "), Style::new().fg(proto_color).bold()),
+                    Span::styled(format!("{port:<6}"), Style::new().fg(p.fg_dim)),
                     Span::styled(
                         format!("{} ", pad_right(target, 20)),
                         Style::new().fg(p.fg_bright).bold(),

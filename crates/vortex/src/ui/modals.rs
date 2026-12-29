@@ -1,9 +1,15 @@
-use super::*;
+use super::{
+    App, fmt_bytes, hrule, kind_color, kv_row, meter_bar, modal_block, ms_color, pad_right, pal,
+    panel, trunc,
+};
 use crate::keymap::{self, ConfirmKind};
-use ratatui::{prelude::*, widgets::*};
+use ratatui::{
+    prelude::*,
+    widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph},
+};
 use vortex_core::benchmark::SpeedResult;
+use vortex_core::model::Profile;
 use vortex_core::recon::ReconReport;
-use vortex_core::store::{self, Profile};
 
 pub(crate) fn popup(f: &mut Frame, area: Rect, title: &str, hint: &str, input: &str) {
     let p = pal();
@@ -96,8 +102,7 @@ pub(crate) fn confirm_popup(f: &mut Frame, area: Rect, app: &App, kind: ConfirmK
                 .subs_list
                 .selected()
                 .and_then(|i| app.subs.get(i))
-                .map(|s| s.name.as_str())
-                .unwrap_or("Subscription");
+                .map_or("Subscription", |s| s.name.as_str());
             let blk = modal_block("Delete Subscription", p.red);
             let inner = blk.inner(r).inner(Margin::new(2, 1));
             f.render_widget(blk, r);
@@ -128,8 +133,7 @@ pub(crate) fn confirm_popup(f: &mut Frame, area: Rect, app: &App, kind: ConfirmK
                 .rules_list
                 .selected()
                 .and_then(|i| app.rules_cfg.custom_rules.get(i))
-                .map(|r| r.id.as_str())
-                .unwrap_or("Rule");
+                .map_or("Rule", |r| r.id.as_str());
             let blk = modal_block("Remove Routing Rule", p.red);
             let inner = blk.inner(r).inner(Margin::new(2, 1));
             f.render_widget(blk, r);
@@ -159,8 +163,7 @@ pub(crate) fn confirm_popup(f: &mut Frame, area: Rect, app: &App, kind: ConfirmK
             let s_name = app
                 .session
                 .as_ref()
-                .map(|s| s.name.as_str())
-                .unwrap_or("Active Tunnel");
+                .map_or("Active Tunnel", |s| s.name.as_str());
             let blk = modal_block("Active Tunnel Running", p.yellow);
             let inner = blk.inner(r).inner(Margin::new(2, 1));
             f.render_widget(blk, r);
@@ -303,7 +306,7 @@ pub(crate) fn qr_popup(
         ),
     ];
 
-    for (k, v) in store::details(prof) {
+    for (k, v) in crate::desktop::details(prof) {
         lines.push(kv_row(k, trunc(&v, max_v).into_owned(), p.fg, 10));
     }
 
@@ -344,7 +347,7 @@ pub(crate) fn subs_popup(
     f: &mut Frame,
     area: Rect,
     list: &mut ListState,
-    subs: &[store::Subscription],
+    subs: &[vortex_core::model::Subscription],
 ) {
     let p = pal();
     let w = (area.width.saturating_sub(4)).min(92);
@@ -409,7 +412,7 @@ pub(crate) fn subs_popup(
                         Style::new().fg(p.fg_bright).bold(),
                     ),
                     Span::styled(format!("{:>4} nodes ", s.count), Style::new().fg(p.green)),
-                    Span::styled(format!("{:<12} ", up), Style::new().fg(p.fg_dim)),
+                    Span::styled(format!("{up:<12} "), Style::new().fg(p.fg_dim)),
                 ];
                 if let Some(ref err) = s.error {
                     spans.push(Span::styled(
@@ -627,7 +630,7 @@ pub(crate) fn rules_popup(
     f.render_widget(Paragraph::new(vec![Line::from(""), hints]), rows[3]);
 }
 
-/// Shared layout geometry for ModeSelect popup so rendering and mouse hit-testing stay pixel-exact.
+/// Shared layout geometry for `ModeSelect` popup so rendering and mouse hit-testing stay pixel-exact.
 pub(crate) fn mode_select_layout(area: Rect) -> (Rect, Rect, Rect) {
     let w = (area.width.saturating_sub(4)).min(78);
     let h = (area.height.saturating_sub(4)).min(18);
@@ -991,7 +994,7 @@ pub(crate) fn speed_popup(f: &mut Frame, area: Rect, result: Option<&SpeedResult
         }
         Some(res) => {
             let (tier, tier_col) = if res.mbps >= 100.0 {
-                ("Gigabit / Ultra-Fast", p.green)
+                ("High throughput", p.green)
             } else if res.mbps >= 50.0 {
                 ("High Speed", p.cyan)
             } else if res.mbps >= 15.0 {
@@ -1041,7 +1044,7 @@ pub(crate) fn speed_popup(f: &mut Frame, area: Rect, result: Option<&SpeedResult
                         Some(ms) => format!("{ms} ms (under load)"),
                         None => "—".to_string(),
                     },
-                    res.loaded_latency_ms.map(ms_color).unwrap_or(p.fg_dim),
+                    res.loaded_latency_ms.map_or(p.fg_dim, ms_color),
                     12,
                 ),
                 kv_row(
@@ -1166,7 +1169,7 @@ pub(crate) fn command_palette_popup(f: &mut Frame, area: Rect, input: &str) {
     for (cmd, desc) in cmds {
         if q.is_empty() || cmd.contains(&q) || desc.to_ascii_lowercase().contains(&q) {
             lines.push(Line::from(vec![
-                Span::styled(format!("  {:<34}", cmd), Style::new().fg(p.cyan).bold()),
+                Span::styled(format!("  {cmd:<34}"), Style::new().fg(p.cyan).bold()),
                 Span::styled(desc, Style::new().fg(p.fg_dim)),
             ]));
         }
@@ -1267,7 +1270,7 @@ pub(crate) fn analytics_popup(
     f: &mut Frame,
     area: Rect,
     history: &vortex_core::history::TrafficHistory,
-    subs: &[store::Subscription],
+    subs: &[vortex_core::model::Subscription],
     selection_mode: vortex_core::probe::SelectionMode,
 ) {
     let p = pal();
@@ -1296,7 +1299,7 @@ pub(crate) fn analytics_popup(
                 Style::new().fg(p.green).bold(),
             ),
             Span::styled(
-                format!("   Failover: {:?}", selection_mode),
+                format!("   Failover: {selection_mode:?}"),
                 Style::new().fg(p.purple).bold(),
             ),
         ]),

@@ -187,7 +187,8 @@ mkdir -p "$HOME/.config/systemd/user"
 install -Dm644 packaging/vortexd.service "$HOME/.config/systemd/user/vortexd.service"
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload 2>/dev/null || true
-    systemctl --user enable --now vortexd.service 2>/dev/null || \
+    systemctl --user enable vortexd.service 2>/dev/null || true
+    systemctl --user restart vortexd.service 2>/dev/null || \
         warn "Could not auto-start user service (no active systemd user session). Run: systemctl --user enable --now vortexd.service"
 fi
 
