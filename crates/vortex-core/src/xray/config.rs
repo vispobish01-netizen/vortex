@@ -261,6 +261,42 @@ pub fn generate_xray_outbound(p: &Profile) -> Result<Value> {
                 p.kind.tag()
             )));
         }
+        Kind::Socks | Kind::Http => {
+            let proto = if p.kind == Kind::Socks {
+                "socks"
+            } else {
+                "http"
+            };
+            let mut srv = json!({
+                "address": host,
+                "port": port,
+            });
+            if let Ok(u) = url::Url::parse(trimmed_data)
+                && !u.username().is_empty()
+            {
+                let user = percent_encoding::percent_decode_str(u.username())
+                    .decode_utf8_lossy()
+                    .into_owned();
+                let pass = u
+                    .password()
+                    .map(|pw| {
+                        percent_encoding::percent_decode_str(pw)
+                            .decode_utf8_lossy()
+                            .into_owned()
+                    })
+                    .unwrap_or_default();
+                srv["users"] = json!([{
+                    "user": user,
+                    "pass": pass,
+                }]);
+            }
+            json!({
+                "tag": "proxy",
+                "protocol": proto,
+                "settings": { "servers": [srv] },
+                "streamSettings": stream_settings
+            })
+        }
         Kind::Xray => {
             if let Ok(mut val) = serde_json::from_str::<Value>(trimmed_data) {
                 if val.get("tag").is_none() {
@@ -319,7 +355,7 @@ fn resolve_fragment_settings(p: &Profile) -> Option<Value> {
         .or_else(|| extract_query_param(&p.data, "frag"));
 
     let rules_cfg = RulesConfig::load();
-    let enabled = raw_frag.is_some() || rules_cfg.presets.tls_fragment;
+    let enabled = raw_frag.is_some() || rules_cfg.presets.tls_fragment || rules_cfg.presets.stealth;
     if !enabled {
         return None;
     }
@@ -370,6 +406,8 @@ fn build_xray_outbounds(p: &Profile, egress_iface: Option<&str>) -> Result<Vec<V
         .and_then(|s| s.as_str())
         .unwrap_or("none");
 
+    let rules_cfg = RulesConfig::load();
+    let use_noise = rules_cfg.presets.udp_noise || rules_cfg.presets.stealth;
     let mut frag_outbound = None;
     if (sec == "tls" || sec == "reality")
         && !has_dialer_proxy(&proxy_ob)
@@ -385,15 +423,32 @@ fn build_xray_outbounds(p: &Profile, egress_iface: Option<&str>) -> Result<Vec<V
                     .or_insert_with(|| Value::Object(serde_json::Map::new()));
                 if let Some(so) = sockopt.as_object_mut() {
                     so.insert("dialerProxy".to_string(), json!("fragment"));
+                    so.entry("tcpKeepAliveInterval")
+                        .or_insert_with(|| json!(15));
+                    so.entry("tcpNoDelay").or_insert_with(|| json!(true));
                 }
             }
+        }
+        let mut settings = json!({
+            "domainStrategy": "UseIP",
+            "fragment": frag
+        });
+        if use_noise {
+            settings["noises"] = json!([{
+                "type": "rand",
+                "packet": "10-30",
+                "delay": "10-16"
+            }]);
         }
         frag_outbound = Some(json!({
             "tag": "fragment",
             "protocol": "freedom",
-            "settings": {
-                "domainStrategy": "UseIP",
-                "fragment": frag
+            "settings": settings,
+            "streamSettings": {
+                "sockopt": {
+                    "tcpKeepAliveInterval": 15,
+                    "tcpNoDelay": true
+                }
             }
         }));
     }
@@ -465,10 +520,29 @@ fn generate_stream_settings(p: &Profile, vmess_json: Option<&Value>) -> Result<V
             if let Some(host) = get_host() {
                 xhttp_settings["host"] = json!(host);
             }
-            if let Some(extra) = extract_query_param(&p.data, "extra")
-                && let Ok(extra_val) = serde_json::from_str::<Value>(&extra)
-            {
-                xhttp_settings["extra"] = extra_val;
+            let mut extra_obj = extract_query_param(&p.data, "extra")
+                .and_then(|extra| serde_json::from_str::<Value>(&extra).ok())
+                .unwrap_or_else(|| json!({}));
+            if let Some(map) = extra_obj.as_object_mut() {
+                for key in [
+                    "scMaxEachPostBytes",
+                    "scMinPostsIntervalMs",
+                    "xPaddingBytes",
+                    "noGRPCHeader",
+                ] {
+                    if let Some(raw) = extract_query_param(&p.data, key) {
+                        if key == "noGRPCHeader" {
+                            map.entry(key).or_insert_with(|| {
+                                json!(raw == "1" || raw.eq_ignore_ascii_case("true"))
+                            });
+                        } else {
+                            map.entry(key).or_insert_with(|| json!(raw));
+                        }
+                    }
+                }
+            }
+            if extra_obj.as_object().is_some_and(|m| !m.is_empty()) {
+                xhttp_settings["extra"] = extra_obj;
             }
             stream["xhttpSettings"] = xhttp_settings;
         }
@@ -846,10 +920,50 @@ fn patch_custom_xray_config(
         }
     }
 
+    let old_inbound_tags: Vec<String> = obj
+        .get("inbounds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|i| i.get("tag").and_then(Value::as_str))
+                .filter(|t| !t.is_empty() && *t != "api-in")
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let new_proxy_tags: Vec<String> = inbounds
+        .iter()
+        .filter_map(|i| i.get("tag").and_then(Value::as_str))
+        .filter(|t| !t.is_empty() && *t != "api-in")
+        .map(String::from)
+        .collect();
+    let has_tun_in = inbounds
+        .iter()
+        .any(|i| i.get("tag").and_then(Value::as_str) == Some("tun-in"));
+
     obj.insert("inbounds".to_string(), Value::Array(inbounds));
 
+    let mut direct_tag: Option<String> = None;
+    let mut server_ips = Vec::new();
     if let Some(outbounds) = obj.get_mut("outbounds").and_then(|o| o.as_array_mut()) {
         apply_sockopt_interface(outbounds, egress_iface);
+        direct_tag = outbounds
+            .iter()
+            .find(|o| matches!(o["protocol"].as_str(), Some("freedom" | "direct")))
+            .and_then(|o| o.get("tag").and_then(Value::as_str))
+            .map(String::from);
+        if has_tun_in {
+            for ob in outbounds.iter() {
+                for h in extract_xray_outbound_hosts(ob) {
+                    for ip in resolve_server_ips(&h, 443) {
+                        let s = ip.to_string();
+                        if !server_ips.contains(&s) {
+                            server_ips.push(s);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let routing = obj
@@ -861,6 +975,46 @@ fn patch_custom_xray_config(
             .or_insert_with(|| json!("AsIs"));
         let rules = routing_obj.entry("rules").or_insert_with(|| json!([]));
         if let Some(arr) = rules.as_array_mut() {
+            // Rewrite stale user inboundTag references so custom rules keep matching Vortex inbounds.
+            if !old_inbound_tags.is_empty() && !new_proxy_tags.is_empty() {
+                for rule in arr.iter_mut() {
+                    if let Some(tags) = rule.get_mut("inboundTag").and_then(Value::as_array_mut) {
+                        let references_old = tags.iter().any(|t| {
+                            t.as_str()
+                                .is_some_and(|s| old_inbound_tags.iter().any(|o| o == s))
+                        });
+                        if references_old {
+                            let mut rewritten: Vec<Value> = tags
+                                .iter()
+                                .filter(|t| {
+                                    t.as_str()
+                                        .is_none_or(|s| !old_inbound_tags.iter().any(|o| o == s))
+                                })
+                                .cloned()
+                                .collect();
+                            for nt in &new_proxy_tags {
+                                if !rewritten.iter().any(|v| v.as_str() == Some(nt.as_str())) {
+                                    rewritten.push(json!(nt));
+                                }
+                            }
+                            *tags = rewritten;
+                        }
+                    }
+                }
+            }
+            if has_tun_in
+                && !server_ips.is_empty()
+                && let Some(dtag) = direct_tag
+            {
+                arr.insert(
+                    0,
+                    json!({
+                        "type": "field",
+                        "ip": server_ips,
+                        "outboundTag": dtag
+                    }),
+                );
+            }
             let has_api_in = arr.iter().any(|r| {
                 r.get("inboundTag")
                     .and_then(|v| v.as_array())

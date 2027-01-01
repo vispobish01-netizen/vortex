@@ -10,7 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 
-pub const DEFAULT_PROBE_URL: &str = "http://cp.cloudflare.com/generate_204";
+pub const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+pub const FALLBACK_PROBE_URL: &str = "https://cp.cloudflare.com/generate_204";
 pub const MAX_ROLLING_SAMPLES: usize = 20;
 
 static BATCH_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -203,42 +204,12 @@ pub async fn probe_tls_handshake(
         .unwrap_or(&host)
         .to_string();
     let target = format_host_port(&host, port);
-    let timeout_secs = timeout.as_secs().max(2).to_string();
+    let timeout_secs = timeout.as_secs().max(2);
 
     let output = tokio::task::spawn_blocking(move || {
         let start = Instant::now();
-        let status = std::process::Command::new("timeout")
-            .args([
-                &timeout_secs,
-                "openssl",
-                "s_client",
-                "-connect",
-                &target,
-                "-servername",
-                &servername,
-                "-brief",
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .or_else(|_| {
-                std::process::Command::new("openssl")
-                    .args([
-                        "s_client",
-                        "-connect",
-                        &target,
-                        "-servername",
-                        &servername,
-                        "-brief",
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-            });
-        match status {
-            Ok(s) if s.success() => Some(start.elapsed().as_millis() as u32),
+        match crate::http::run_openssl_probe(&target, &servername, timeout_secs, false) {
+            Ok(out) if out.status.success() => Some(start.elapsed().as_millis() as u32),
             _ => None,
         }
     })
@@ -295,6 +266,10 @@ impl MultiLayerProber {
             .await
             .ok()
             .flatten()
+        } else if p.payload_kind == ProfilePayloadKind::CustomConfig
+            && crate::privilege::resolve_singbox_binary().is_some()
+        {
+            probe_singbox_custom_delay(p, self.timeout).await
         } else if crate::privilege::resolve_singbox_binary().is_some() {
             let p_clone = p.clone();
             let to = self.timeout;
@@ -322,6 +297,79 @@ impl Drop for BatchSingBoxGuard {
         }
         let _ = std::fs::remove_dir_all(&self.tmp_dir);
     }
+}
+
+/// Probes real HTTPS/204 delay for a lossless `CustomConfig` `sing-box` profile using
+/// ephemeral mixed and Clash API ports so it never collides with an active `1080`/`9090` session.
+pub async fn probe_singbox_custom_delay(profile: &Profile, timeout: Duration) -> Option<u32> {
+    let singbox_bin = crate::privilege::resolve_singbox_binary()?;
+    let cfg_val: serde_json::Value = serde_json::from_str(profile.data.trim()).ok()?;
+    let (l1, l2) = (
+        std::net::TcpListener::bind("127.0.0.1:0").ok()?,
+        std::net::TcpListener::bind("127.0.0.1:0").ok()?,
+    );
+    let mixed_port = l1.local_addr().ok()?.port();
+    let clash_port = l2.local_addr().ok()?.port();
+    drop((l1, l2));
+
+    let seq = BATCH_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("vortex_sb_cprobe_{}_{seq}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).ok()?;
+    let _ = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700));
+    let mut guard = BatchSingBoxGuard {
+        pid: None,
+        tmp_dir: tmp_dir.clone(),
+    };
+
+    let secret = crate::crypto::generate_secure_token()
+        .map_or_else(|_| format!("vortex-cprobe-{seq}"), |z| z.to_string());
+    let log_path = tmp_dir.join("probe.log");
+    let conf_path = tmp_dir.join("probe.json");
+    let patched = crate::backends::SingBoxBackend::patch_custom_config_with_ports(
+        cfg_val, &log_path, true, mixed_port, clash_port, &secret,
+    )
+    .ok()?;
+    crate::crypto::atomic_write_mode(
+        &conf_path,
+        serde_json::to_string(&patched).ok()?.as_bytes(),
+        0o600,
+    )
+    .ok()?;
+
+    let child = std::process::Command::new(&singbox_bin)
+        .args(["run", "-c"])
+        .arg(&conf_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let pid = child.id();
+    guard.pid = Some(pid);
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], mixed_port));
+    let mut ready = false;
+    for _ in 0..30 {
+        if !crate::tunnel::proc_alive(pid) {
+            crate::tunnel::reap_pid(pid);
+            break;
+        }
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !ready {
+        return None;
+    }
+
+    let proxy = format!("socks5h://127.0.0.1:{mixed_port}");
+    if let Some(ms) = probe_real_delay(Some(&proxy), DEFAULT_PROBE_URL, timeout).await {
+        return Some(ms);
+    }
+    probe_real_delay(Some(&proxy), FALLBACK_PROBE_URL, timeout).await
 }
 
 /// Probes real HTTP delay for up to N sing-box profiles concurrently through a single ephemeral
@@ -423,7 +471,7 @@ pub async fn probe_singbox_batch(
             handles.push(tokio::spawn(async move {
                 let _p = permit;
                 let path = format!(
-                    "/proxies/{tag}/delay?timeout={timeout_ms}&url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204"
+                    "/proxies/{tag}/delay?timeout={timeout_ms}&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"
                 );
                 let delay = tokio::task::spawn_blocking(move || {
                     let (status, body) = crate::tunnel::clash_http_request_on(

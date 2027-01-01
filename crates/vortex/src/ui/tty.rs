@@ -2,7 +2,7 @@
     unsafe_code,
     reason = "POSIX self-pipe, poll, ioctl(FIONREAD), and isatty"
 )]
-use crate::ui::event_loop::{App, Msg};
+use crate::ui::state::{App, Msg};
 use std::fs::File;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::Arc;
@@ -25,10 +25,12 @@ pub(crate) struct WakePipe {
 impl WakePipe {
     pub(crate) fn new(register_signal_slot: bool) -> std::io::Result<Self> {
         let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid 2-element `c_int` buffer initialized by `libc::pipe`.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
         for &fd in &fds {
+            // SAFETY: `fd` is a newly created pipe descriptor owned by this function.
             unsafe {
                 let flags = libc::fcntl(fd, libc::F_GETFL);
                 if flags >= 0 {
@@ -52,12 +54,14 @@ impl WakePipe {
 
     pub(crate) fn wake(&self) {
         let byte: u8 = 1;
+        // SAFETY: `self.write_fd` is an open non-blocking pipe fd and `byte` is a 1-byte buffer.
         let _ = unsafe { libc::write(self.write_fd, (&raw const byte).cast::<libc::c_void>(), 1) };
     }
 
     pub(crate) fn drain(&self) {
         let mut buf = [0u8; 64];
         loop {
+            // SAFETY: `self.read_fd` is an open non-blocking pipe fd and `buf` is writable for `buf.len()` bytes.
             let rc = unsafe {
                 libc::read(
                     self.read_fd,
@@ -88,6 +92,7 @@ impl Drop for WakePipe {
                 Ordering::SeqCst,
             );
         }
+        // SAFETY: `WakePipe` exclusively owns both descriptors and closes them once on drop.
         unsafe {
             libc::close(self.read_fd);
             libc::close(self.write_fd);
@@ -151,6 +156,7 @@ pub(crate) fn fd_hung_up(fd: RawFd) -> bool {
         revents: 0,
     };
     loop {
+        // SAFETY: `pfd` is a valid `pollfd` struct for the duration of the non-blocking poll call.
         let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
@@ -171,6 +177,7 @@ pub(crate) fn probe_tty_input(fd: RawFd) -> TtyInputState {
         revents: 0,
     };
     let rc = loop {
+        // SAFETY: `pfd` is a valid `pollfd` struct for the duration of the non-blocking poll call.
         let r = unsafe { libc::poll(&raw mut pfd, 1, 0) };
         if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             continue;
@@ -187,6 +194,7 @@ pub(crate) fn probe_tty_input(fd: RawFd) -> TtyInputState {
     // Confirm real queued bytes before entering crossterm: closed PTY/EOF reports POLLIN
     // with `EIO` or `FIONREAD == 0`, which causes crossterm's mio reader to spin forever.
     let mut avail: libc::c_int = 0;
+    // SAFETY: `FIONREAD` writes a single `c_int` byte count into `avail`.
     let ioctl_rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut avail) };
     if ioctl_rc < 0 {
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -204,6 +212,7 @@ pub(crate) fn probe_tty_input(fd: RawFd) -> TtyInputState {
 
 #[cfg(unix)]
 pub(crate) fn active_tty_input_fd(tty_probe: Option<&File>) -> Option<RawFd> {
+    // SAFETY: `isatty` safely queries whether standard input refers to a terminal.
     if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
         Some(libc::STDIN_FILENO)
     } else {
@@ -218,6 +227,7 @@ pub(crate) fn terminal_disconnected(tty_probe: Option<&File>) -> bool {
     }
     match tty_probe {
         Some(file) => fd_hung_up(file.as_raw_fd()),
+        // SAFETY: `isatty` safely queries whether standard input refers to a terminal.
         None => unsafe { libc::isatty(libc::STDIN_FILENO) != 1 },
     }
 }
@@ -272,6 +282,7 @@ pub(crate) fn wait_for_tui_wakeup(
     }
 
     let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    // SAFETY: `pfds` holds `pfds.len()` initialized `pollfd` entries for the duration of `poll`.
     let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
     if rc < 0 {
         return if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
@@ -335,18 +346,42 @@ pub(crate) fn next_wait_timeout(app: &App, is_animating: bool) -> Duration {
         || (app.show_log && !app.log_paused)
         || app.toast.is_some()
     {
-        Duration::from_millis(1000)
+        Duration::from_millis(250)
     } else {
-        Duration::from_millis(5000)
+        Duration::from_millis(1000)
     }
 }
 
+/// Non-blocking IPC handle lookup for the TUI main thread (NEVER runs a synchronous `Ping`!).
 pub(crate) fn active_ipc() -> Option<IpcClient> {
     if cfg!(test) {
-        None
-    } else {
-        crate::cli::get_ipc()
+        return None;
     }
+    if std::env::var("VORTEX_DIRECT").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        return None;
+    }
+    let sock = vortex_core::ipc::active_socket_path();
+    sock.exists().then(|| IpcClient::with_path(sock))
+}
+
+pub(crate) fn mouse_capture_enabled() -> bool {
+    !std::env::var("VORTEX_NO_MOUSE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+pub(crate) fn enable_sgr_mouse_buttons() {
+    if mouse_capture_enabled() {
+        use std::io::Write as _;
+        // Mode ?1000h (button press/release + wheel) + ?1002h (drag) + ?1006h (SGR extended)
+        // Intentionally avoids ?1003h (any-motion hover flood) that competes with keyboard input.
+        let _ = std::io::stdout().write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+pub(crate) fn disable_sgr_mouse_buttons() {
+    use std::io::Write as _;
+    let _ = std::io::stdout().write_all(b"\x1b[?1006l\x1b[?1002l\x1b[?1000l");
+    let _ = std::io::stdout().flush();
 }
 
 #[cfg(all(test, unix))]
@@ -355,6 +390,8 @@ mod cpu_and_tty_tests {
     use std::ffi::CStr;
 
     fn open_test_pty() -> Option<(RawFd, RawFd)> {
+        // SAFETY: Standard POSIX PTY allocation (`posix_openpt`/`grantpt`/`unlockpt`/`ptsname`/`open`)
+        // with owned descriptors closed on every error path and valid stack `termios`.
         unsafe {
             let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
             if master < 0 {
@@ -387,11 +424,14 @@ mod cpu_and_tty_tests {
     #[test]
     fn test_fd_hung_up_detects_closed_peer() {
         let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe`.
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let (read_fd, write_fd) = (fds[0], fds[1]);
         assert!(!fd_hung_up(read_fd));
+        // SAFETY: `write_fd` is an owned pipe descriptor closed once here.
         unsafe { libc::close(write_fd) };
         assert!(fd_hung_up(read_fd));
+        // SAFETY: `read_fd` is an owned pipe descriptor closed once here.
         unsafe { libc::close(read_fd) };
     }
 
@@ -404,20 +444,24 @@ mod cpu_and_tty_tests {
         assert_eq!(probe_tty_input(slave), TtyInputState::Idle);
 
         let key = *b"x";
+        // SAFETY: `master` is an open PTY fd and `key` is a valid 1-byte buffer.
         let written =
             unsafe { libc::write(master, key.as_ptr().cast::<libc::c_void>(), key.len()) };
         assert_eq!(written, 1);
         assert_eq!(probe_tty_input(slave), TtyInputState::Ready);
 
         let mut buf = [0u8; 4];
+        // SAFETY: `slave` is an open PTY fd and `buf` is writable for `buf.len()` bytes.
         let read = unsafe { libc::read(slave, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
         assert_eq!(read, 1);
         assert_eq!(probe_tty_input(slave), TtyInputState::Idle);
 
         // Closing PTY master must immediately report Disconnected so crossterm never spins at 100% CPU
+        // SAFETY: `master` is an owned PTY descriptor closed once here.
         unsafe { libc::close(master) };
         assert_eq!(probe_tty_input(slave), TtyInputState::Disconnected);
         assert!(fd_hung_up(slave));
+        // SAFETY: `slave` is an owned PTY descriptor closed once here.
         unsafe { libc::close(slave) };
     }
 
@@ -429,14 +473,17 @@ mod cpu_and_tty_tests {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `pfd` is a valid `pollfd` entry for the duration of `poll`.
         assert_eq!(unsafe { libc::poll(&raw mut pfd, 1, 0) }, 0);
 
         wake.wake();
+        // SAFETY: `pfd` is a valid `pollfd` entry for the duration of `poll`.
         assert_eq!(unsafe { libc::poll(&raw mut pfd, 1, 50) }, 1);
         assert_ne!(pfd.revents & libc::POLLIN, 0);
 
         wake.drain();
         pfd.revents = 0;
+        // SAFETY: `pfd` is a valid `pollfd` entry for the duration of `poll`.
         assert_eq!(unsafe { libc::poll(&raw mut pfd, 1, 0) }, 0);
     }
 
@@ -451,8 +498,8 @@ mod cpu_and_tty_tests {
         app.show_log = false;
 
         assert_eq!(next_wait_timeout(&app, true), Duration::from_millis(90));
-        assert_eq!(next_wait_timeout(&app, false), Duration::from_millis(5000));
-        app.show_flows = true;
         assert_eq!(next_wait_timeout(&app, false), Duration::from_millis(1000));
+        app.show_flows = true;
+        assert_eq!(next_wait_timeout(&app, false), Duration::from_millis(250));
     }
 }

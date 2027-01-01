@@ -227,9 +227,8 @@ impl XrayBackend {
         }
 
         let test_urls = [
-            "http://cp.cloudflare.com/generate_204",
-            "http://www.google.com/generate_204",
-            "http://connectivitycheck.gstatic.com/generate_204",
+            "https://www.gstatic.com/generate_204",
+            "https://cp.cloudflare.com/generate_204",
         ];
         let max_time = timeout.as_secs().max(1).to_string();
         let proxy_url = format!("socks5h://127.0.0.1:{temp_port}");

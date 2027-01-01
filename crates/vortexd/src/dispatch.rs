@@ -36,14 +36,7 @@ pub(crate) async fn reload_routing_and_reconnect(
 
     if let Some(pid) = active_id {
         let res = run_blocking(move || {
-            let p = storage::load_all()
-                .into_iter()
-                .find(|x| x.id == pid)
-                .ok_or_else(|| {
-                    vortex_core::VortexError::NotFound(format!(
-                        "Active profile '{pid}' not found for reload"
-                    ))
-                })?;
+            let p = storage::load_by_id(&pid)?;
             tunnel::connect(&p)
         })
         .await;
@@ -64,12 +57,7 @@ pub(crate) async fn execute_connect(
 ) -> IpcResponse {
     let _op_guard = op_lock.lock().await;
     let res = run_blocking(move || {
-        let p = storage::load_all()
-            .into_iter()
-            .find(|p| p.id == profile_id)
-            .ok_or_else(|| {
-                vortex_core::VortexError::NotFound(format!("Node '{profile_id}' not found"))
-            })?;
+        let p = storage::load_by_id(&profile_id)?;
         tunnel::connect(&p)
     })
     .await;
@@ -189,6 +177,46 @@ pub(crate) async fn process_request(
                 Err(e) => Some(IpcResponse::Error(format!("Import failed: {e}"))),
             }
         }
+        IpcRequest::AddCustomProfile { name, engine, raw } => {
+            match run_blocking(move || {
+                let (prof, _) =
+                    vortex_core::custom::parse_and_validate_custom(&raw, name.as_deref(), engine)?;
+                let saved = storage::import_custom_profile(prof)?;
+                Ok::<_, vortex_core::VortexError>(saved.redacted())
+            })
+            .await
+            {
+                Ok(saved) => Some(IpcResponse::ProfileUpdated(Box::new(saved))),
+                Err(e) => Some(IpcResponse::Error(format!("Custom config error: {e}"))),
+            }
+        }
+        IpcRequest::UpdateProfile {
+            id,
+            name,
+            engine,
+            raw,
+        } => {
+            let active_id = {
+                let st = state.lock().await;
+                st.status.active_profile.as_ref().map(|p| p.id.clone())
+            };
+            let id_for_save = id.clone();
+            match run_blocking(move || {
+                let saved =
+                    storage::update_profile_payload(&id_for_save, name.as_deref(), engine, &raw)?;
+                Ok::<_, vortex_core::VortexError>(saved.redacted())
+            })
+            .await
+            {
+                Ok(saved) => {
+                    if active_id.as_deref() == Some(id.as_str()) {
+                        let _ = execute_connect(state, op_lock, id).await;
+                    }
+                    Some(IpcResponse::ProfileUpdated(Box::new(saved)))
+                }
+                Err(e) => Some(IpcResponse::Error(format!("Update profile failed: {e}"))),
+            }
+        }
         IpcRequest::RemoveProfile { id } => {
             match run_blocking(move || storage::remove(&id)).await {
                 Ok(()) => Some(IpcResponse::Ok),
@@ -268,10 +296,16 @@ pub(crate) async fn process_request(
                     !p.needs_xray_core() && p.payload_kind != ProfilePayloadKind::CustomConfig
                 })
                 .collect();
-            let sb_delays = if sb_refs.is_empty() {
+            let has_singbox = vortex_core::privilege::resolve_singbox_binary().is_some();
+            let sb_delays = if sb_refs.is_empty() || !has_singbox {
                 HashMap::new()
             } else {
                 probe::probe_singbox_batch(&sb_refs, Duration::from_millis(2500)).await
+            };
+            let sb_probed_ids: std::collections::HashSet<String> = if has_singbox {
+                sb_refs.iter().map(|p| p.id.clone()).collect()
+            } else {
+                std::collections::HashSet::new()
             };
 
             // Strictly bound concurrency across all node probes
@@ -280,6 +314,7 @@ pub(crate) async fn process_request(
             for p in to_probe {
                 let sem = Arc::clone(&probe_sem);
                 let cached_sb_delay = sb_delays.get(&p.id).copied().flatten();
+                let was_sb_batch = sb_probed_ids.contains(&p.id);
                 join_set.spawn(async move {
                     let _permit = sem.acquire_owned().await.ok();
                     let default_port = p.port.unwrap_or(443);
@@ -307,25 +342,35 @@ pub(crate) async fn process_request(
                         (tcp, tls)
                     };
 
-                    let real_delay = if cached_sb_delay.is_some() {
-                        cached_sb_delay
+                    let (real_delay, real_attempted) = if was_sb_batch {
+                        (cached_sb_delay, true)
                     } else if (p.effective_engine() == CoreEngine::Xray || p.needs_xray_core())
                         && vortex_core::xray::resolve_xray_binary().is_ok()
                     {
                         let p_clone = p.clone();
-                        tokio::task::spawn_blocking(move || {
+                        let d = tokio::task::spawn_blocking(move || {
                             vortex_core::xray::XrayBackend::new()
                                 .probe_real_delay(&p_clone, Duration::from_millis(2500))
                                 .ok()
                         })
                         .await
                         .ok()
-                        .flatten()
+                        .flatten();
+                        (d, true)
+                    } else if p.payload_kind == ProfilePayloadKind::CustomConfig && has_singbox {
+                        let d = probe::probe_singbox_custom_delay(&p, Duration::from_millis(2500))
+                            .await;
+                        (d, true)
                     } else {
-                        None
+                        (None, false)
                     };
 
-                    let latency = real_delay.or(tls_ms).or(tcp_ms);
+                    // Never let a DPI-spoofed TCP SYN / camouflage TLS handshake mask a dead tunnel!
+                    let latency = if real_attempted {
+                        real_delay
+                    } else {
+                        tls_ms.or(tcp_ms)
+                    };
                     (p.id.clone(), latency, real_delay, tcp_ms, tls_ms)
                 });
             }
@@ -389,12 +434,14 @@ pub(crate) async fn process_request(
         }
         IpcRequest::RunRecon { profile_id } => {
             let res = run_blocking(move || {
-                let p = storage::load_all()
-                    .into_iter()
-                    .find(|x| x.id == profile_id || x.name == profile_id)
-                    .ok_or_else(|| {
-                        vortex_core::VortexError::NotFound("Profile not found".into())
-                    })?;
+                let p = storage::load_by_id(&profile_id).or_else(|_| {
+                    storage::load_all()
+                        .into_iter()
+                        .find(|x| x.name == profile_id)
+                        .ok_or_else(|| {
+                            vortex_core::VortexError::NotFound("Profile not found".into())
+                        })
+                })?;
                 vortex_core::recon::probe_recon(&p)
             })
             .await;
@@ -514,15 +561,12 @@ pub(crate) async fn process_request(
                 if let Some(sess) = tunnel::load_session() {
                     let sess_is_proxy = sess.iface.contains(':');
                     if sess_is_proxy != mode.is_proxy() {
-                        let profile = storage::load_all()
-                            .into_iter()
-                            .find(|p| p.id == sess.id)
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "Active profile '{}' not found for mode switch",
-                                    sess.id
-                                )
-                            })?;
+                        let profile = storage::load_by_id(&sess.id).map_err(|_| {
+                            anyhow::anyhow!(
+                                "Active profile '{}' not found for mode switch",
+                                sess.id
+                            )
+                        })?;
                         if let Err(e) = tunnel::connect(&profile) {
                             let pref_err = vortex_core::storage::set_mode_preference(prev_mode)
                                 .err()

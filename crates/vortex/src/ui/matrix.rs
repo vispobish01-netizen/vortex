@@ -191,9 +191,25 @@ pub(crate) fn profiles(f: &mut Frame, area: Rect, app: &mut App) {
             ));
             if show_transport {
                 spans.push(Span::raw(" "));
+                let tr_label = if matches!(
+                    prof.payload_kind,
+                    vortex_core::model::ProfilePayloadKind::CustomConfig
+                        | vortex_core::model::ProfilePayloadKind::CustomOutbound
+                ) {
+                    format!("CFG·{}", prof.display_transport())
+                } else {
+                    prof.display_transport()
+                };
                 spans.push(Span::styled(
-                    pad_right(&prof.display_transport(), 11),
-                    Style::new().fg(p.fg_dim),
+                    pad_right(&tr_label, 11),
+                    Style::new().fg(
+                        if prof.payload_kind == vortex_core::model::ProfilePayloadKind::CustomConfig
+                        {
+                            p.purple
+                        } else {
+                            p.fg_dim
+                        },
+                    ),
                 ));
             }
             Line::from(spans).into()

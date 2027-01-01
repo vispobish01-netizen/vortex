@@ -45,7 +45,7 @@ impl SingBoxBackend {
             "log": { "level": "error", "output": log_path.to_string_lossy() },
             "dns": {
                 "servers": [
-                    { "type": "udp", "tag": "bootstrap", "server": "1.1.1.1" },
+                    { "type": "https", "tag": "bootstrap", "server": "1.1.1.1", "path": "/dns-query" },
                     { "type": "https", "tag": "remote", "server": "1.1.1.1", "path": "/dns-query", "detour": "proxy" }
                 ],
                 "final": "remote"
@@ -59,6 +59,54 @@ impl SingBoxBackend {
             "outbounds": [outbound, { "type": "direct", "tag": "direct" }],
             "route": { "default_domain_resolver": "bootstrap", "final": "proxy" }
         })
+    }
+
+    /// Extracts `(server, port)` pairs from `outbounds` and `endpoints` in a sing-box JSON config.
+    pub fn extract_singbox_outbound_hosts(val: &Value) -> Vec<(String, u16)> {
+        let mut hosts = Vec::new();
+        for section in ["outbounds", "endpoints"] {
+            if let Some(arr) = val.get(section).and_then(Value::as_array) {
+                for ob in arr {
+                    if let Some(srv) = ob.get("server").and_then(Value::as_str) {
+                        let trimmed = srv.trim();
+                        if !trimmed.is_empty() && !hosts.iter().any(|(h, _)| h == trimmed) {
+                            let port = ob
+                                .get("server_port")
+                                .and_then(Value::as_u64)
+                                .and_then(|p| u16::try_from(p).ok())
+                                .unwrap_or(443);
+                            hosts.push((trimmed.to_string(), port));
+                        }
+                    }
+                }
+            }
+        }
+        hosts
+    }
+
+    /// Applies native sing-box `tls.fragment` + `tls.record_fragment` on TCP TLS outbounds.
+    pub fn apply_singbox_anti_dpi(
+        outbound: &mut Value,
+        rules_cfg: &RulesConfig,
+        profile_has_frag: bool,
+    ) {
+        if !(rules_cfg.presets.tls_fragment || rules_cfg.presets.stealth || profile_has_frag) {
+            return;
+        }
+        let ty = outbound
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(ty.as_str(), "vless" | "vmess" | "trojan" | "anytls") {
+            return;
+        }
+        if let Some(tls) = outbound.get_mut("tls").and_then(Value::as_object_mut)
+            && tls.get("enabled").and_then(Value::as_bool) == Some(true)
+        {
+            tls.entry("fragment").or_insert_with(|| json!(true));
+            tls.entry("record_fragment").or_insert_with(|| json!(true));
+        }
     }
 
     fn resolve_exclude_cidrs(profile: &Profile) -> (Vec<String>, Vec<String>) {
@@ -99,6 +147,9 @@ impl SingBoxBackend {
         if profile.data.trim().starts_with('{')
             && let Ok(val) = serde_json::from_str::<Value>(profile.data.trim())
         {
+            for (extra_host, extra_port) in Self::extract_singbox_outbound_hosts(&val) {
+                resolve_host(&extra_host, extra_port);
+            }
             for extra_host in extract_xray_outbound_hosts(&val) {
                 resolve_host(&extra_host, port);
             }
@@ -114,11 +165,12 @@ impl SingBoxBackend {
         }
     }
 
-    fn build_inbounds(
+    fn build_inbounds_with_port(
         is_proxy_only: bool,
         exclude_cidrs: &[String],
         tun_mtu: u16,
         enable_ipv6: bool,
+        mixed_port: u16,
     ) -> Vec<Value> {
         let mtu = tun_mtu.clamp(1280, 9000);
         if is_proxy_only {
@@ -126,7 +178,7 @@ impl SingBoxBackend {
                 "type": "mixed",
                 "tag": "mixed-in",
                 "listen": "127.0.0.1",
-                "listen_port": SINGBOX_MIXED_PORT
+                "listen_port": mixed_port
             })]
         } else {
             let addrs = if enable_ipv6 && ipv6_supported() {
@@ -161,10 +213,25 @@ impl SingBoxBackend {
                     "type": "mixed",
                     "tag": "mixed-in",
                     "listen": "127.0.0.1",
-                    "listen_port": SINGBOX_MIXED_PORT
+                    "listen_port": mixed_port
                 }),
             ]
         }
+    }
+
+    fn build_inbounds(
+        is_proxy_only: bool,
+        exclude_cidrs: &[String],
+        tun_mtu: u16,
+        enable_ipv6: bool,
+    ) -> Vec<Value> {
+        Self::build_inbounds_with_port(
+            is_proxy_only,
+            exclude_cidrs,
+            tun_mtu,
+            enable_ipv6,
+            SINGBOX_MIXED_PORT,
+        )
     }
 
     fn build_rule_sets(
@@ -375,7 +442,7 @@ impl SingBoxBackend {
 
         let mut dns_servers = vec![
             direct_dns,
-            json!({"type": "udp", "tag": "bootstrap", "server": "1.1.1.1"}),
+            json!({"type": "https", "tag": "bootstrap", "server": "1.1.1.1", "path": "/dns-query"}),
             remote_dns,
         ];
         if rules_cfg.presets.fake_dns {
@@ -406,6 +473,14 @@ impl SingBoxBackend {
         } else {
             "direct"
         };
+        let default_resolver = if rules_cfg.presets.stealth
+            || rules_cfg.presets.tls_fragment
+            || (rules_cfg.presets.proxy_all && !rules_cfg.presets.direct_domestic)
+        {
+            "bootstrap"
+        } else {
+            "local-dns"
+        };
 
         json!({
             "log": {
@@ -429,7 +504,7 @@ impl SingBoxBackend {
             "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
             "route": {
                 "auto_detect_interface": !is_proxy_only,
-                "default_domain_resolver": "local-dns",
+                "default_domain_resolver": default_resolver,
                 "final": route_final,
                 "rules": rules,
                 "rule_set": rule_sets
@@ -450,7 +525,7 @@ impl SingBoxBackend {
         json!({
             "log": {"level": "error"},
             "dns": {
-                "servers": [{"type": "udp", "tag": "remote", "server": "1.1.1.1"}],
+                "servers": [{"type": "https", "tag": "remote", "server": "1.1.1.1", "path": "/dns-query"}],
                 "final": "remote"
             },
             "outbounds": all_outbounds,
@@ -467,32 +542,25 @@ impl SingBoxBackend {
         })
     }
 
-    /// Patches a lossless full sing-box JSON config so Vortex owns its inbounds,
-    /// log output path, and authenticated Clash API telemetry endpoint.
-    pub fn patch_custom_config(
+    /// Patches a lossless full sing-box JSON config using explicit mixed/Clash ports
+    /// so validation and ephemeral probing never collide with an active `1080`/`9090` session.
+    pub fn patch_custom_config_with_ports(
         mut cfg: Value,
         log_path: &Path,
         is_proxy_only: bool,
+        mixed_port: u16,
+        clash_port: u16,
         clash_secret: &str,
     ) -> Result<Value> {
         let mut exclude_cidrs = Vec::new();
-        if let Some(arr) = cfg.get("outbounds").and_then(|v| v.as_array()) {
-            for ob in arr {
-                if let Some(srv) = ob.get("server").and_then(|v| v.as_str()) {
-                    let port = ob
-                        .get("server_port")
-                        .and_then(serde_json::Value::as_u64)
-                        .and_then(|p| u16::try_from(p).ok())
-                        .unwrap_or(443);
-                    for ip in resolve_server_ips(srv.trim(), port) {
-                        let cidr = match ip {
-                            IpAddr::V4(v4) => format!("{v4}/32"),
-                            IpAddr::V6(v6) => format!("{v6}/128"),
-                        };
-                        if !exclude_cidrs.contains(&cidr) {
-                            exclude_cidrs.push(cidr);
-                        }
-                    }
+        for (srv, port) in Self::extract_singbox_outbound_hosts(&cfg) {
+            for ip in resolve_server_ips(srv.trim(), port) {
+                let cidr = match ip {
+                    IpAddr::V4(v4) => format!("{v4}/32"),
+                    IpAddr::V6(v6) => format!("{v6}/128"),
+                };
+                if !exclude_cidrs.contains(&cidr) {
+                    exclude_cidrs.push(cidr);
                 }
             }
         }
@@ -512,6 +580,8 @@ impl SingBoxBackend {
         let obj = cfg.as_object_mut().ok_or_else(|| {
             VortexError::Backend("Custom sing-box config must be a JSON object".into())
         })?;
+        // Strip non-standard metadata field commonly included by clients (v2rayN/Throne/Vortex).
+        obj.remove("remarks");
 
         let log_val = obj
             .entry("log")
@@ -525,13 +595,26 @@ impl SingBoxBackend {
 
         obj.insert(
             "inbounds".to_string(),
-            Value::Array(Self::build_inbounds(
+            Value::Array(Self::build_inbounds_with_port(
                 is_proxy_only,
                 &exclude_cidrs,
                 rules_cfg.presets.tun_mtu,
                 rules_cfg.presets.ipv6,
+                mixed_port,
             )),
         );
+
+        let outbounds = obj
+            .entry("outbounds")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = outbounds.as_array_mut() {
+            for ob in arr.iter_mut() {
+                Self::apply_singbox_anti_dpi(ob, &rules_cfg, false);
+            }
+            if !arr.iter().any(|o| o["type"].as_str() == Some("direct")) {
+                arr.push(json!({"type": "direct", "tag": "direct"}));
+            }
+        }
 
         let exp = obj
             .entry("experimental")
@@ -541,12 +624,33 @@ impl SingBoxBackend {
                 .entry("clash_api")
                 .or_insert_with(|| Value::Object(serde_json::Map::new()));
             if let Some(clash_obj) = clash.as_object_mut() {
-                clash_obj.insert("external_controller".to_string(), json!("127.0.0.1:9090"));
+                clash_obj.insert(
+                    "external_controller".to_string(),
+                    json!(format!("127.0.0.1:{clash_port}")),
+                );
                 clash_obj.insert("secret".to_string(), json!(clash_secret));
             }
         }
 
         Ok(cfg)
+    }
+
+    /// Patches a lossless full sing-box JSON config so Vortex owns its inbounds,
+    /// log output path, and authenticated Clash API telemetry endpoint.
+    pub fn patch_custom_config(
+        cfg: Value,
+        log_path: &Path,
+        is_proxy_only: bool,
+        clash_secret: &str,
+    ) -> Result<Value> {
+        Self::patch_custom_config_with_ports(
+            cfg,
+            log_path,
+            is_proxy_only,
+            SINGBOX_MIXED_PORT,
+            9090,
+            clash_secret,
+        )
     }
 
     fn generate_config(
@@ -564,7 +668,9 @@ impl SingBoxBackend {
             return Self::patch_custom_config(cfg, log_path, is_proxy_only, clash_secret);
         }
 
-        let (_, outbound, _, _) = crate::parser::singbox_outbound_from_str(&profile.data)?;
+        let (_, mut outbound, _, _) = crate::parser::singbox_outbound_from_str(&profile.data)?;
+        let rules_cfg = RulesConfig::load();
+        Self::apply_singbox_anti_dpi(&mut outbound, &rules_cfg, profile.fragment.is_some());
         let (raw_ips, cidrs) = Self::resolve_exclude_cidrs(profile);
         Ok(Self::build_config_with_outbound(
             outbound,
@@ -1057,5 +1163,53 @@ mod tests {
                 String::from_utf8_lossy(&chk.stderr)
             );
         }
+    }
+
+    #[test]
+    fn test_patch_custom_config_with_custom_ports_and_anti_dpi() {
+        let raw = json!({
+            "outbounds": [{
+                "type": "vless",
+                "tag": "proxy",
+                "server": "1.2.3.4",
+                "server_port": 443,
+                "uuid": "11111111-2222-3333-4444-555555555555",
+                "tls": { "enabled": true, "server_name": "example.com" }
+            }]
+        });
+        let patched = SingBoxBackend::patch_custom_config_with_ports(
+            raw,
+            Path::new("/dev/null"),
+            true,
+            21080,
+            29090,
+            "s3cr3t",
+        )
+        .unwrap();
+        assert_eq!(patched["inbounds"][0]["listen_port"], 21080);
+        assert_eq!(
+            patched["experimental"]["clash_api"]["external_controller"],
+            "127.0.0.1:29090"
+        );
+        assert!(
+            patched["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["type"] == "direct")
+        );
+
+        let mut rules = RulesConfig::default();
+        rules.set_stealth(true);
+        assert!(rules.presets.stealth);
+        assert!(rules.presets.tls_fragment);
+        assert!(rules.presets.udp_noise);
+        assert!(rules.presets.fake_dns);
+        assert!(!rules.presets.ipv6);
+
+        let mut ob = patched["outbounds"][0].clone();
+        SingBoxBackend::apply_singbox_anti_dpi(&mut ob, &rules, false);
+        assert_eq!(ob["tls"]["fragment"], true);
+        assert_eq!(ob["tls"]["record_fragment"], true);
     }
 }

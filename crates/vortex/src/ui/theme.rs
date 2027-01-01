@@ -151,18 +151,150 @@ fn parse_colors_from_toml(raw: &str) -> std::collections::HashMap<String, String
     map
 }
 
-fn load_omarchy_palette() -> ThemePalette {
+fn load_theme_by_name(name: &str) -> (ThemePalette, &'static str) {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "midnight" => (ThemePalette::default(), "midnight"),
+        "tokyo-night" | "tokyonight" | "tokyo" => (
+            ThemePalette {
+                bg: Color::Rgb(0x1a, 0x1b, 0x26),
+                surface: Color::Rgb(0x24, 0x28, 0x3b),
+                surface_dark: Color::Rgb(0x16, 0x16, 0x1e),
+                selection: Color::Rgb(0x2f, 0x35, 0x49),
+                border: Color::Rgb(0x3b, 0x42, 0x61),
+                border_active: Color::Rgb(0x7a, 0xa2, 0xf7),
+                fg: Color::Rgb(0xc0, 0xca, 0xf5),
+                fg_bright: Color::Rgb(0xe0, 0xe8, 0xff),
+                fg_dim: Color::Rgb(0x78, 0x7c, 0x99),
+                dim: Color::Rgb(0x56, 0x5f, 0x89),
+                accent: Color::Rgb(0x7a, 0xa2, 0xf7),
+                accent_fg: Color::Rgb(0x15, 0x16, 0x1e),
+                cyan: Color::Rgb(0x7d, 0xcf, 0xff),
+                blue: Color::Rgb(0x7a, 0xa2, 0xf7),
+                purple: Color::Rgb(0xbb, 0x9a, 0xf7),
+                green: Color::Rgb(0x9e, 0xce, 0x6a),
+                yellow: Color::Rgb(0xe0, 0xaf, 0x68),
+                orange: Color::Rgb(0xff, 0x9e, 0x64),
+                red: Color::Rgb(0xf7, 0x76, 0x8e),
+                light: false,
+            },
+            "tokyo-night",
+        ),
+        "catppuccin" | "mocha" => (
+            ThemePalette {
+                bg: Color::Rgb(0x1e, 0x1e, 0x2e),
+                surface: Color::Rgb(0x29, 0x2c, 0x3c),
+                surface_dark: Color::Rgb(0x18, 0x18, 0x25),
+                selection: Color::Rgb(0x31, 0x32, 0x44),
+                border: Color::Rgb(0x45, 0x47, 0x5a),
+                border_active: Color::Rgb(0xcb, 0xa6, 0xf7),
+                fg: Color::Rgb(0xcd, 0xd6, 0xf4),
+                fg_bright: Color::Rgb(0xf5, 0xf7, 0xff),
+                fg_dim: Color::Rgb(0x93, 0x99, 0xb2),
+                dim: Color::Rgb(0x6c, 0x70, 0x86),
+                accent: Color::Rgb(0xcb, 0xa6, 0xf7),
+                accent_fg: Color::Rgb(0x11, 0x11, 0x1b),
+                cyan: Color::Rgb(0x89, 0xdc, 0xeb),
+                blue: Color::Rgb(0x89, 0xb4, 0xfa),
+                purple: Color::Rgb(0xcb, 0xa6, 0xf7),
+                green: Color::Rgb(0xa6, 0xe3, 0xa1),
+                yellow: Color::Rgb(0xf9, 0xe2, 0xaf),
+                orange: Color::Rgb(0xfa, 0xb3, 0x87),
+                red: Color::Rgb(0xf3, 0x8b, 0xa8),
+                light: false,
+            },
+            "catppuccin",
+        ),
+        "terminal-ansi" | "ansi" | "terminal" => (
+            ThemePalette {
+                bg: Color::Reset,
+                surface: Color::Reset,
+                surface_dark: Color::Reset,
+                selection: Color::DarkGray,
+                border: Color::DarkGray,
+                border_active: Color::Cyan,
+                fg: Color::Gray,
+                fg_bright: Color::White,
+                fg_dim: Color::DarkGray,
+                dim: Color::DarkGray,
+                accent: Color::Cyan,
+                accent_fg: Color::Black,
+                cyan: Color::Cyan,
+                blue: Color::Blue,
+                purple: Color::Magenta,
+                green: Color::Green,
+                yellow: Color::Yellow,
+                orange: Color::LightRed,
+                red: Color::Red,
+                light: false,
+            },
+            "terminal-ansi",
+        ),
+        _ => (load_auto_palette(), "auto"),
+    }
+}
+
+pub const THEME_PRESETS: &[&str] = &[
+    "auto",
+    "midnight",
+    "tokyo-night",
+    "catppuccin",
+    "terminal-ansi",
+];
+
+fn parse_pywal_colors(raw: &str) -> Option<std::collections::HashMap<String, String>> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let mut map = std::collections::HashMap::new();
+    if let Some(sp) = val["special"].as_object() {
+        for (k, v) in sp {
+            if let Some(s) = v.as_str() {
+                map.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    if let Some(cols) = val["colors"].as_object() {
+        let mappings = [
+            ("color1", "red"),
+            ("color2", "green"),
+            ("color3", "yellow"),
+            ("color4", "blue"),
+            ("color5", "magenta"),
+            ("color6", "cyan"),
+            ("color8", "muted"),
+            ("color12", "accent"),
+            ("color15", "bright_foreground"),
+        ];
+        for (src, dst) in mappings {
+            if let Some(s) = cols.get(src).and_then(|v| v.as_str()) {
+                map.insert(dst.to_string(), s.to_string());
+            }
+        }
+    }
+    Some(map)
+}
+
+fn load_auto_palette() -> ThemePalette {
     let mut pal = ThemePalette::default();
     if std::env::var("VORTEX_THEME").as_deref() == Ok("static") {
         return pal;
     }
-    let raw = omarchy_theme_candidates()
+    let home = vortex_core::crypto::user_home_dir();
+    let toml_candidates = [
+        home.join(".config/vortex/theme.toml"),
+        omarchy_theme_candidates()[0].clone(),
+        omarchy_theme_candidates()[1].clone(),
+    ];
+    let map = if let Some(raw) = toml_candidates
         .into_iter()
-        .find_map(|p| std::fs::read_to_string(p).ok());
-    let Some(raw) = raw else {
+        .find_map(|p| std::fs::read_to_string(p).ok())
+    {
+        parse_colors_from_toml(&raw)
+    } else if let Some(wal_raw) = std::fs::read_to_string(home.join(".cache/wal/colors.json")).ok()
+        && let Some(wal_map) = parse_pywal_colors(&wal_raw)
+    {
+        wal_map
+    } else {
         return pal;
     };
-    let map = parse_colors_from_toml(&raw);
     let get = |key: &str| map.get(key).and_then(|v| parse_hex_color(v));
 
     if let Some(c) = get("background") {
@@ -245,19 +377,42 @@ fn load_omarchy_palette() -> ThemePalette {
     pal
 }
 
-fn palette_lock() -> &'static RwLock<ThemePalette> {
-    static PALETTE: OnceLock<RwLock<ThemePalette>> = OnceLock::new();
-    PALETTE.get_or_init(|| RwLock::new(load_omarchy_palette()))
+fn palette_lock() -> &'static RwLock<(ThemePalette, &'static str)> {
+    static PALETTE: OnceLock<RwLock<(ThemePalette, &'static str)>> = OnceLock::new();
+    PALETTE.get_or_init(|| {
+        let initial_name = std::env::var("VORTEX_THEME").unwrap_or_else(|_| "auto".to_string());
+        RwLock::new(load_theme_by_name(&initial_name))
+    })
 }
 
 pub fn pal() -> ThemePalette {
-    palette_lock().read().map(|g| *g).unwrap_or_default()
+    palette_lock().read().map(|g| g.0).unwrap_or_default()
+}
+
+pub fn current_theme_name() -> &'static str {
+    palette_lock().read().map_or("auto", |g| g.1)
+}
+
+pub fn set_theme_preset(name: &str) -> &'static str {
+    let (next, resolved) = load_theme_by_name(name);
+    if let Ok(mut g) = palette_lock().write() {
+        *g = (next, resolved);
+    }
+    resolved
+}
+
+pub fn cycle_theme_preset() -> &'static str {
+    let cur = current_theme_name();
+    let idx = THEME_PRESETS.iter().position(|&t| t == cur).unwrap_or(0);
+    let next = THEME_PRESETS[(idx + 1) % THEME_PRESETS.len()];
+    set_theme_preset(next)
 }
 
 pub fn reload_palette() {
-    let next = load_omarchy_palette();
+    let cur = current_theme_name();
+    let (next, resolved) = load_theme_by_name(cur);
     if let Ok(mut g) = palette_lock().write() {
-        *g = next;
+        *g = (next, resolved);
     }
 }
 
@@ -297,6 +452,8 @@ pub fn kind_color(k: Kind) -> Color {
         Kind::Tuic => p.orange,
         Kind::Ss => p.yellow,
         Kind::AnyTls => p.accent,
+        Kind::Socks => p.blue,
+        Kind::Http => p.orange,
         Kind::Xray => p.green,
     }
 }
@@ -310,6 +467,8 @@ pub fn kind_badge(k: Kind) -> &'static str {
         Kind::Hy2 => "HY2  ",
         Kind::Tuic => "TUIC ",
         Kind::AnyTls => "ANYTL",
+        Kind::Socks => "SOCKS",
+        Kind::Http => "HTTP ",
         Kind::Xray => "XRAY ",
     }
 }
@@ -636,5 +795,19 @@ mod tests {
 
         let padded = pad_right("東京", 8);
         assert_eq!(display_width(&padded), 8);
+    }
+
+    #[test]
+    fn test_builtin_theme_presets() {
+        for name in THEME_PRESETS {
+            let resolved = set_theme_preset(name);
+            assert_eq!(resolved, *name);
+            assert_eq!(current_theme_name(), *name);
+        }
+        assert_eq!(set_theme_preset("tokyo-night"), "tokyo-night");
+        assert_eq!(pal().accent, Color::Rgb(0x7a, 0xa2, 0xf7));
+        assert_eq!(set_theme_preset("terminal-ansi"), "terminal-ansi");
+        assert_eq!(pal().bg, Color::Reset);
+        assert_eq!(set_theme_preset("auto"), "auto");
     }
 }

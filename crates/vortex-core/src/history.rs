@@ -55,15 +55,11 @@ impl TrafficHistory {
             return Ok(Self::default());
         }
         let data = fs::read_to_string(path).map_err(|e| {
-            VortexError::Config(format!(
-                "{}: {e}",
-                format!("Failed to read history from {path:?}")
-            ))
+            VortexError::Config(format!("Failed to read history from {path:?}: {e}"))
         })?;
         let history: Self = serde_json::from_str(&data).map_err(|e| {
             VortexError::Config(format!(
-                "{}: {e}",
-                format!("Failed to deserialize traffic history from {path:?}")
+                "Failed to deserialize traffic history from {path:?}: {e}"
             ))
         })?;
         Ok(history)

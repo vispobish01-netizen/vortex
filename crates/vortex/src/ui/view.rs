@@ -1,9 +1,10 @@
-use super::event_loop::App;
 use super::matrix::profiles;
 use super::modals::{
-    analytics_popup, command_palette_popup, confirm_popup, help, leaks_popup, mode_select_popup,
-    popup, qr_popup, recon_popup, rules_popup, speed_popup, subs_popup,
+    add_proxy_popup, analytics_popup, command_palette_popup, confirm_popup,
+    custom_config_menu_popup, help, leaks_popup, mode_select_popup, popup, qr_popup, recon_popup,
+    rules_popup, speed_popup, subs_popup,
 };
+use super::state::App;
 use super::telemetry::{header, info};
 use super::theme::{pal, trunc};
 use crate::keymap::{ConfirmKind, Mode};
@@ -66,8 +67,8 @@ pub(crate) fn draw(f: &mut Frame, app: &mut App) {
         Mode::Add(s) => popup(
             f,
             area,
-            "Import Profile or Subscription",
-            "VLESS · VMess · Trojan · SS · Hy2 · TUIC · AnyTLS · JSON · Clash YAML · Sub URL",
+            "Import Profile, Proxy, or Subscription",
+            "host:port · socks5:// · http:// · t.me/socks · VLESS/VMess/Trojan/SS/Hy2 · JSON · Sub URL",
             s,
         ),
         Mode::Edit(s) => popup(
@@ -110,6 +111,8 @@ pub(crate) fn draw(f: &mut Frame, app: &mut App) {
         Mode::Speed => speed_popup(f, area, app.speed_result.as_ref(), app.speed_running),
         Mode::Rules => rules_popup(f, area, &app.rules_cfg, &mut app.rules_list),
         Mode::ModeSelect => mode_select_popup(f, area, app.op_mode),
+        Mode::CustomConfigMenu => custom_config_menu_popup(f, area),
+        Mode::AddProxy => add_proxy_popup(f, area, &app.proxy_form),
         Mode::Leaks => leaks_popup(f, area, app.leak_report.as_ref(), app.leak_running),
         Mode::Analytics => {
             analytics_popup(f, area, &app.history_cache, &app.subs, app.selection_mode);

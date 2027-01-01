@@ -5,7 +5,7 @@
 
 use crate::model::{Kind, Profile, parse_host_port};
 use std::{
-    net::{SocketAddr, TcpStream, ToSocketAddrs},
+    net::{TcpStream, ToSocketAddrs},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     thread,
@@ -96,29 +96,31 @@ pub fn measure(p: &Profile) -> Ping {
     ms.map_or(Ping::Timeout, Ping::Ms)
 }
 
-/// One RTT sample through the live tunnel (or local SOCKS5 proxy in Proxy mode).
+/// One real end-to-end HTTPS/204 RTT sample through the live tunnel (or local SOCKS5 proxy).
+/// Avoids raw TCP connect on TUN `gvisor` stack where the userspace stack ACKs locally even
+/// when the upstream server is dead or DPI-blocked.
 pub fn probe() -> Option<u32> {
-    if !crate::tunnel::iface_exists(crate::tunnel::TUN_IF)
-        && crate::tunnel::is_local_proxy_listening()
-    {
-        let proxy_url = format!("socks5h://127.0.0.1:{}", crate::tunnel::PROXY_PORT);
+    let proxy_url = (!crate::tunnel::iface_exists(crate::tunnel::TUN_IF)
+        && crate::tunnel::is_local_proxy_listening())
+    .then(|| format!("socks5h://127.0.0.1:{}", crate::tunnel::PROXY_PORT));
+    for url in [
+        "https://www.gstatic.com/generate_204",
+        "https://cp.cloudflare.com/generate_204",
+    ] {
         let t = Instant::now();
-        let mut req = crate::http::HttpRequest::get("https://cp.cloudflare.com/generate_204");
+        let mut req = crate::http::HttpRequest::get(url);
         req.timeout = Duration::from_secs(3);
-        req.proxy = Some(&proxy_url);
+        req.proxy = proxy_url.as_deref();
         req.discard_body = true;
         req.follow_redirects = false;
         req.https_only = true;
-        let out = req.send().ok()?;
-        if out.status.success() {
+        if let Ok(out) = req.send()
+            && out.status.success()
+        {
             return Some((t.elapsed().as_millis() as u32).max(1));
         }
-        return None;
     }
-    let a: SocketAddr = "1.1.1.1:443".parse().ok()?;
-    let t = Instant::now();
-    TcpStream::connect_timeout(&a, Duration::from_millis(2000)).ok()?;
-    Some((t.elapsed().as_micros() as u32 / 1000).max(1))
+    None
 }
 
 /// Measure many profiles in parallel; `done` is called from worker threads as results arrive.

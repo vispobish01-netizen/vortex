@@ -49,6 +49,7 @@ fn lookup_passwd_home(username: &str) -> Option<PathBuf> {
     if pw.pw_dir.is_null() {
         return None;
     }
+    // SAFETY: `pw.pw_dir` is a non-null NUL-terminated string inside `buf`, which stays live here.
     let dir = unsafe { CStr::from_ptr(pw.pw_dir) };
     let path = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
     (path.is_absolute() && path != Path::new("/")).then_some(path)
@@ -77,6 +78,7 @@ fn lookup_uid_home(uid: u32) -> Option<PathBuf> {
     if pw.pw_dir.is_null() {
         return None;
     }
+    // SAFETY: `pw.pw_dir` is a non-null NUL-terminated string inside `buf`, which stays live here.
     let dir = unsafe { CStr::from_ptr(pw.pw_dir) };
     let path = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
     (path.is_absolute() && path != Path::new("/")).then_some(path)

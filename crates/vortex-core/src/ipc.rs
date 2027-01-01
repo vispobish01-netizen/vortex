@@ -107,6 +107,17 @@ pub enum IpcRequest {
     AddProfile {
         raw: String,
     },
+    AddCustomProfile {
+        name: Option<String>,
+        engine: Option<crate::model::CoreEngine>,
+        raw: String,
+    },
+    UpdateProfile {
+        id: String,
+        name: Option<String>,
+        engine: Option<crate::model::CoreEngine>,
+        raw: String,
+    },
     RemoveProfile {
         id: String,
     },
@@ -184,6 +195,7 @@ pub enum IpcRequest {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "status", content = "payload")]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcResponse {
     Ok,
     Error(String),
@@ -197,6 +209,7 @@ pub enum IpcResponse {
     ProfileAdded {
         count: usize,
     },
+    ProfileUpdated(Box<Profile>),
     Subs(Vec<Subscription>),
     SubAdded {
         sub: Subscription,

@@ -50,38 +50,9 @@ jobs:
           name: rust-${{ matrix.arch }}
           path: "vortex-*.tar.gz"
 
-  build-gui:
-    name: Build Native Qt 6 GUI (Arch x86_64)
-    runs-on: ubuntu-latest
-    container: archlinux:latest
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Install git for checkout
-        run: pacman -Syu --noconfirm --needed git
-      - uses: actions/checkout@v4
-      - name: Install Qt 6 build dependencies
-        run: pacman -S --noconfirm --needed base-devel cmake qt6-base qt6-declarative qt6-svg tar gzip
-      - name: Build vortex-gui (Release)
-        run: |
-          cmake -S gui -B gui/build -DCMAKE_BUILD_TYPE=Release
-          cmake --build gui/build --target vortex-gui -j"$(nproc)"
-          strip gui/build/vortex-gui
-      - name: Package GUI tarball
-        run: |
-          pkg="vortex-gui-${{ github.ref_name }}-arch-x86_64"
-          mkdir -p "dist/${pkg}"
-          cp gui/build/vortex-gui gui/share/vortex-gui.desktop gui/share/vortex-gui.svg gui/LICENSE "dist/${pkg}/"
-          tar -C dist -czf "${pkg}.tar.gz" "${pkg}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: gui-arch-x86_64
-          path: "vortex-gui-*.tar.gz"
-
   publish:
     name: Publish GitHub Release
-    needs: [build-rust, build-gui]
+    needs: [build-rust]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

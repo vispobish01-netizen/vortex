@@ -204,7 +204,7 @@ fn test_qr_modal_render() {
         Kind::Vless,
         "vless://u@example.com:443?security=reality#Frankfurt",
     );
-    let qr = crate::desktop::generate_qr(&p.data).map_err(|e| format!("{e}"));
+    let qr = crate::share::generate_qr(&p.data).map_err(|e| format!("{e}"));
     app.qr_profile = Some(p);
     app.qr_code = Some(qr);
     app.qr_exported = Some("~/vortex-test-qr.conf".into());

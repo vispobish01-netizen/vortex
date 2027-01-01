@@ -138,7 +138,110 @@ pub fn handle_proxy(args: &[String]) -> Result<()> {
             println!("  export all_proxy=socks5h://127.0.0.1:1080");
             println!("\n\x1b[2mOne-line shell evaluation: eval $(vortex proxy env)\x1b[0m");
         }
-        other => bail!("unknown proxy command '{other}' — choices: status, env, set, unset, test"),
+        "add" => {
+            let mut scheme = "socks5".to_string();
+            let mut user: Option<String> = None;
+            let mut pass: Option<String> = None;
+            let mut name: Option<String> = None;
+            let mut positional: Vec<String> = Vec::new();
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--type" | "-t" | "--scheme" => {
+                        let v = args.get(i + 1).ok_or_else(|| {
+                            anyhow::anyhow!("--type requires socks5, socks4, http, or https")
+                        })?;
+                        scheme = v.clone();
+                        i += 2;
+                    }
+                    "--user" | "-u" => {
+                        let v = args
+                            .get(i + 1)
+                            .ok_or_else(|| anyhow::anyhow!("--user requires a value"))?;
+                        user = Some(v.clone());
+                        i += 2;
+                    }
+                    "--pass" | "-p" => {
+                        let v = args
+                            .get(i + 1)
+                            .ok_or_else(|| anyhow::anyhow!("--pass requires a value"))?;
+                        pass = Some(v.clone());
+                        i += 2;
+                    }
+                    "--name" | "-n" => {
+                        let v = args
+                            .get(i + 1)
+                            .ok_or_else(|| anyhow::anyhow!("--name requires a value"))?;
+                        name = Some(v.clone());
+                        i += 2;
+                    }
+                    other => {
+                        positional.push(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
+
+            let (host, port) = match positional.as_slice() {
+                [addr] => {
+                    let (h, p_opt) = vortex_core::model::parse_host_port(addr);
+                    let p = p_opt.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "usage: vortex proxy add <host:port | host port> [--type socks5|socks4|http|https] [--user U] [--pass P] [--name NAME]"
+                        )
+                    })?;
+                    (h, p)
+                }
+                [h, p_s] => {
+                    let p = p_s.parse::<u16>().map_err(|_| {
+                        anyhow::anyhow!("invalid port '{p_s}' (expected 1..=65535)")
+                    })?;
+                    (h.clone(), p)
+                }
+                _ => bail!(
+                    "usage: vortex proxy add <host:port | host port> [--type socks5|socks4|http|https] [--user U] [--pass P] [--name NAME]"
+                ),
+            };
+
+            let uri = vortex_core::parser::build_proxy_uri(
+                &scheme,
+                &host,
+                port,
+                user.as_deref(),
+                pass.as_deref(),
+                name.as_deref(),
+            )?;
+            if let Some(client) = get_ipc() {
+                match client.request_sync(&IpcRequest::AddProfile { raw: uri.clone() })? {
+                    IpcResponse::ProfileAdded { count } => {
+                        if count == 0 {
+                            println!("proxy {host}:{port} already exists");
+                        } else {
+                            println!(
+                                "\x1b[1;32m✔ Added {} proxy '{host}:{port}'\x1b[0m",
+                                scheme.to_ascii_uppercase()
+                            );
+                        }
+                        return Ok(());
+                    }
+                    IpcResponse::Error(e) => bail!("Add proxy error: {e}"),
+                    _ => {}
+                }
+            }
+            storage::ensure_dirs()?;
+            let n = storage::import_str(&uri)?;
+            if n == 0 {
+                println!("proxy {host}:{port} already exists");
+            } else {
+                println!(
+                    "\x1b[1;32m✔ Added {} proxy '{host}:{port}'\x1b[0m",
+                    scheme.to_ascii_uppercase()
+                );
+            }
+        }
+        other => {
+            bail!("unknown proxy command '{other}' — choices: status, add, env, set, unset, test")
+        }
     }
     Ok(())
 }
@@ -154,9 +257,7 @@ pub fn set_mode_internal(mode: OperationalMode) -> Result<()> {
         if let Some(sess) = tunnel::load_session() {
             let sess_is_proxy = sess.iface.contains(':');
             if sess_is_proxy != mode.is_proxy()
-                && let Some(p) = vortex_core::storage::load_all()
-                    .into_iter()
-                    .find(|p| p.id == sess.id)
+                && let Ok(p) = vortex_core::storage::load_by_id(&sess.id)
                 && let Err(e) = tunnel::connect(&p)
             {
                 let _ = storage::set_mode_preference(prev);

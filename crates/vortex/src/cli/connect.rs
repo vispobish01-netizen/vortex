@@ -463,11 +463,11 @@ pub fn handle_exec(args: &[String]) -> Result<()> {
     };
 
     EXEC_INTERRUPTED.store(false, Ordering::SeqCst);
-    // SAFETY: `handle_exec_signal` only sets an `AtomicBool` (async-signal-safe).
     #[expect(
         unsafe_code,
         reason = "install SIGINT/SIGTERM handler for child cleanup"
     )]
+    // SAFETY: `handle_exec_signal` only sets an `AtomicBool` (async-signal-safe).
     unsafe {
         libc::signal(
             libc::SIGINT,

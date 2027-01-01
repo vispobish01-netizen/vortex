@@ -9,6 +9,7 @@ use vortex_core::parser::{parse_any_str, singbox_outbound_from_str};
 use vortex_core::xray::generate_xray_config;
 
 /// Renders a compact terminal Unicode QR code for a profile share link.
+#[cfg(feature = "qr")]
 pub fn generate_qr(data: &str) -> Result<String> {
     use qrcode::QrCode;
     use qrcode::render::unicode;
@@ -16,7 +17,13 @@ pub fn generate_qr(data: &str) -> Result<String> {
     Ok(code.render::<unicode::Dense1x2>().quiet_zone(false).build())
 }
 
+#[cfg(not(feature = "qr"))]
+pub fn generate_qr(_data: &str) -> Result<String> {
+    bail!("QR support disabled in this build (rebuild with --features qr)")
+}
+
 /// Decodes a QR code payload from raw image bytes (PNG/JPEG).
+#[cfg(feature = "qr")]
 pub fn decode_qr_bytes(bytes: &[u8]) -> Result<String> {
     let dyn_img =
         image::load_from_memory(bytes).map_err(|e| anyhow!("failed to decode image bytes: {e}"))?;
@@ -28,6 +35,11 @@ pub fn decode_qr_bytes(bytes: &[u8]) -> Result<String> {
         }
     }
     bail!("no QR code detected in image")
+}
+
+#[cfg(not(feature = "qr"))]
+pub fn decode_qr_bytes(_bytes: &[u8]) -> Result<String> {
+    bail!("QR decoding disabled in this build (rebuild with --features qr)")
 }
 
 /// Decodes a QR image file using pure-Rust `rqrr`, falling back to `zbarimg`.
@@ -77,7 +89,28 @@ pub fn scan_clipboard_qr() -> Result<String> {
     decode_qr_bytes(&bytes)
 }
 
-/// Copies text to the Wayland or X11 clipboard without shell interpolation.
+/// Emits an OSC 52 escape sequence to `/dev/tty` so clipboard copy works over SSH and pure TTYs.
+pub fn osc52_copy(text: &str) -> Result<()> {
+    use base64::Engine as _;
+    use std::io::Write as _;
+    // Standard terminals cap OSC 52 payloads at ~100 KB base64 (~74,994 raw bytes).
+    if text.len() > 74_994 {
+        bail!("payload exceeds OSC 52 clipboard limit");
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let seq = if std::env::var_os("TMUX").is_some() {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{encoded}\x07")
+    };
+    let mut tty = fs::OpenOptions::new().write(true).open("/dev/tty")?;
+    tty.write_all(seq.as_bytes())?;
+    tty.flush()?;
+    Ok(())
+}
+
+/// Copies text to the Wayland/X11 clipboard without shell interpolation,
+/// also emitting OSC 52 so copy works over SSH and pure TTY sessions.
 pub fn copy_to_clipboard(text: &str) -> Result<()> {
     let try_cmd = |mut cmd: Command| -> Result<()> {
         use std::io::Write as _;
@@ -99,19 +132,20 @@ pub fn copy_to_clipboard(text: &str) -> Result<()> {
 
     let mut wl = Command::new("wl-copy");
     wl.arg("--");
-    if try_cmd(wl).is_ok() {
-        return Ok(());
-    }
+    let native_ok = try_cmd(wl).is_ok()
+        || {
+            let mut xc = Command::new("xclip");
+            xc.args(["-selection", "clipboard"]);
+            try_cmd(xc).is_ok()
+        }
+        || {
+            let mut xs = Command::new("xsel");
+            xs.args(["--clipboard", "--input"]);
+            try_cmd(xs).is_ok()
+        };
 
-    let mut xc = Command::new("xclip");
-    xc.args(["-selection", "clipboard"]);
-    if try_cmd(xc).is_ok() {
-        return Ok(());
-    }
-
-    let mut xs = Command::new("xsel");
-    xs.args(["--clipboard", "--input"]);
-    if try_cmd(xs).is_ok() {
+    let osc_ok = osc52_copy(text).is_ok();
+    if native_ok || osc_ok {
         return Ok(());
     }
 
@@ -173,7 +207,10 @@ pub fn details(p: &Profile) -> Vec<(&'static str, String)> {
     if let Some(frag) = &p.fragment {
         v.push(("fragment", frag.clone()));
     }
-    if p.kind.is_singbox()
+    if p.sni.is_none()
+        && !p.data.is_empty()
+        && !p.data.trim_start().starts_with('<')
+        && p.kind.is_singbox()
         && let Ok((_, ob, _, _)) = singbox_outbound_from_str(&p.data)
     {
         if let Some(x) = ob["flow"].as_str().filter(|s| !s.is_empty()) {
@@ -193,6 +230,7 @@ mod tests {
     use super::*;
     use vortex_core::model::Kind;
 
+    #[cfg(feature = "qr")]
     #[test]
     fn generates_terminal_qr() {
         let qr = generate_qr("vless://u@example.com:443?security=reality#Frankfurt").unwrap();

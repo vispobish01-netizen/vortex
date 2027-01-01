@@ -46,6 +46,8 @@ pub enum Kind {
     Hy2,
     Tuic,
     AnyTls,
+    Socks,
+    Http,
     Xray,
 }
 
@@ -59,6 +61,8 @@ impl Kind {
             Kind::Hy2 => "HY2",
             Kind::Tuic => "TUIC",
             Kind::AnyTls => "ANYTLS",
+            Kind::Socks => "SOCKS",
+            Kind::Http => "HTTP",
             Kind::Xray => "XRAY",
         }
     }
@@ -72,6 +76,8 @@ impl Kind {
             Kind::Hy2 => "HY2   ",
             Kind::Tuic => "TUIC  ",
             Kind::AnyTls => "ANYTLS",
+            Kind::Socks => "SOCKS ",
+            Kind::Http => "HTTP  ",
             Kind::Xray => "XRAY  ",
         }
     }
@@ -356,7 +362,10 @@ impl Profile {
             return true;
         }
         if self.engine == CoreEngine::SingBox
-            || matches!(self.kind, Kind::Hy2 | Kind::Tuic | Kind::AnyTls)
+            || matches!(
+                self.kind,
+                Kind::Hy2 | Kind::Tuic | Kind::AnyTls | Kind::Socks | Kind::Http
+            )
         {
             return false;
         }
@@ -401,6 +410,7 @@ impl Profile {
             && matches!(self.kind, Kind::Vless | Kind::Vmess | Kind::Trojan)
             && self.transport.is_tcp()
             && matches!(self.security, Security::Tls | Security::Reality)
+            && crate::xray::resolve_xray_binary().is_ok()
     }
 
     pub fn needs_xray_core(&self) -> bool {

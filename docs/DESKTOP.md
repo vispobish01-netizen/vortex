@@ -8,7 +8,7 @@ Vortex provides native desktop integration for Linux environments, particularly 
 
 Vortex uses a split client-daemon architecture:
 - **`vortexd`** runs as a `Type=notify` background systemd user service managing `sing-box` + `Xray-core` tunnels, split-horizon DNS, atomic `nftables` kill-switches, parallel probes, and auto-failover.
-- **`vortex-gui`** (native C++ / Qt Quick 6 desktop app) and **`vortex`** (CLI / TUI) communicate over an authenticated Unix domain socket (`$XDG_RUNTIME_DIR/vortex.sock`) with `SO_PEERCRED` peer checks.
+- **`vortex`** (CLI / TUI) communicates over an authenticated Unix domain socket (`$XDG_RUNTIME_DIR/vortex.sock`) with `SO_PEERCRED` peer checks.
 
 ### Enabling the User Service
 
@@ -73,7 +73,7 @@ bind = $mainMod ALT, V, exec, vortex shield toggle
 ## 4. Desktop Notifications & Theme Sync
 
 - Vortex sends non-blocking desktop notifications via `notify-send` on connect, disconnect, shield changes, and failover.
-- Both `vortex-gui` and the `vortex` TUI read `~/.local/state/omarchy/current/theme/colors.toml` (with fallback to `~/.config/omarchy/current/theme/colors.toml`). In the TUI, disable theme sync with `VORTEX_THEME=static` or reload live via `:theme`; in `vortex-gui`, theme, Hyprland corner radius, and language changes apply live automatically.
+- The `vortex` TUI reads `~/.config/vortex/theme.toml`, `~/.local/state/omarchy/current/theme/colors.toml`, `~/.config/omarchy/current/theme/colors.toml`, or `~/.cache/wal/colors.json` in `auto` mode. Switch live between `auto`, `midnight`, `tokyo-night`, `catppuccin`, and `terminal-ansi` using `F6`, `:theme <name>`, or `--theme <name>`.
 
 ---
 

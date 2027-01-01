@@ -282,6 +282,18 @@ pub fn remove(id: &str) -> Result<(), VortexError> {
     Ok(())
 }
 
+pub fn load_by_id(id: &str) -> Result<Profile, VortexError> {
+    validate_safe_id(id)?;
+    let direct = profiles_dir().join(format!("{id}.json"));
+    if direct.is_file() {
+        return load_profile_from_path(&direct);
+    }
+    load_all()
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| VortexError::NotFound(format!("Profile '{id}' not found")))
+}
+
 pub fn rename(id: &str, new_name: &str) -> Result<(), VortexError> {
     validate_safe_id(id)?;
     let new_name = new_name.trim();
@@ -289,14 +301,87 @@ pub fn rename(id: &str, new_name: &str) -> Result<(), VortexError> {
         return Err(VortexError::Config("Profile name cannot be empty".into()));
     }
     let _lock = acquire_file_lock(&store_lock_path())?;
-    let mut p = load_all()
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| VortexError::NotFound(format!("Profile '{id}' not found")))?;
+    let mut p = load_by_id(id)?;
     p.name = new_name.to_string();
     p.updated_at = Some(now_secs());
     save_profile(&p)?;
     Ok(())
+}
+
+/// Inserts a validated custom profile with a unique slug ID and returns the persisted profile.
+pub fn import_custom_profile(mut p: Profile) -> Result<Profile, VortexError> {
+    let _lock = acquire_file_lock(&store_lock_path())?;
+    ensure_dirs()?;
+    let existing = load_all();
+    let ids: HashSet<String> = existing.iter().map(|x| x.id.clone()).collect();
+    let base_id = slug(&p.name);
+    let mut id = base_id.clone();
+    let mut idx = 2;
+    while ids.contains(&id) || profiles_dir().join(format!("{id}.json")).exists() {
+        id = format!("{base_id}-{idx}");
+        idx += 1;
+    }
+    if idx > 2 {
+        p.name = format!("{} {}", p.name, idx - 1);
+    }
+    p.id = id;
+    p.created_at = Some(now_secs());
+    p.updated_at = Some(now_secs());
+    save_profile(&p)?;
+    Ok(p)
+}
+
+/// Updates an existing profile's payload in place, preserving its `id`, `sub_id`, `tags`, and `group`.
+pub fn update_profile_payload(
+    id: &str,
+    new_name: Option<&str>,
+    engine_hint: Option<crate::model::CoreEngine>,
+    raw_payload: &str,
+) -> Result<Profile, VortexError> {
+    validate_safe_id(id)?;
+    let _lock = acquire_file_lock(&store_lock_path())?;
+    let existing = load_by_id(id)?;
+    let trimmed = raw_payload.trim();
+    if trimmed.is_empty() {
+        return Err(VortexError::Config(
+            "Profile payload cannot be empty".into(),
+        ));
+    }
+
+    let mut updated = if trimmed.starts_with('{') {
+        let (prof, _) = crate::custom::parse_and_validate_custom(
+            trimmed,
+            new_name.or(Some(&existing.name)),
+            engine_hint,
+        )?;
+        prof
+    } else {
+        let mut list = parse_any_str(trimmed)?;
+        if list.is_empty() {
+            return Err(VortexError::Parse("No valid profile found".into()));
+        }
+        let mut prof = list.remove(0);
+        if let Some(n) = new_name.map(str::trim).filter(|s| !s.is_empty()) {
+            prof.name = n.to_string();
+        }
+        if let Some(eng) = engine_hint {
+            prof.engine = eng;
+        }
+        prof
+    };
+
+    updated.id = existing.id.clone();
+    updated.created_at = existing.created_at.or(Some(now_secs()));
+    updated.updated_at = Some(now_secs());
+    updated.sub_id = existing.sub_id.clone();
+    updated.tags = existing.tags.clone();
+    updated.group = existing.group.clone();
+    if new_name.is_none() && updated.name.trim().is_empty() {
+        updated.name = existing.name.clone();
+    }
+    updated.populate_metadata();
+    save_profile(&updated)?;
+    Ok(updated)
 }
 
 pub fn set_last(id: &str) {
@@ -494,11 +579,14 @@ fn import_profiles_locked(imported: Vec<Profile>) -> Result<usize, VortexError> 
     Ok(count)
 }
 
-/// Imports profiles from raw text / share links / subscription URL **without reading arbitrary
+/// Imports profiles from raw text / share links / proxy URIs / subscription URL **without reading arbitrary
 /// local filesystem paths** (safe for IPC `vortexd` handlers).
 pub fn import_str(raw: &str) -> Result<usize, VortexError> {
     let trimmed = raw.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && !crate::parser::is_telegram_socks_url(trimmed)
+        && !crate::parser::is_http_proxy_uri(trimmed)
+    {
         let (_, count) = add_sub(trimmed, None)?;
         return Ok(count);
     }
@@ -506,10 +594,13 @@ pub fn import_str(raw: &str) -> Result<usize, VortexError> {
     import_profiles_locked(imported)
 }
 
-/// Local CLI/TUI import supporting share links, subscription URLs, JSON/YAML files, or QR images.
+/// Local CLI/TUI import supporting share links, proxy URIs, subscription URLs, JSON/YAML files, or QR images.
 pub fn import(raw: &str) -> Result<usize, VortexError> {
     let trimmed = raw.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && !crate::parser::is_telegram_socks_url(trimmed)
+        && !crate::parser::is_http_proxy_uri(trimmed)
+    {
         let (_, count) = add_sub(trimmed, None)?;
         return Ok(count);
     }
@@ -587,35 +678,22 @@ fn fetch_subscription_nodes(url: &str) -> Result<(Vec<Profile>, SubFetchMeta), V
         .open(&hdr_path);
     let hdr_str = hdr_path.to_string_lossy().to_string();
 
-    let run_curl = |proxy: Option<&str>| {
-        let mut cmd = std::process::Command::new("curl");
-        cmd.args([
-            "-fsSL",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--max-filesize",
-            "16777216",
-            "--max-time",
-            "20",
-            "-A",
-            concat!("vortex/", env!("CARGO_PKG_VERSION")),
-            "--dump-header",
-            &hdr_str,
-        ]);
-        if let Some(p) = proxy {
-            cmd.args(["-x", p]);
-        }
-        cmd.arg("--").arg(url_str).output()
+    let dump_args = ["--dump-header", hdr_str.as_str()];
+    let run_fetch = |proxy: Option<&str>| {
+        let mut req = crate::http::HttpRequest::get(url_str);
+        req.timeout = std::time::Duration::from_secs(20);
+        req.max_filesize = Some(16_777_216);
+        req.proxy = proxy;
+        req.extra_args = &dump_args;
+        req.send()
     };
 
-    let mut output = run_curl(None)
+    let mut output = run_fetch(None)
         .map_err(|e| VortexError::Network(format!("Failed to fetch subscription: {e}")))?;
 
     if !output.status.success() && crate::tunnel::is_local_proxy_listening() {
         let proxy_url = format!("socks5h://127.0.0.1:{}", crate::tunnel::PROXY_PORT);
-        if let Ok(retry_out) = run_curl(Some(&proxy_url))
+        if let Ok(retry_out) = run_fetch(Some(&proxy_url))
             && retry_out.status.success()
         {
             output = retry_out;

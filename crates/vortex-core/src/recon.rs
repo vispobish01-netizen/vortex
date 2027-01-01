@@ -146,32 +146,7 @@ pub fn probe_recon(p: &crate::model::Profile) -> Result<ReconReport> {
                 }
             });
 
-        let tls_cmd = Command::new("timeout")
-            .args([
-                "4",
-                "openssl",
-                "s_client",
-                "-connect",
-                &connect_target,
-                "-servername",
-                &sni,
-                "-brief",
-            ])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .or_else(|_| {
-                Command::new("openssl")
-                    .args([
-                        "s_client",
-                        "-connect",
-                        &connect_target,
-                        "-servername",
-                        &sni,
-                        "-brief",
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .output()
-            });
+        let tls_cmd = crate::http::run_openssl_probe(&connect_target, &sni, 4, true);
 
         match tls_cmd {
             Ok(o) => {

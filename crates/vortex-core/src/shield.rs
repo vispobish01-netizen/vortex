@@ -163,18 +163,93 @@ pub fn parse_endpoint(server: &str) -> (String, Option<u16>) {
     crate::model::parse_host_port(server)
 }
 
-/// Resolves a host to valid IPv4 and IPv6 addresses.
+/// Detects poisoned or bogon DNS hijack replies commonly injected under heavy DPI/GFW filtering
+/// (e.g. `10.10.34.0/24`, `0.0.0.0`, `127.0.0.0/8`, `::`, `::1`).
+pub fn is_poisoned_dns_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_unspecified() || v4.is_loopback() || (o[0] == 10 && o[1] == 10 && o[2] == 34)
+        }
+        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_loopback(),
+    }
+}
+
+fn doh_json_fallback(host: &str) -> Vec<IpAddr> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, ips)) = guard.get(host)
+        && ts.elapsed() < Duration::from_secs(120)
+    {
+        return ips.clone();
+    }
+
+    let safe_host = host.trim();
+    if !crate::net::is_safe_host_or_sni(safe_host) {
+        return Vec::new();
+    }
+    let endpoints = [
+        format!("https://1.1.1.1/dns-query?name={safe_host}&type=A"),
+        format!("https://8.8.4.4/dns?name={safe_host}&type=A"),
+    ];
+    let mut resolved = Vec::new();
+    for url in endpoints {
+        let mut req = crate::http::HttpRequest::get(&url);
+        req.timeout = Duration::from_secs(2);
+        req.headers = &["Accept: application/dns-json"];
+        req.https_only = true;
+        if let Ok(out) = req.send()
+            && out.status.success()
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            && let Some(answers) = val["Answer"].as_array()
+        {
+            for ans in answers {
+                if let Some(ip_str) = ans["data"].as_str()
+                    && let Ok(ip) = ip_str.trim().parse::<IpAddr>()
+                    && !is_poisoned_dns_ip(&ip)
+                    && !resolved.contains(&ip)
+                {
+                    resolved.push(ip);
+                }
+            }
+            if !resolved.is_empty() {
+                break;
+            }
+        }
+    }
+    if !resolved.is_empty()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.insert(host.to_string(), (Instant::now(), resolved.clone()));
+    }
+    resolved
+}
+
+/// Resolves a host to valid non-poisoned IPv4/IPv6 addresses, falling back to DoH JSON
+/// when system UDP DNS returns poisoned bogons (e.g. `10.10.34.*`) or fails.
 pub fn resolve_server_ips(host: &str, port: u16) -> Vec<IpAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return vec![ip];
     }
-    if let Ok(iter) = (host, port).to_socket_addrs() {
-        let mut ips: Vec<IpAddr> = iter.map(|sa| sa.ip()).collect();
-        ips.sort();
-        ips.dedup();
-        return ips;
+    let mut ips: Vec<IpAddr> = (host, port)
+        .to_socket_addrs()
+        .map(|iter| {
+            iter.map(|sa| sa.ip())
+                .filter(|ip| !is_poisoned_dns_ip(ip))
+                .collect()
+        })
+        .unwrap_or_default();
+    if ips.is_empty() {
+        ips = doh_json_fallback(host);
     }
-    Vec::new()
+    ips.sort();
+    ips.dedup();
+    ips
 }
 
 fn sanitize_iface_name(iface: &str) -> Option<&str> {
@@ -428,9 +503,10 @@ pub fn disarm_nftables() -> Result<()> {
 }
 
 fn run_iptables_cmd(bin: &str, args: &[&str]) -> Result<()> {
-    let o = Command::new(bin).args(args).output().map_err(|e| {
-        VortexError::Privilege(format!("{}: {e}", format!("{bin} execution failed")))
-    })?;
+    let o = Command::new(bin)
+        .args(args)
+        .output()
+        .map_err(|e| VortexError::Privilege(format!("{bin} execution failed: {e}")))?;
     if o.status.success() {
         return Ok(());
     }
@@ -440,9 +516,7 @@ fn run_iptables_cmd(bin: &str, args: &[&str]) -> Result<()> {
             .arg(bin)
             .args(args)
             .output()
-            .map_err(|e| {
-                VortexError::Privilege(format!("{}: {e}", format!("sudo {bin} execution failed")))
-            })?;
+            .map_err(|e| VortexError::Privilege(format!("sudo {bin} execution failed: {e}")))?;
         if so.status.success() {
             return Ok(());
         }
@@ -795,5 +869,19 @@ mod tests {
         );
         assert_eq!(parse_endpoint("2001:db8::1"), ("2001:db8::1".into(), None));
         assert_eq!(parse_endpoint("example.com"), ("example.com".into(), None));
+    }
+
+    #[test]
+    fn test_is_poisoned_dns_ip_filters_hijacks() {
+        assert!(is_poisoned_dns_ip(&"10.10.34.34".parse().unwrap()));
+        assert!(is_poisoned_dns_ip(&"10.10.34.36".parse().unwrap()));
+        assert!(is_poisoned_dns_ip(&"0.0.0.0".parse().unwrap()));
+        assert!(is_poisoned_dns_ip(&"127.0.0.1".parse().unwrap()));
+        assert!(is_poisoned_dns_ip(&"::1".parse().unwrap()));
+        assert!(!is_poisoned_dns_ip(&"1.1.1.1".parse().unwrap()));
+        assert!(!is_poisoned_dns_ip(&"94.140.14.14".parse().unwrap()));
+        assert!(!is_poisoned_dns_ip(
+            &"2606:4700:4700::1111".parse().unwrap()
+        ));
     }
 }

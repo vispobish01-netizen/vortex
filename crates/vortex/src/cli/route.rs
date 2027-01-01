@@ -145,8 +145,12 @@ pub fn handle_route(args: &[String]) -> Result<()> {
                 }
             );
             println!(
-                "    IPv6 Stack / FakeDNS    : ipv6={}  fake_dns={}  dns={}",
-                rcfg.presets.ipv6, rcfg.presets.fake_dns, rcfg.presets.dns_remote
+                "    IPv6 / FakeIP / Stealth : ipv6={}  fake_dns={}  stealth={}  noise={}  dns={}",
+                rcfg.presets.ipv6,
+                rcfg.presets.fake_dns,
+                rcfg.presets.stealth,
+                rcfg.presets.udp_noise,
+                rcfg.presets.dns_remote
             );
             println!(
                 "\n  \x1b[1mCustom Rules ({} active):\x1b[0m",
@@ -306,7 +310,7 @@ pub fn handle_route(args: &[String]) -> Result<()> {
         "preset" => {
             let name = args.get(2).map(String::as_str).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "usage: vortex route preset <lan|ads|domestic|fragment|proxy_all|ipv6|fake_dns> <on|off>"
+                    "usage: vortex route preset <lan|ads|domestic|fragment|proxy_all|ipv6|fake_dns|stealth|udp_noise> <on|off>"
                 )
             })?;
             let val = match args.get(3) {
@@ -322,8 +326,10 @@ pub fn handle_route(args: &[String]) -> Result<()> {
                 "proxy_all" | "fallback" => rcfg.presets.proxy_all = val,
                 "ipv6" | "v6" => rcfg.presets.ipv6 = val,
                 "fake_dns" | "fakedns" => rcfg.presets.fake_dns = val,
+                "stealth" | "anti_dpi" | "heavy" => rcfg.set_stealth(val),
+                "udp_noise" | "noise" => rcfg.presets.udp_noise = val,
                 other => bail!(
-                    "unknown preset '{other}' — choices: lan, ads, domestic, fragment, proxy_all, ipv6, fake_dns"
+                    "unknown preset '{other}' — choices: lan, ads, domestic, fragment, proxy_all, ipv6, fake_dns, stealth, udp_noise"
                 ),
             }
             save_rules(&rcfg)?;

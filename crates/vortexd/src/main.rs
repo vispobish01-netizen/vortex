@@ -11,7 +11,7 @@ use vortex_core::history::TrafficHistory;
 use vortex_core::ipc::{DaemonEvent, DaemonStatus, default_socket_path};
 use vortex_core::model::{OperationalMode, Profile};
 use vortex_core::probe::{self, NodeMetrics, ScoringWeights, SelectionMode};
-use vortex_core::{ping, shield, storage, tunnel};
+use vortex_core::{shield, storage, tunnel};
 
 mod auth;
 mod dispatch;
@@ -73,10 +73,8 @@ struct StatusProbeSnapshot {
 fn gather_status_snapshot(check_shield: bool) -> StatusProbeSnapshot {
     let session = tunnel::load_session();
     let active_profile = session.as_ref().map(|s| {
-        storage::load_all()
-            .into_iter()
-            .find(|p| p.id == s.id)
-            .unwrap_or_else(|| Profile::new(&s.id, &s.name, s.kind, &s.server, ""))
+        storage::load_by_id(&s.id)
+            .unwrap_or_else(|_| Profile::new(&s.id, &s.name, s.kind, &s.server, ""))
             .redacted()
     });
     let mode = match session.as_ref() {
@@ -595,15 +593,13 @@ async fn main() -> Result<()> {
                         )
                         .await
                         .is_some()
-                            || if mode_now.is_proxy() {
-                                false
-                            } else {
-                                tokio::task::spawn_blocking(ping::probe)
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .is_some()
-                            };
+                            || probe::probe_real_delay(
+                                proxy_opt.as_deref(),
+                                probe::FALLBACK_PROBE_URL,
+                                Duration::from_secs(3),
+                            )
+                            .await
+                            .is_some();
 
                         if probe_ok {
                             let mut st = bg_state.lock().await;
@@ -630,9 +626,9 @@ async fn main() -> Result<()> {
                                 );
                                 let now = Instant::now();
                                 let cooldown_passed = st.last_failover_ts.is_none_or(|t| {
-                                    now.duration_since(t) > Duration::from_secs(15)
+                                    now.duration_since(t) > Duration::from_secs(10)
                                 });
-                                if st.consecutive_probe_failures >= 3
+                                if st.consecutive_probe_failures >= 2
                                     && cooldown_passed
                                     && st.failover_attempt < 5
                                 {

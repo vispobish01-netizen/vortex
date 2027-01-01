@@ -126,3 +126,44 @@ pub fn fetch_bytes(url: &str, timeout: Duration, headers: &[&str]) -> Result<Vec
     }
     Ok(out.stdout)
 }
+
+/// Runs `openssl s_client -brief` with a hard `timeout` wrapper (falling back to direct `openssl`
+/// when `timeout` is unavailable). Shared by `probe` and `recon` to avoid duplicate CLI spawning.
+pub fn run_openssl_probe(
+    target: &str,
+    sni: &str,
+    timeout_secs: u64,
+    capture_output: bool,
+) -> std::io::Result<Output> {
+    if target.starts_with('-') || sni.starts_with('-') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid openssl probe argument",
+        ));
+    }
+    let t_secs = timeout_secs.max(1).to_string();
+    let configure = |cmd: &mut Command| {
+        cmd.stdin(Stdio::null());
+        if !capture_output {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    };
+    let mut primary = Command::new("timeout");
+    primary.args([
+        &t_secs,
+        "openssl",
+        "s_client",
+        "-connect",
+        target,
+        "-servername",
+        sni,
+        "-brief",
+    ]);
+    configure(&mut primary);
+    primary.output().or_else(|_| {
+        let mut fallback = Command::new("openssl");
+        fallback.args(["s_client", "-connect", target, "-servername", sni, "-brief"]);
+        configure(&mut fallback);
+        fallback.output()
+    })
+}

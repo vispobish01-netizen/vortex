@@ -6,6 +6,7 @@ pub mod benchmark;
 pub mod core_install;
 pub mod core_mgr;
 pub mod crypto;
+pub mod custom;
 pub mod error;
 pub mod history;
 pub mod http;

@@ -32,6 +32,8 @@ pub enum Mode {
     ModeSelect,
     Leaks,
     Analytics,
+    CustomConfigMenu,
+    AddProxy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,7 +59,13 @@ pub enum Action {
 
     // Nodes
     AddNode,
+    OpenAddProxy,
+    NextField,
+    PrevField,
+    CycleProxyScheme,
+    NewCustomConfig,
     EditNode,
+    EditConfig,
     DeleteNode,
     CopyConfig,
     ShowQr,
@@ -122,6 +130,9 @@ pub enum Action {
     RefreshBaselineIp,
     ShowAnalytics,
     CycleFailoverMode,
+    CycleTheme,
+    NewCustomXray,
+    NewCustomSingBox,
 }
 
 impl Action {
@@ -145,7 +156,10 @@ impl Action {
             "reconnect" => Some(Action::Reconnect),
             "toggle_shield" | "shield" => Some(Action::ToggleShield),
             "add_node" | "add" => Some(Action::AddNode),
-            "edit_node" | "edit" => Some(Action::EditNode),
+            "add_proxy" | "proxy_add" => Some(Action::OpenAddProxy),
+            "new_custom_config" | "custom" => Some(Action::NewCustomConfig),
+            "edit_node" | "rename" => Some(Action::EditNode),
+            "edit_config" | "edit" => Some(Action::EditConfig),
             "delete_node" | "delete" => Some(Action::DeleteNode),
             "copy_config" | "copy" => Some(Action::CopyConfig),
             "show_qr" | "qr" => Some(Action::ShowQr),
@@ -196,6 +210,7 @@ impl Action {
             "refresh_baseline_ip" => Some(Action::RefreshBaselineIp),
             "show_analytics" | "analytics" | "stats" => Some(Action::ShowAnalytics),
             "cycle_failover_mode" | "failover" => Some(Action::CycleFailoverMode),
+            "cycle_theme" | "theme" => Some(Action::CycleTheme),
             _ => None,
         }
     }
@@ -301,14 +316,32 @@ pub const HELP_ENTRIES: &[KeyHelp] = &[
     KeyHelp {
         category: "NODES",
         key: "a",
-        description: "Add config (link / sub / JSON / YAML / file)",
+        description: "Add config (URI / host:port / JSON / YAML / sub)",
         action: Action::AddNode,
     },
     KeyHelp {
         category: "NODES",
+        key: "P (Shift+p)",
+        description: "Add SOCKS5 / HTTP proxy by host & port",
+        action: Action::OpenAddProxy,
+    },
+    KeyHelp {
+        category: "NODES",
+        key: "C (Shift+c)",
+        description: "New custom anti-DPI JSON config (Xray / sing-box)",
+        action: Action::NewCustomConfig,
+    },
+    KeyHelp {
+        category: "NODES",
         key: "e",
-        description: "Edit / rename selected node",
+        description: "Rename selected node",
         action: Action::EditNode,
+    },
+    KeyHelp {
+        category: "NODES",
+        key: "E (Shift+e)",
+        description: "Edit raw config / custom JSON in $EDITOR",
+        action: Action::EditConfig,
     },
     KeyHelp {
         category: "NODES",
@@ -433,6 +466,12 @@ pub const HELP_ENTRIES: &[KeyHelp] = &[
         key: "F (Shift+f)",
         description: "Cycle failover mode (Manual/AutoBest/Fallback/LB)",
         action: Action::CycleFailoverMode,
+    },
+    KeyHelp {
+        category: "GENERAL",
+        key: "F6",
+        description: "Cycle TUI theme (auto/midnight/tokyo-night/catppuccin/ansi)",
+        action: Action::CycleTheme,
     },
     KeyHelp {
         category: "GENERAL",
@@ -668,12 +707,18 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
                 KeyCode::Char('K') => Some(Action::ToggleShield),
                 KeyCode::Char('k') if shift => Some(Action::ToggleShield),
                 KeyCode::Char('a') if !shift => Some(Action::AddNode),
-                KeyCode::Char('e') => Some(Action::EditNode),
+                KeyCode::Char('C') => Some(Action::NewCustomConfig),
+                KeyCode::Char('c') if shift => Some(Action::NewCustomConfig),
+                KeyCode::Char('e') if !shift => Some(Action::EditNode),
+                KeyCode::Char('E') => Some(Action::EditConfig),
+                KeyCode::Char('e') if shift => Some(Action::EditConfig),
                 KeyCode::Char('d') => Some(Action::DeleteNode),
                 KeyCode::Char('y') => Some(Action::CopyConfig),
                 KeyCode::Char('s') if !shift => Some(Action::ShowQr),
                 KeyCode::Char('o') => Some(Action::CycleSort),
-                KeyCode::Char('p' | 'P') => Some(Action::CycleTransportFilter),
+                KeyCode::Char('p') if !shift => Some(Action::CycleTransportFilter),
+                KeyCode::Char('P') => Some(Action::OpenAddProxy),
+                KeyCode::Char('p') if shift => Some(Action::OpenAddProxy),
                 KeyCode::Char('t') if !shift => Some(Action::TestSelected),
                 KeyCode::Char('T') => Some(Action::TestAll),
                 KeyCode::Char('t') if shift => Some(Action::TestAll),
@@ -703,6 +748,7 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
                 KeyCode::Char('M') => Some(Action::OpenModeSelect),
                 KeyCode::Char('m') if shift => Some(Action::OpenModeSelect),
                 KeyCode::F(2) => Some(Action::ToggleMode),
+                KeyCode::F(6) => Some(Action::CycleTheme),
                 _ => None,
             }
         }
@@ -808,6 +854,7 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
                 KeyCode::Char('5') => Some(Action::TogglePreset(5)),
                 KeyCode::Char('6') => Some(Action::TogglePreset(6)),
                 KeyCode::Char('7') => Some(Action::TogglePreset(7)),
+                KeyCode::Char('8') => Some(Action::TogglePreset(8)),
                 KeyCode::Char('a') => Some(Action::AddRulePrompt),
                 KeyCode::Char('d' | 'x') => Some(Action::DeleteRule),
                 KeyCode::Char('e') => Some(Action::ExplainRulePrompt),
@@ -846,6 +893,30 @@ pub fn map_key(mode: &Mode, key: KeyEvent) -> Option<Action> {
                 _ => None,
             }
         }
+        Mode::CustomConfigMenu => {
+            if ctrl || alt {
+                return None;
+            }
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(Action::Cancel),
+                KeyCode::Char('1' | 'x' | 'X') => Some(Action::NewCustomXray),
+                KeyCode::Char('2' | 's' | 'S') => Some(Action::NewCustomSingBox),
+                KeyCode::Char('v' | 'p' | 'V' | 'P') => Some(Action::PasteClipboard),
+                _ => None,
+            }
+        }
+        Mode::AddProxy => match key.code {
+            KeyCode::Esc if !ctrl && !alt => Some(Action::Cancel),
+            KeyCode::Enter if !ctrl && !alt => Some(Action::Submit),
+            KeyCode::Tab | KeyCode::Down if !ctrl && !alt => Some(Action::NextField),
+            KeyCode::BackTab | KeyCode::Up if !ctrl && !alt => Some(Action::PrevField),
+            KeyCode::Left | KeyCode::Right if !ctrl && !alt => Some(Action::CycleProxyScheme),
+            KeyCode::Backspace if !ctrl && !alt => Some(Action::Backspace),
+            KeyCode::Char('u') if ctrl && !alt => Some(Action::ClearInput),
+            KeyCode::Char('w') if ctrl && !alt => Some(Action::DeleteWord),
+            KeyCode::Char(c) if !ctrl && !alt => Some(Action::InputChar(c)),
+            _ => None,
+        },
     }
 }
 

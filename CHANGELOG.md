@@ -5,6 +5,29 @@ All notable changes to `vortex` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2027-01-02
+
+### Removed
+- **Desktop GUI (`gui/` / `vortex-gui`):** Removed the Qt 6 desktop app, GUI CI/Release jobs, Qt/CMake installer steps, and GUI screenshots so Vortex ships as a pure, ultra-fast Rust terminal cockpit (`vortex` + `vortexd`). `install.sh` continues to remove stale `vortex-gui` binaries/desktop files on upgrade and `--uninstall`.
+
+### Performance & TUI Polish
+- **Fixed 1–5s TUI arrow-key lag:** Switched `event_loop.rs` to an initial `15ms` `crossterm::event::poll` budget on `InputReady` (matching `safe-run`) and drained queued events on all wakeups so multi-byte ESC arrow sequences never stall inside `crossterm`'s userspace buffer.
+- **No more passive mouse hover flood:** Switched from `EnableMouseCapture` (`?1003h`) to SGR button/wheel/drag tracking (`?1000h/?1002h/?1006h`) and added `--no-mouse` / `VORTEX_NO_MOUSE=1`.
+- **Non-blocking IPC & `O(1)` profile lookup:** Removed synchronous `Ping` roundtrips from TUI `active_ipc()`, avoided per-frame URI/JSON re-parsing in `share::details`, and added cached `storage::load_by_id` across `vortexd` and `vortex`.
+- **Built-in live themes & OSC 52 clipboard:** Added `auto` (`theme.toml` / Omarchy / `pywal`), `midnight`, `tokyo-night`, `catppuccin`, and `terminal-ansi` presets (`--theme`, `F6`, `:theme`), plus OSC 52 clipboard copy fallback in `share.rs` (renamed from `desktop.rs`).
+
+### Added — Custom Configs & Heavy-Censorship Hardening
+- **First-class upstream proxy import (`SOCKS5`/`SOCKS4`/`HTTP`/`HTTPS`):** Added `Kind::Socks` & `Kind::Http`, parsers for `socks5://`/`socks4://`/`http://`/`https://`, Telegram `t.me/socks` & `tg://socks`, and bare `host:port` / `host:port:user:pass` / `user:pass@host:port` inputs, CLI `vortex proxy add <host:port | host port> [--type ...] [--user ...] [--pass ...] [--name ...]`, `vortex add <host> <port>`, and TUI `P` (`Shift+p`) interactive Add Proxy modal (`:proxy add`).
+- **First-class custom `sing-box` / `Xray-core` JSON configs:** Added `vortex-core::custom`, `vortex custom new|import|template|check`, `vortex edit <profile> [--json]`, `vortex add --name --engine`, IPC `AddCustomProfile` / `UpdateProfile` (with live reconnect on active edit), and TUI `C` / `E` modals launching `$EDITOR` with zeroed `0600` temp files and retry-on-validation-error.
+- **Heavy-filtering anti-DPI stack:** Added `stealth` preset (`TLS Fragment` + `UDP Noise` + `FakeDNS` + encrypted DoH, `8` in Rules modal, `:stealth on|off`, `vortex route preset stealth on|off`), tightened default Xray fragment to `10-50` / `5-15`, added `tcpKeepAliveInterval`/`tcpNoDelay` & XHTTP params, defaulted TCP+TLS `utls` fingerprint to `chrome` (stripping `utls` on QUIC `tuic`), enabled native `sing-box` `tls.fragment` + `record_fragment`, filtered poisoned DNS bogons (`10.10.34.*`) with DoH JSON fallback, and switched bootstrap DNS to direct-IP DoH (`https://1.1.1.1/dns-query`).
+- **Real HTTPS/204 probing & failover:** Added `probe_singbox_custom_delay` using ephemeral non-colliding ports, prevented fake TCP/TLS handshakes from masking dead tunnels in `RunProbe`, fixed `ping::probe()` for `gvisor` TUN stacks, and sped up `vortexd` auto-failover to 2 failed HTTPS/204 checks.
+
+### Code Quality, Architecture & Packaging
+- **Modularized monolithic source files:** Split `crates/vortex-core/src/parser.rs` into `parser/{mod,uri,singbox,metadata,clash}.rs` and split `crates/vortex/src/ui/event_loop.rs` (`3,339` lines) into `ui/{state,actions,event_loop}.rs`.
+- **Slimmer dependencies & optional `qr` feature:** Narrowed `vortex-core`'s `tokio` features to `["rt", "net", "io-util", "time", "sync"]` (moving `rt-multi-thread` + `macros` to `dev-dependencies`) and gated `qrcode`/`rqrr`/`image` behind an optional `qr` feature on `vortex` (enabled by default; `--no-default-features` builds a slimmer binary with clean fallbacks).
+- **Unified subprocess helpers:** Replaced duplicated raw `curl` and `timeout + openssl s_client` calls in `tunnel.rs`, `storage.rs`, `probe.rs`, and `recon.rs` with shared `vortex_core::http::HttpRequest` and `http::run_openssl_probe`.
+- **Stricter workspace lints & Arch packaging:** Replaced 48 blanket `clippy` overrides in `Cargo.toml` with clean `safe-run`-style workspace lint groups, enabled `undocumented_unsafe_blocks = "deny"` with `// SAFETY:` documentation on every `unsafe` block, added `clippy.toml`, added an Arch Linux `PKGBUILD` (installing `vortex`, `vortexd`, `vortexd.service`, and shell completions), and refreshed `README.md`.
+
 ## [0.5.0] - 2026-12-29
 
 ### Security & Correctness

@@ -121,21 +121,18 @@ pub fn handle_list(args: &[String]) -> Result<()> {
 }
 
 pub fn load_local_profile(id: &str) -> Result<Profile> {
-    storage::load_all()
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "profile '{id}' not found in local encrypted storage (IPC only exposes redacted profiles)"
-            )
-        })
+    storage::load_by_id(id).map_err(|_| {
+        anyhow::anyhow!(
+            "profile '{id}' not found in local encrypted storage (IPC only exposes redacted profiles)"
+        )
+    })
 }
 
 pub fn handle_qr(args: &[String]) -> Result<()> {
     let q = args.get(1).map_or("", String::as_str);
     let p_meta = find(q)?;
     let p = load_local_profile(&p_meta.id)?;
-    match crate::desktop::generate_qr(&p.data) {
+    match crate::share::generate_qr(&p.data) {
         Ok(code) => {
             let flag = detect_country_flag(&p.name);
             println!("\x1b[1;36m{flag} {} ({})\x1b[0m", p.name, p.kind.tag());
@@ -166,12 +163,12 @@ pub fn handle_conf(args: &[String]) -> Result<()> {
     let p_meta = find(&query.join(" "))?;
     let p = load_local_profile(&p_meta.id)?;
     if copy {
-        crate::desktop::copy_to_clipboard(&p.data)?;
+        crate::share::copy_to_clipboard(&p.data)?;
         println!("copied configuration for '{}' to clipboard", p.name);
         return Ok(());
     }
     if export {
-        let path = crate::desktop::export_to_file(&p)?;
+        let path = crate::share::export_to_file(&p)?;
         println!("exported configuration to {}", path.display());
         return Ok(());
     }
@@ -378,7 +375,7 @@ pub(crate) fn resolve_client_import_payload(input: &str) -> Result<String> {
             ext.as_str(),
             "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tiff"
         ) {
-            let profs = crate::desktop::parse_qr_image(&expanded)?;
+            let profs = crate::share::parse_qr_image(&expanded)?;
             let lines: Vec<String> = profs.iter().map(|p| p.data.clone()).collect();
             return Ok(lines.join("\n"));
         }
@@ -387,25 +384,306 @@ pub(crate) fn resolve_client_import_payload(input: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// Parses `--engine <auto|sing-box|xray>` flag values.
+pub(crate) fn parse_engine_flag(raw: &str) -> Result<vortex_core::model::CoreEngine> {
+    use vortex_core::model::CoreEngine;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(CoreEngine::Auto),
+        "sing-box" | "singbox" | "sb" => Ok(CoreEngine::SingBox),
+        "xray" | "v2ray" | "xr" => Ok(CoreEngine::Xray),
+        other => bail!("unknown engine '{other}' — choices: auto, sing-box, xray"),
+    }
+}
+
+/// Private `0600` temp file whose contents are zeroed before unlink on drop.
+pub(crate) struct SecretTempFile {
+    pub path: PathBuf,
+}
+
+impl SecretTempFile {
+    pub fn create(prefix: &str, ext: &str, content: &str) -> Result<Self> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let base_dir = std::env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = base_dir.join(format!("{prefix}_{}_{nonce}.{ext}", std::process::id()));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        f.write_all(content.as_bytes())?;
+        f.flush()?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for SecretTempFile {
+    fn drop(&mut self) {
+        if let Ok(meta) = std::fs::metadata(&self.path) {
+            let len = meta.len().min(4 * 1024 * 1024) as usize;
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+                use std::io::Write as _;
+                let zeros = vec![0u8; len.min(8192)];
+                let mut left = len;
+                while left > 0 {
+                    let n = left.min(zeros.len());
+                    if f.write_all(&zeros[..n]).is_err() {
+                        break;
+                    }
+                    left -= n;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn resolve_editor() -> Vec<String> {
+    for var in ["VISUAL", "EDITOR"] {
+        if let Ok(val) = std::env::var(var) {
+            let parts: Vec<String> = val.split_whitespace().map(String::from).collect();
+            if !parts.is_empty() {
+                return parts;
+            }
+        }
+    }
+    for bin in ["nvim", "vim", "nano", "vi"] {
+        if vortex_core::xray::which_in_path(bin).is_some() {
+            return vec![bin.to_string()];
+        }
+    }
+    vec!["vi".to_string()]
+}
+
+pub(crate) fn launch_editor_on_file(path: &std::path::Path) -> Result<()> {
+    let editor = resolve_editor();
+    let status = std::process::Command::new(&editor[0])
+        .args(&editor[1..])
+        .arg(path)
+        .status()?;
+    if !status.success() {
+        bail!("editor '{}' exited with {status}", editor[0]);
+    }
+    Ok(())
+}
+
+pub(crate) fn prompt_edit_retry(err_msg: &str) -> bool {
+    use std::io::{BufRead as _, Write as _};
+    let mut tty = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+    {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let _ = writeln!(tty, "\n\x1b[1;31m✗ Validation failed:\x1b[0m {err_msg}");
+    let _ = write!(tty, "\x1b[1m[E]dit again or [A]bort? (E/a): \x1b[0m");
+    let _ = tty.flush();
+    let mut reader = std::io::BufReader::new(tty);
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return false;
+    }
+    let ch = line.trim().to_ascii_lowercase();
+    ch.is_empty() || ch.starts_with('e') || ch.starts_with('y')
+}
+
+pub(crate) fn persist_custom_config(
+    raw: &str,
+    name: Option<&str>,
+    engine: Option<vortex_core::model::CoreEngine>,
+) -> Result<(Profile, String)> {
+    let (prof, status) = vortex_core::custom::parse_and_validate_custom(raw, name, engine)?;
+    if let Some(client) = get_ipc() {
+        match client.request_sync(&IpcRequest::AddCustomProfile {
+            name: name.map(str::to_string),
+            engine,
+            raw: raw.to_string(),
+        })? {
+            IpcResponse::ProfileUpdated(saved) => return Ok((*saved, status)),
+            IpcResponse::Error(e) => bail!("{e}"),
+            _ => {}
+        }
+    }
+    let saved = storage::import_custom_profile(prof)?;
+    Ok((saved, status))
+}
+
+pub(crate) fn persist_updated_profile(
+    id: &str,
+    name: Option<&str>,
+    engine: Option<vortex_core::model::CoreEngine>,
+    raw: &str,
+) -> Result<(Profile, String)> {
+    let status = if raw.trim().starts_with('{') {
+        let (_, st) = vortex_core::custom::parse_and_validate_custom(raw, name, engine)?;
+        st
+    } else {
+        vortex_core::parser::parse_any_str(raw)?;
+        "validated URI".to_string()
+    };
+    if let Some(client) = get_ipc() {
+        match client.request_sync(&IpcRequest::UpdateProfile {
+            id: id.to_string(),
+            name: name.map(str::to_string),
+            engine,
+            raw: raw.to_string(),
+        })? {
+            IpcResponse::ProfileUpdated(saved) => return Ok((*saved, status)),
+            IpcResponse::Error(e) => bail!("{e}"),
+            _ => {}
+        }
+    }
+    let saved = storage::update_profile_payload(id, name, engine, raw)?;
+    Ok((saved, status))
+}
+
+pub(crate) fn interactive_new_custom_editor(
+    engine: vortex_core::model::CoreEngine,
+    name: Option<&str>,
+) -> Result<Option<(Profile, String)>> {
+    let tpl = vortex_core::custom::template_for_engine(engine, name.unwrap_or(""));
+    let tmp = SecretTempFile::create("vortex_custom", "json", &tpl)?;
+    loop {
+        launch_editor_on_file(&tmp.path)?;
+        let raw = std::fs::read_to_string(&tmp.path)?;
+        if raw.trim().is_empty() {
+            return Ok(None);
+        }
+        match persist_custom_config(&raw, name, Some(engine)) {
+            Ok((prof, status)) => return Ok(Some((prof, status))),
+            Err(e) => {
+                if !prompt_edit_retry(&format!("{e:#}")) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn interactive_edit_profile_editor(
+    id: &str,
+    convert_json: bool,
+    engine_hint: Option<vortex_core::model::CoreEngine>,
+) -> Result<Option<(Profile, String)>> {
+    let prof = load_local_profile(id)?;
+    let initial = vortex_core::custom::editable_document_for_profile(&prof, convert_json)?;
+    let ext = if initial.trim().starts_with('{') {
+        "json"
+    } else {
+        "txt"
+    };
+    let tmp = SecretTempFile::create("vortex_edit", ext, &initial)?;
+    loop {
+        launch_editor_on_file(&tmp.path)?;
+        let raw = std::fs::read_to_string(&tmp.path)?;
+        if raw.trim() == initial.trim() {
+            return Ok(None);
+        }
+        match persist_updated_profile(id, None, engine_hint, &raw) {
+            Ok((saved, status)) => return Ok(Some((saved, status))),
+            Err(e) => {
+                if !prompt_edit_retry(&format!("{e:#}")) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+fn read_stdin_payload() -> Result<String> {
+    use std::io::Read;
+    let mut buf = String::new();
+    std::io::stdin()
+        .take(2 * 1024 * 1024)
+        .read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
 pub fn handle_add(args: &[String]) -> Result<()> {
-    let raw_arg = args[1..].join(" ");
+    let mut name_opt: Option<String> = None;
+    let mut engine_opt: Option<vortex_core::model::CoreEngine> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" | "-n" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--name requires a value"))?;
+                name_opt = Some(v.clone());
+                i += 2;
+            }
+            "--engine" | "-e" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--engine requires auto|sing-box|xray"))?;
+                engine_opt = Some(parse_engine_flag(v)?);
+                i += 2;
+            }
+            other => {
+                positional.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let raw_arg = if positional.len() == 2 && positional[1].parse::<u16>().is_ok() {
+        format!("{}:{}", positional[0], positional[1])
+    } else {
+        positional.join(" ")
+    };
     let trimmed = raw_arg.trim();
     let input = if trimmed == "-" || trimmed == "--stdin" {
-        use std::io::Read;
-        let mut buf = String::new();
-        std::io::stdin()
-            .take(2 * 1024 * 1024)
-            .read_to_string(&mut buf)?;
-        buf
+        read_stdin_payload()?
     } else {
         raw_arg
     };
     if input.trim().is_empty() {
-        bail!("usage: vortex add <link|file|url|->");
+        bail!(
+            "usage: vortex add [--name NAME] [--engine auto|sing-box|xray] <link|host:port|file|url|->"
+        );
     }
+
+    let mut payload = resolve_client_import_payload(&input)?;
+    if payload.trim().starts_with('{') && (name_opt.is_some() || engine_opt.is_some()) {
+        let (prof, status) = persist_custom_config(&payload, name_opt.as_deref(), engine_opt)?;
+        println!(
+            "\x1b[1;32m✔\x1b[0m Added custom config '{}' [{}] ({status})",
+            prof.name,
+            prof.effective_engine().as_str()
+        );
+        return Ok(());
+    }
+    if let Some(ref custom_name) = name_opt
+        && !payload.contains('#')
+        && !payload.contains('\n')
+        && !payload.trim().starts_with('{')
+    {
+        use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+        let encoded = utf8_percent_encode(custom_name.trim(), NON_ALPHANUMERIC);
+        let t = payload.trim();
+        if t.contains("://") {
+            payload = format!("{t}#{encoded}");
+        } else if let Ok(p) = vortex_core::parser::parse_bare_proxy(t) {
+            let base = p.data.split('#').next().unwrap_or(&p.data);
+            payload = format!("{base}#{encoded}");
+        }
+    }
+
     if let Some(client) = get_ipc() {
-        let payload = resolve_client_import_payload(&input)?;
-        match client.request_sync(&IpcRequest::AddProfile { raw: payload })? {
+        match client.request_sync(&IpcRequest::AddProfile {
+            raw: payload.clone(),
+        })? {
             IpcResponse::ProfileAdded { count } => {
                 println!("added {count} profile(s)");
                 return Ok(());
@@ -415,8 +693,155 @@ pub fn handle_add(args: &[String]) -> Result<()> {
         }
     }
     storage::ensure_dirs()?;
-    let n = storage::import(&input)?;
+    let n = storage::import(&payload)?;
     println!("added {n} profile(s)");
+    Ok(())
+}
+
+pub fn handle_custom(args: &[String]) -> Result<()> {
+    use vortex_core::model::CoreEngine;
+    let sub = args.get(1).map_or("new", String::as_str);
+    let mut engine = CoreEngine::Xray;
+    let mut engine_explicit = false;
+    let mut name: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--engine" | "-e" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--engine requires sing-box|xray"))?;
+                engine = parse_engine_flag(v)?;
+                engine_explicit = true;
+                i += 2;
+            }
+            "--name" | "-n" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--name requires a value"))?;
+                name = Some(v.clone());
+                i += 2;
+            }
+            other => {
+                positional.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    match sub {
+        "template" | "tpl" => {
+            println!(
+                "{}",
+                vortex_core::custom::template_for_engine(engine, name.as_deref().unwrap_or(""))
+            );
+            Ok(())
+        }
+        "new" | "create" => {
+            if let Some((prof, status)) = interactive_new_custom_editor(engine, name.as_deref())? {
+                println!(
+                    "\x1b[1;32m✔\x1b[0m Saved custom config '{}' ({}, {status})",
+                    prof.name, prof.id
+                );
+            } else {
+                println!("aborted — no profile created");
+            }
+            Ok(())
+        }
+        "import" | "add" => {
+            let src = positional.join(" ");
+            let trimmed = src.trim();
+            if trimmed.is_empty() {
+                bail!(
+                    "usage: vortex custom import <file.json|-> [--engine sing-box|xray] [--name NAME]"
+                );
+            }
+            let raw = if trimmed == "-" || trimmed == "--stdin" {
+                read_stdin_payload()?
+            } else {
+                resolve_client_import_payload(trimmed)?
+            };
+            let hint = engine_explicit.then_some(engine);
+            let (prof, status) = persist_custom_config(&raw, name.as_deref(), hint)?;
+            println!(
+                "\x1b[1;32m✔\x1b[0m Imported custom config '{}' [{}] ({status})",
+                prof.name,
+                prof.effective_engine().as_str()
+            );
+            Ok(())
+        }
+        "check" | "validate" => {
+            let target = positional.join(" ");
+            let trimmed = target.trim();
+            if trimmed.is_empty() {
+                bail!("usage: vortex custom check <file.json|profile>");
+            }
+            let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+                vortex_core::crypto::user_home_dir().join(rest)
+            } else {
+                PathBuf::from(trimmed)
+            };
+            let raw = if expanded.is_file() {
+                std::fs::read_to_string(&expanded)?
+            } else {
+                let p_meta = find(trimmed)?;
+                load_local_profile(&p_meta.id)?.data.clone()
+            };
+            let hint = engine_explicit.then_some(engine);
+            let (prof, status) =
+                vortex_core::custom::parse_and_validate_custom(&raw, name.as_deref(), hint)?;
+            println!(
+                "\x1b[1;32m✔\x1b[0m '{}' [{} · {}] — {status}",
+                prof.name,
+                prof.effective_engine().as_str(),
+                prof.payload_kind.label()
+            );
+            Ok(())
+        }
+        other => {
+            bail!("unknown custom subcommand '{other}' — choices: new, import, template, check")
+        }
+    }
+}
+
+pub fn handle_edit(args: &[String]) -> Result<()> {
+    let mut convert_json = false;
+    let mut engine_hint: Option<vortex_core::model::CoreEngine> = None;
+    let mut query: Vec<String> = Vec::new();
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" | "-j" => {
+                convert_json = true;
+                i += 1;
+            }
+            "--engine" | "-e" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--engine requires auto|sing-box|xray"))?;
+                engine_hint = Some(parse_engine_flag(v)?);
+                i += 2;
+            }
+            other => {
+                query.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let p_meta = find(&query.join(" "))?;
+    if let Some((saved, status)) =
+        interactive_edit_profile_editor(&p_meta.id, convert_json, engine_hint)?
+    {
+        println!(
+            "\x1b[1;32m✔\x1b[0m Updated '{}' [{} · {}] ({status})",
+            saved.name,
+            saved.effective_engine().as_str(),
+            saved.payload_kind.label()
+        );
+    } else {
+        println!("no changes saved");
+    }
     Ok(())
 }
 

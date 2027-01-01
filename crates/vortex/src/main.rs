@@ -5,9 +5,9 @@ use clap::{Parser, Subcommand};
 use vortex_core::storage;
 
 mod cli;
-mod desktop;
 mod fmt;
 mod keymap;
+mod share;
 mod ui;
 
 use cli::{connect, network, ops, profiles, route, shield, status, xray};
@@ -16,11 +16,17 @@ use cli::{connect, network, ops, profiles, route, shield, status, xray};
 #[command(
     name = "vortex",
     version,
-    about = "Xray-core and sing-box VPN/proxy manager for Linux",
+    about = "Terminal-native Linux VPN & anti-censorship proxy cockpit (sing-box + Xray-core)",
     long_about = None,
     arg_required_else_help = false
 )]
 struct Cli {
+    /// TUI color theme preset (`auto`, `midnight`, `tokyo-night`, `catppuccin`, `terminal-ansi`)
+    #[arg(long, global = true)]
+    theme: Option<String>,
+    /// Disable mouse capture in TUI for native terminal selection
+    #[arg(long, global = true)]
+    no_mouse: bool,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -169,6 +175,16 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Create, import, template, or validate custom `sing-box`/`Xray` JSON configs
+    Custom {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Edit a profile or custom JSON config in `$VISUAL` / `$EDITOR`
+    Edit {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Manage sing-box / Xray cores and rule-sets
     Core {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -204,8 +220,17 @@ fn prepend_cmd(cmd: &str, rest: Vec<String>) -> Vec<String> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(ref t) = cli.theme {
+        ui::theme::set_theme_preset(t);
+    }
+    if cli.no_mouse {
+        #[expect(unsafe_code, reason = "set VORTEX_NO_MOUSE before TUI spawns threads")]
+        // SAFETY: Called on main thread before spawning any threads.
+        unsafe {
+            std::env::set_var("VORTEX_NO_MOUSE", "1");
+        }
+    }
     let Some(command) = cli.command else {
-        // SAFETY: `geteuid` has no preconditions and is thread-safe.
         if !vortex_core::net::is_root()
             && !storage::get_mode_preference().is_proxy()
             && cli::get_ipc().is_none()
@@ -253,6 +278,8 @@ fn main() -> Result<()> {
         Commands::Update => profiles::handle_update(),
         Commands::Rename { args } => profiles::handle_rename(&prepend_cmd("rename", args)),
         Commands::Rm { args } => profiles::handle_rm(&prepend_cmd("rm", args)),
+        Commands::Custom { args } => profiles::handle_custom(&prepend_cmd("custom", args)),
+        Commands::Edit { args } => profiles::handle_edit(&prepend_cmd("edit", args)),
         Commands::Core { args } => ops::handle_core(&prepend_cmd("core", args)),
         Commands::Xray { args } => xray::handle_xray(&prepend_cmd("xray", args)),
         Commands::Check => ops::handle_check(),

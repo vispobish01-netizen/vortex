@@ -306,7 +306,7 @@ pub(crate) fn qr_popup(
         ),
     ];
 
-    for (k, v) in crate::desktop::details(prof) {
+    for (k, v) in crate::share::details(prof) {
         lines.push(kv_row(k, trunc(&v, max_v).into_owned(), p.fg, 10));
     }
 
@@ -524,6 +524,8 @@ pub(crate) fn rules_popup(
         chip(cfg.presets.ipv6, "6 IPv6", p.blue),
         Span::raw(" "),
         chip(cfg.presets.fake_dns, "7 FakeIP", p.cyan),
+        Span::raw(" "),
+        chip(cfg.presets.stealth, "8 Stealth", p.orange),
     ]);
     let preset_sep = Line::from(Span::styled(
         hrule(inner.width as usize),
@@ -614,7 +616,7 @@ pub(crate) fn rules_popup(
     }
 
     let hints = Line::from(vec![
-        Span::styled(" 1-7 ", Style::new().fg(p.yellow).bg(p.surface).bold()),
+        Span::styled(" 1-8 ", Style::new().fg(p.yellow).bg(p.surface).bold()),
         Span::styled(" Preset  ", Style::new().fg(p.fg_dim)),
         Span::styled(" Space ", Style::new().fg(p.cyan).bg(p.surface).bold()),
         Span::styled(" Toggle  ", Style::new().fg(p.fg_dim)),
@@ -650,6 +652,159 @@ pub(crate) fn mode_select_layout(area: Rect) -> (Rect, Rect, Rect) {
     ])
     .split(inner);
     (popup_rect, rows[1], rows[2])
+}
+
+pub(crate) fn add_proxy_popup(f: &mut Frame, area: Rect, form: &super::state::ProxyFormState) {
+    let p = pal();
+    let w = (area.width.saturating_sub(4)).min(66);
+    let h = (area.height.saturating_sub(4)).min(17);
+    let r = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, r);
+    let blk = modal_block("Add Proxy (Host & Port)", p.blue);
+    let inner = blk.inner(r).inner(Margin::new(2, 1));
+    f.render_widget(blk, r);
+
+    let mut scheme_spans = vec![Span::styled(
+        format!("{}Type      ", if form.field == 0 { "▸ " } else { "  " }),
+        Style::new()
+            .fg(if form.field == 0 { p.accent } else { p.fg_dim })
+            .bold(),
+    )];
+    for (idx, sch) in super::state::PROXY_SCHEMES.iter().enumerate() {
+        let active = idx == form.scheme_idx;
+        let lbl = sch.to_ascii_uppercase();
+        scheme_spans.push(Span::styled(
+            format!(" {lbl} "),
+            if active {
+                Style::new().fg(p.accent_fg).bg(p.cyan).bold()
+            } else {
+                Style::new().fg(p.fg_dim).bg(p.surface)
+            },
+        ));
+        scheme_spans.push(Span::raw(" "));
+    }
+
+    let field_row = |idx: usize, label: &str, val: &str, placeholder: &str, masked: bool| {
+        let focused = form.field == idx;
+        let shown = if val.is_empty() {
+            Span::styled(placeholder.to_string(), Style::new().fg(p.dim))
+        } else if masked {
+            Span::styled(
+                "•".repeat(val.chars().count()),
+                Style::new().fg(p.fg_bright).bold(),
+            )
+        } else {
+            Span::styled(val.to_string(), Style::new().fg(p.fg_bright).bold())
+        };
+        let cursor = if focused {
+            Span::styled("█", Style::new().fg(p.accent))
+        } else {
+            Span::raw("")
+        };
+        Line::from(vec![
+            Span::styled(
+                format!("{}{label:<10}", if focused { "▸ " } else { "  " }),
+                Style::new()
+                    .fg(if focused { p.accent } else { p.fg_dim })
+                    .bold(),
+            ),
+            Span::raw(" "),
+            shown,
+            cursor,
+        ])
+    };
+
+    let lines = vec![
+        Line::from(scheme_spans),
+        Line::from(""),
+        field_row(
+            1,
+            "Host / IP",
+            &form.host,
+            "e.g. 1.2.3.4 or proxy.example.com",
+            false,
+        ),
+        Line::from(""),
+        field_row(2, "Port", &form.port, "1080 / 8080 / 443", false),
+        Line::from(""),
+        field_row(3, "Username", &form.user, "(optional)", false),
+        Line::from(""),
+        field_row(4, "Password", &form.pass, "(optional)", true),
+        Line::from(""),
+        field_row(5, "Name", &form.name, "(optional label)", false),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" Tab/↑↓ ", Style::new().fg(p.cyan).bg(p.surface).bold()),
+            Span::styled(" Field  ", Style::new().fg(p.fg_dim)),
+            Span::styled(" ←/→ ", Style::new().fg(p.yellow).bg(p.surface).bold()),
+            Span::styled(" Type  ", Style::new().fg(p.fg_dim)),
+            Span::styled(" Enter ", Style::new().fg(p.green).bg(p.surface).bold()),
+            Span::styled(" Save  ", Style::new().fg(p.fg_dim)),
+            Span::styled(" Esc ", Style::new().fg(p.fg_dim).bg(p.surface).bold()),
+            Span::styled(" Cancel", Style::new().fg(p.fg_dim)),
+        ]),
+    ];
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+pub(crate) fn custom_config_menu_popup(f: &mut Frame, area: Rect) {
+    let p = pal();
+    let w = (area.width.saturating_sub(4)).min(68);
+    let h = (area.height.saturating_sub(4)).min(13);
+    let r = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, r);
+    let blk = modal_block("New Custom JSON Config", p.purple);
+    let inner = blk.inner(r).inner(Margin::new(2, 1));
+    f.render_widget(blk, r);
+
+    let lines = vec![
+        Line::from(Span::styled(
+            "Create a validated custom config with anti-DPI defaults:",
+            Style::new().fg(p.fg_dim),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" 1 / x ", Style::new().fg(p.accent_fg).bg(p.green).bold()),
+            Span::styled("  Xray-core JSON  ", Style::new().fg(p.fg_bright).bold()),
+            Span::styled(
+                "(REALITY + Fragment + Noise + XHTTP)",
+                Style::new().fg(p.fg_dim),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" 2 / s ", Style::new().fg(p.accent_fg).bg(p.cyan).bold()),
+            Span::styled("  sing-box JSON   ", Style::new().fg(p.fg_bright).bold()),
+            Span::styled(
+                "(uTLS Chrome + Fragment + Record Frag)",
+                Style::new().fg(p.fg_dim),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" v / p ", Style::new().fg(p.accent_fg).bg(p.yellow).bold()),
+            Span::styled(
+                "  Paste JSON from clipboard",
+                Style::new().fg(p.fg_bright).bold(),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" Esc ", Style::new().fg(p.fg_dim).bg(p.surface).bold()),
+            Span::styled(" Cancel", Style::new().fg(p.fg_dim)),
+        ]),
+    ];
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 pub(crate) fn mode_select_popup(
@@ -1119,7 +1274,7 @@ pub(crate) fn help(f: &mut Frame, area: Rect, scroll: &mut usize) {
 pub(crate) fn command_palette_popup(f: &mut Frame, area: Rect, input: &str) {
     let p = pal();
     let w = area.width.saturating_sub(4).min(84);
-    let h = 15.min(area.height);
+    let h = 20.min(area.height);
     let r = Rect {
         x: area.x + (area.width.saturating_sub(w)) / 2,
         y: area.y + area.height.saturating_sub(h) / 3,
@@ -1145,9 +1300,23 @@ pub(crate) fn command_palette_popup(f: &mut Frame, area: Rect, input: &str) {
         ),
         ("explain <host>", "Simulate routing decision"),
         (
-            "leaks / analytics / theme",
-            "Leak audit, stats, or reload theme",
+            "custom [xray|sing-box]",
+            "Create custom anti-DPI JSON in $EDITOR",
         ),
+        (
+            "proxy add <host:port> [type]",
+            "Add SOCKS5/HTTP proxy directly",
+        ),
+        ("edit [--json]", "Edit selected node/JSON in $EDITOR"),
+        (
+            "stealth on | off",
+            "Toggle heavy-censorship anti-DPI preset",
+        ),
+        (
+            "theme [auto|tokyo|catppuccin|ansi]",
+            "Switch or reload TUI theme",
+        ),
+        ("leaks / analytics", "Leak audit or traffic stats"),
         (
             "core [version|update|doctor]",
             "Inspect or update Xray/sing-box core",

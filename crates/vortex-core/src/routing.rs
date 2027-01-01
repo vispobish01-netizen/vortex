@@ -135,6 +135,10 @@ pub struct RulePresets {
     pub ipv6: bool,
     #[serde(default)]
     pub fake_dns: bool,
+    #[serde(default)]
+    pub stealth: bool,
+    #[serde(default)]
+    pub udp_noise: bool,
     #[serde(default = "default_dns_remote")]
     pub dns_remote: String,
     #[serde(default = "default_dns_direct")]
@@ -144,15 +148,15 @@ pub struct RulePresets {
 }
 
 fn default_fragment_length() -> String {
-    "100-200".to_string()
+    "10-50".to_string()
 }
 
 fn default_fragment_interval() -> String {
-    "10-20".to_string()
+    "5-15".to_string()
 }
 
 fn default_dns_remote() -> String {
-    "1.1.1.1".to_string()
+    "https://1.1.1.1/dns-query".to_string()
 }
 
 fn default_dns_direct() -> String {
@@ -175,6 +179,8 @@ impl Default for RulePresets {
             fragment_interval: default_fragment_interval(),
             ipv6: false,
             fake_dns: false,
+            stealth: false,
+            udp_noise: false,
             dns_remote: default_dns_remote(),
             dns_direct: default_dns_direct(),
             tun_mtu: default_tun_mtu(),
@@ -284,16 +290,10 @@ impl RulesConfig {
     pub fn load_from(path: &Path) -> Result<Self> {
         let mut cfg = if path.exists() {
             let content = fs::read_to_string(path).map_err(|e| {
-                VortexError::Config(format!(
-                    "{}: {e}",
-                    format!("Failed to read rules config from {path:?}")
-                ))
+                VortexError::Config(format!("Failed to read rules config from {path:?}: {e}"))
             })?;
             toml::from_str(&content).map_err(|e| {
-                VortexError::Config(format!(
-                    "{}: {e}",
-                    format!("Failed to parse TOML from {path:?}")
-                ))
+                VortexError::Config(format!("Failed to parse TOML from {path:?}: {e}"))
             })?
         } else {
             Self::default()
@@ -478,6 +478,27 @@ impl RulesConfig {
         removed
     }
 
+    pub fn set_stealth(&mut self, enable: bool) {
+        self.presets.stealth = enable;
+        if enable {
+            self.presets.tls_fragment = true;
+            self.presets.udp_noise = true;
+            self.presets.fake_dns = true;
+            self.presets.ipv6 = false;
+            if self.presets.fragment_length == "100-200" {
+                self.presets.fragment_length = "10-50".to_string();
+            }
+            if self.presets.fragment_interval == "10-20" {
+                self.presets.fragment_interval = "5-15".to_string();
+            }
+            if self.presets.dns_remote.trim() == "1.1.1.1" {
+                self.presets.dns_remote = "https://1.1.1.1/dns-query".to_string();
+            }
+        } else {
+            self.presets.udp_noise = false;
+        }
+    }
+
     pub fn toggle_preset(&mut self, key: &str) -> Result<bool, String> {
         let val = match key.trim().to_ascii_lowercase().as_str() {
             "bypass_lan" | "lan" => {
@@ -507,6 +528,15 @@ impl RulesConfig {
             "fake_dns" | "fakedns" => {
                 self.presets.fake_dns = !self.presets.fake_dns;
                 self.presets.fake_dns
+            }
+            "stealth" | "anti_dpi" | "heavy" => {
+                let next = !self.presets.stealth;
+                self.set_stealth(next);
+                next
+            }
+            "udp_noise" | "noise" => {
+                self.presets.udp_noise = !self.presets.udp_noise;
+                self.presets.udp_noise
             }
             other => {
                 return Err(format!("Unknown routing preset '{other}'"));

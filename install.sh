@@ -6,30 +6,28 @@
 set -euo pipefail
 
 REPO_URL="${VORTEX_REPO_URL:-https://github.com/vispobish01-netizen/vortex.git}"
-BUILD_GUI=1
 INSTALL_XRAY=1
 RUN_SETUP=1
 UNINSTALL=0
 
 for arg in "$@"; do
     case "$arg" in
-        --no-gui)    BUILD_GUI=0 ;;
+        --no-gui)    ;; # Deprecated no-op (Vortex is now pure terminal-native)
         --no-xray)   INSTALL_XRAY=0 ;;
         --no-setup)  RUN_SETUP=0 ;;
         --uninstall) UNINSTALL=1 ;;
         -h|--help)
             cat <<'HELP'
-Vortex Installer — builds and installs vortexd, vortex (CLI/TUI), vortex-gui (Qt6),
+Vortex Installer — builds and installs vortexd and vortex (CLI/TUI),
 and bootstraps sing-box + Xray-core automatically.
 
 Usage:
   ./install.sh [OPTIONS]
 
 Options:
-  --no-gui      Skip building the native Qt Quick desktop app (CLI/TUI + daemon only)
   --no-xray     Skip automatic SHA256-verified Xray-core download
   --no-setup    Skip granting CAP_NET_ADMIN for passwordless TUN
-  --uninstall   Remove Vortex binaries, desktop entry, and systemd service
+  --uninstall   Remove Vortex binaries, stale desktop files, and systemd service
   -h, --help    Show this help message
 HELP
             exit 0
@@ -99,27 +97,16 @@ install_distro_deps() {
     if command -v pacman >/dev/null 2>&1; then
         step "installing dependencies via pacman (Arch / Omarchy)"
         local pkgs=(base-devel rust sing-box systemd-resolvconf curl wl-clipboard nftables unzip)
-        if [[ "$BUILD_GUI" -eq 1 && -f gui/CMakeLists.txt ]]; then
-            pkgs+=(cmake qt6-base qt6-declarative qt6-svg)
-        fi
         sudo pacman -S --needed --noconfirm "${pkgs[@]}"
     elif command -v apt-get >/dev/null 2>&1; then
         step "installing dependencies via apt (Debian / Ubuntu)"
         local pkgs=(build-essential pkg-config git curl nftables unzip libcap2-bin)
-        if [[ "$BUILD_GUI" -eq 1 && -f gui/CMakeLists.txt ]]; then
-            pkgs+=(cmake qt6-base-dev qt6-declarative-dev qt6-svg-dev \
-                qml6-module-qtquick-controls qml6-module-qtquick-layouts \
-                qml6-module-qtquick-window qml6-module-qtquick-templates)
-        fi
         sudo apt-get update
         sudo apt-get install -y "${pkgs[@]}"
         sudo apt-get install -y wl-clipboard 2>/dev/null || true
     elif command -v dnf >/dev/null 2>&1; then
         step "installing dependencies via dnf (Fedora)"
         local pkgs=(gcc gcc-c++ make pkgconfig git curl nftables unzip libcap)
-        if [[ "$BUILD_GUI" -eq 1 && -f gui/CMakeLists.txt ]]; then
-            pkgs+=(cmake qt6-qtbase-devel qt6-qtdeclarative-devel qt6-qtsvg-devel)
-        fi
         sudo dnf install -y "${pkgs[@]}"
         sudo dnf install -y wl-clipboard 2>/dev/null || true
     else
@@ -144,27 +131,13 @@ step "installing vortex and vortexd to /usr/local/bin"
 sudo install -Dm755 target/release/vortex /usr/local/bin/vortex
 sudo install -Dm755 target/release/vortexd /usr/local/bin/vortexd
 
-# Remove stale user-local duplicates from older installs
-rm -f "$HOME/.local/bin/vortex" "$HOME/.local/bin/vortexd"
-
-GUI_INSTALLED=0
-if [[ "$BUILD_GUI" -eq 1 && -f gui/CMakeLists.txt ]]; then
-    if command -v cmake >/dev/null 2>&1; then
-        step "building and installing native Qt Quick desktop app (vortex-gui)"
-        if cmake -S gui -B gui/build -DCMAKE_BUILD_TYPE=Release && \
-           cmake --build gui/build --target vortex-gui -j"$(nproc)"; then
-            sudo cmake --install gui/build --prefix /usr/local
-            rm -f "$HOME/.local/bin/vortex-gui" \
-                  "$HOME/.local/share/applications/vortex-gui.desktop" \
-                  "$HOME/.local/share/icons/hicolor/scalable/apps/vortex-gui.svg"
-            GUI_INSTALLED=1
-        else
-            warn "vortex-gui build skipped (requires Qt 6.5+); CLI/TUI and daemon are fully installed."
-        fi
-    else
-        warn "cmake not found — skipping vortex-gui (CLI/TUI and daemon are fully installed)."
-    fi
-fi
+# Remove stale user-local duplicates and deprecated GUI binaries from older installs
+rm -f "$HOME/.local/bin/vortex" "$HOME/.local/bin/vortexd" "$HOME/.local/bin/vortex-gui" \
+      "$HOME/.local/share/applications/vortex-gui.desktop" \
+      "$HOME/.local/share/icons/hicolor/scalable/apps/vortex-gui.svg"
+sudo rm -f /usr/local/bin/vortex-gui \
+      /usr/local/share/applications/vortex-gui.desktop \
+      /usr/local/share/icons/hicolor/scalable/apps/vortex-gui.svg 2>/dev/null || true
 
 # Bootstrap sing-box (if not already installed by distro) and Xray-core (SHA256-verified)
 if ! command -v sing-box >/dev/null 2>&1 && [[ ! -x "$HOME/.local/share/vortex/sing-box/current/sing-box" ]]; then
@@ -208,16 +181,16 @@ fi
 cat <<MSG
 
 ============================================================
-✔ Vortex 0.4.2 installation complete!
+✔ Vortex 0.6.0 installation complete!
 ============================================================
 
 Launch Vortex:
-$(if [[ "$GUI_INSTALLED" -eq 1 ]]; then
-    echo "  vortex-gui                     # Native Qt Quick desktop app (or open 'Vortex' from App Launcher)"
-fi)
-  vortex                         # btop-grade terminal TUI cockpit
-  vortex add <link-or-sub-url>   # Import VLESS / VMess / Trojan / SS / Hysteria2 / TUIC / Clash YAML
-  vortex best                    # Probe all nodes and connect to the fastest
+  vortex                         # Ultra-fast terminal TUI cockpit
+  vortex add <link|file|url|->   # Import VLESS / VMess / Trojan / SS / Hy2 / TUIC / Clash YAML
+  vortex custom new              # Create a custom anti-DPI Xray / sing-box JSON config in \$EDITOR
+  vortex edit <profile>          # Edit any profile or custom JSON config in \$EDITOR
+  vortex route preset stealth on # Enable heavy-censorship anti-DPI preset (Fragment + Noise + FakeDNS)
+  vortex best                    # Probe all nodes (real HTTP/204) and connect to the fastest
   vortex toggle                  # Instant connect / disconnect toggle
   vortex doctor                  # Verify cores, TUN, DNS, and nftables health
 

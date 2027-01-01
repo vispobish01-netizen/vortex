@@ -807,7 +807,7 @@ pub(crate) fn info(f: &mut Frame, area: Rect, app: &mut App) {
         let inner = blk.inner(parts[1]).inner(Margin::new(1, 0));
         f.render_widget(blk, parts[1]);
 
-        let details = sel.map(crate::desktop::details).unwrap_or_default();
+        let details = sel.map(crate::share::details).unwrap_or_default();
         let val_w = (inner.width as usize).saturating_sub(16).max(10);
         let mut lines: Vec<Line> = details
             .into_iter()

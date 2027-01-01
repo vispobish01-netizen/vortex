@@ -75,6 +75,7 @@ fn dir_is_writable(path: &Path) -> bool {
     let Ok(cstr) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
+    // SAFETY: `cstr` is a valid NUL-terminated path string living across the `access` syscall.
     unsafe { libc::access(cstr.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
@@ -454,14 +455,15 @@ pub fn bytes(iface: &str) -> Option<(u64, u64)> {
 /// Fetches the current public exit IP & country, automatically routing through the local
 /// SOCKS5 proxy (`127.0.0.1:1080`) when in Proxy-only mode.
 pub fn public_ip() -> String {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-fsS", "--max-time", "6"]);
-    if !iface_exists(TUN_IF) && is_local_proxy_listening() {
-        cmd.args(["-x", &format!("socks5h://127.0.0.1:{PROXY_PORT}")]);
-    }
-    cmd.arg("https://ipinfo.io/json");
+    let proxy_url = (!iface_exists(TUN_IF) && is_local_proxy_listening())
+        .then(|| format!("socks5h://127.0.0.1:{PROXY_PORT}"));
+    let mut req = crate::http::HttpRequest::get("https://ipinfo.io/json");
+    req.timeout = Duration::from_secs(6);
+    req.follow_redirects = false;
+    req.https_only = true;
+    req.proxy = proxy_url.as_deref();
 
-    cmd.output()
+    req.send()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
